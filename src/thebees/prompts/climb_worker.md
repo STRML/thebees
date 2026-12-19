@@ -21,7 +21,8 @@ Files you may change:
 - `thebees climb submit --wait` evaluates the listed files as they are now and returns the result.
 - `thebees climb submit` enqueues them and returns at once, so you can keep analyzing on the CPU while you wait.
 - You may have one pending submission at a time.
-- Submit your first complete idea early, so there is a measured baseline to improve on.
+- The incumbent files are already measured as your baseline. Do not run `thebees climb submit` before editing at
+  least one listed file.
 
 Read each reply by its status, and by nothing else:
 
