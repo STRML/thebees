@@ -1218,6 +1218,51 @@ class ClimbRegressionTest(ClimbBaseTest):
         with open(os.path.join(ctrl_d.cdir, "best", "schedule.py"), encoding="utf-8") as handle:
             self.assertIn("SCORE = 4.0", handle.read())
 
+    def test_run_harness_and_no_local_flags(self):
+        repo = os.path.join(self.tmp.name, "repo-flags")
+        _init_git_repo(repo)
+        rc, _, err = _capture_dispatch([
+            "init", "--id", "flag-test", "--mode", "git", "--workspace", repo,
+            "--goal", "Minimize score", "--keep", "schedule.py",
+            "--eval-json", json.dumps([sys.executable, EVAL_TOY]),
+            "--min", "--confirm-runs", "1", "--max-legs", "1", "--max-gpu-evals", "2",
+        ])
+        self.assertEqual(rc, 0, err)
+
+        cfg = _fake_cfg()
+        cfg["seats"]["omp-local"] = {"kind": "omp", "local": True, "pool": "studio"}
+        cfg["local"] = {"roles": ["worker"], "bonus": 100}
+
+        with self.assertRaises(ValueError):
+            climb_cmd.ClimbController("flag-test", harness="nonexistent", cfg=cfg)
+        with self.assertRaises(ValueError):
+            climb_cmd.ClimbController("flag-test", harness="omp-local", no_local=True, cfg=cfg)
+
+        seen_worker: list[tuple[str | None, dict]] = []
+
+        def fake_oneshot(prompt, role, workspace, **kwargs):
+            if kwargs.get("zero_tools"):
+                return _oneshot_result('{"target": 4.0, "direction": "below"}')
+            seen_worker.append((kwargs.get("harness"), dict(kwargs.get("cfg") or {})))
+            return _oneshot_result("done", seat_name="claude-main", harness="claude")
+
+        ctrl = climb_cmd.ClimbController("flag-test", harness="claude-main", no_local=True, cfg=cfg)
+        self.assertNotIn("omp-local", ctrl.worker_cfg["seats"])
+        self.assertEqual(ctrl.worker_cfg["local"]["roles"], [])
+        self.assertIn("omp-local", ctrl.cfg["seats"])
+
+        with (
+            mock.patch.object(climb_cmd.headroom, "scores", return_value={"claude-main": 90.0, "codex": 80.0}),
+            mock.patch.object(run_cmd, "invoke_oneshot", side_effect=fake_oneshot),
+        ):
+            ctrl.run()
+
+        self.assertEqual(len(seen_worker), 1)
+        pinned_harness, worker_cfg = seen_worker[0]
+        self.assertEqual(pinned_harness, "claude-main")
+        self.assertNotIn("omp-local", worker_cfg["seats"])
+        self.assertEqual(worker_cfg["local"]["bonus"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -446,6 +446,25 @@ def _pick_claude_seat(cfg: Mapping[str, Any], scores_map: Mapping[str, Any], blo
     return ranked[0][1]
 
 
+def _filter_worker_cfg(cfg: Mapping[str, Any], *, no_local: bool) -> dict[str, Any]:
+    out = dict(cfg)
+    if not no_local:
+        return out
+    seats = cfg.get("seats") or {}
+    filtered_seats = {
+        name: seat
+        for name, seat in seats.items()
+        if not (isinstance(seat, Mapping) and thebees_config.is_local(seat))
+    }
+    out["seats"] = filtered_seats
+    local_cfg = out.get("local")
+    if isinstance(local_cfg, Mapping):
+        out["local"] = {**local_cfg, "roles": [], "bonus": 0}
+    else:
+        out["local"] = {"roles": [], "bonus": 0}
+    return out
+
+
 def _pick_worker_seat(cfg: Mapping[str, Any], scores_map: Mapping[str, Any], blocked_seats: set[str]) -> str | None:
     if not blocked_seats:
         return None
@@ -554,6 +573,8 @@ class ClimbController:
         climb_id: str,
         *,
         workers: int = 1,
+        harness: str | None = None,
+        no_local: bool = False,
         cfg: Mapping[str, Any] | None = None,
     ):
         if not climb._is_real_int(workers) or workers < 1:
@@ -564,6 +585,17 @@ class ClimbController:
         self.plan = _load_plan(self.cdir)
         self.state, self.meta = _load_state(self.cdir)
         self.cfg = dict(thebees_config.load() if cfg is None else cfg)
+        seats = self.cfg.get("seats") or {}
+        if harness is not None:
+            if not harness or harness not in seats or not isinstance(seats.get(harness), Mapping):
+                raise ValueError(f"unknown seat for --harness: {harness!r}")
+            if no_local and thebees_config.is_local(seats[harness]):
+                raise ValueError(f"--harness {harness!r} is a local seat and conflicts with --no-local")
+        self.worker_harness = harness or None
+        self.no_local = bool(no_local)
+        self.worker_cfg = _filter_worker_cfg(self.cfg, no_local=self.no_local)
+        if self.no_local and not self.worker_cfg.get("seats"):
+            raise ValueError("--no-local left no non-local seats configured")
         self.source_workspace = str(self.meta.get("source_workspace") or "")
         self.backend_fp = str(self.meta.get("backend_fp") or "")
         self._plan_hash = self.plan.plan_hash()
@@ -1133,9 +1165,15 @@ class ClimbController:
                 env_extra = {"THEBEES_CLIMB_WS": leg_ws, **cache_env}
                 with self._state_lock:
                     blocked = set(self._blocked_seats)
-                worker_harness: str | None = None
-                if blocked:
-                    worker_harness = _pick_worker_seat(self.cfg, _safe_headroom_scores(self.cfg), blocked)
+                worker_harness: str | None = self.worker_harness
+                if worker_harness is not None:
+                    if worker_harness in blocked:
+                        self._active_legs.pop(leg_id, None)
+                        self._cleanup_leg_workspace(leg_ws)
+                        self._halt("all_worker_seats_blocked")
+                        return
+                elif blocked:
+                    worker_harness = _pick_worker_seat(self.worker_cfg, _safe_headroom_scores(self.worker_cfg), blocked)
                     if worker_harness is None:
                         self._active_legs.pop(leg_id, None)
                         self._cleanup_leg_workspace(leg_ws)
@@ -1158,7 +1196,7 @@ class ClimbController:
                         stream_log_path=leg.log_path,
                         on_poll=lambda lp, bw, el, _leg=leg: self._on_poll_leg(_leg, lp, bw, el),
                         extend_timeout_fn=lambda _leg=leg: _leg.active_wait_ticket_id is not None,
-                        cfg=self.cfg,
+                        cfg=self.worker_cfg,
                     )
                     if res.block_kind in _NON_COORDINATOR_BLOCK_KINDS:
                         with self._state_lock:
@@ -1449,7 +1487,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if (refused := spawn.refuse_if_worker("climb run")) is not None:
         return refused
     try:
-        controller = ClimbController(args.id, workers=args.workers)
+        controller = ClimbController(
+            args.id,
+            workers=args.workers,
+            harness=args.harness,
+            no_local=bool(args.no_local),
+        )
         summary = controller.run()
     except TimeoutError as exc:
         sys.stderr.write(f"thebees climb run: already running ({store.terminal_line(exc)})\n")
@@ -1745,6 +1788,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="run hillclimb legs against the FIFO eval queue")
     p_run.add_argument("--id", required=True)
     p_run.add_argument("--workers", type=int, default=1)
+    p_run.add_argument("--harness", default=None, help="pin worker legs to one configured seat (referee/stretch stay on Claude)")
+    p_run.add_argument("--no-local", action="store_true", help="exclude local: true seats from worker routing")
     p_run.add_argument("--json", action="store_true")
 
     p_submit = sub.add_parser("submit", help="submit current leg candidate via atomic dropbox")

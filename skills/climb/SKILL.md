@@ -59,7 +59,7 @@ thebees climb init --id ID --goal "TEXT" --keep PATH [--keep PATH ...] \
   [--build-cache disabled|per-slot] [--workspace DIR]
 
 # Run 1..K parallel legs (K >= 3 adds a lane=any, bold wildcard slot)
-thebees climb run --id ID [--workers K] [--json]
+thebees climb run --id ID [--workers K] [--harness SEAT] [--no-local] [--json]
 
 # Worker-side submission (exempt from refuse_if_worker; atomic .climb_outbox/.climb_inbox IPC)
 thebees climb submit [PATH] [--wait] [--timeout S]
