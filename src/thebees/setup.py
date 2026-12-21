@@ -18,8 +18,8 @@ HARNESSES = ("claude", "codex", "omp", "agy")
 STARTER_MODELS = {
     "claude": [
         {"model": "claude-haiku-5-5", "index": 30, "effort": "medium"},
-        {"model": "claude-sonnet-5-5", "index": 52, "effort": "high"},
-        {"model": "claude-opus-5-5", "index": 56, "effort": "medium"},
+        {"model": "claude-sonnet-5-6", "index": 52, "effort": "medium"},
+        {"model": "claude-opus-5-6", "index": 56, "effort": "medium"},
     ],
     "codex": [
         {"model": "gpt-*-terra", "index": 38, "effort": "medium"},

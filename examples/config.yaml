@@ -55,9 +55,9 @@ seats:
 models:
   - {model: gpt-*-astra, index: 61, seats: [codex], effort: medium}   # newest astra in Codex's catalog
   - {model: gemini-4-neon-high, index: 58, seats: [agy]}
-  - {model: claude-opus-5-5, index: 56, seats: [claude], effort: medium}
+  - {model: claude-opus-5-6, index: 56, seats: [claude], effort: medium}
   - {model: gpt-*-sol, index: 55, seats: [codex], effort: medium}
-  - {model: claude-sonnet-5-5, index: 52, seats: [claude], effort: high}
+  - {model: claude-sonnet-5-6, index: 52, seats: [claude], effort: medium}
   - {model: gemini-helium-high, index: 51, seats: [agy]}
   - {model: gpt-*-terra, index: 38, seats: [codex], effort: medium}
   - {model: claude-haiku-5-5, index: 30, seats: [claude], effort: medium}

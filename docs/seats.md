@@ -29,10 +29,10 @@ that lets any one detected harness fill the `worker`, `deep`, `verifier` and `ve
 | Role | Band | Models, by index |
 |---|---|---|
 | `simple` | 24 to 40 | `claude-haiku-5-5` 30 (claude, medium), `gpt-*-terra` 38 (codex, medium) |
-| `worker` | 41 to 55 | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-5` 52 (claude, high), `gpt-*-sol` 55 (codex, medium) |
-| `deep` | 56 to 62 | `claude-opus-5-5` 56 (claude, medium), `gemini-4-neon-high` 58 (agy, read only), `gpt-*-astra` 61 (codex, medium) |
+| `worker` | 41 to 55 | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-6` 52 (claude, medium), `gpt-*-sol` 55 (codex, medium) |
+| `deep` | 56 to 62 | `claude-opus-5-6` 56 (claude, medium), `gemini-4-neon-high` 58 (agy, read only), `gpt-*-astra` 61 (codex, medium) |
 | `verifier` | 56 to 62, read only allowed | the `deep` models |
-| `verifier-lite` | 48 to 55, read only allowed | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-5` 52, `gpt-*-sol` 55 |
+| `verifier-lite` | 48 to 55, read only allowed | `gemini-helium-high` 51 (agy, read only), `claude-sonnet-5-6` 52, `gpt-*-sol` 55 |
 
 Use `verifier-lite` for routine PR verification and `verifier` for money, security, concurrency or a disputed finding. A
 Claude-only, Codex-only, or agy-only install fills `verifier-lite` with Sonnet, Sol, or `gemini-helium-high` (51), while

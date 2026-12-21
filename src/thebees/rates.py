@@ -26,7 +26,9 @@ RATES = {
     "gpt-6.1-terra": Rate(1, 0.05, 5),
     "gpt-6-luna": Rate(0.10, 0.01, 0.50),
     "claude-fable-5-2": Rate(8, 0.20, 40),
+    "claude-opus-5-6": Rate(4, 0.20, 20),
     "claude-opus-5-5": Rate(4, 0.20, 20),
+    "claude-sonnet-5-6": Rate(2, 0.10, 10),
     "claude-sonnet-5-5": Rate(2, 0.10, 10),
     "claude-haiku-5-5": Rate(0.50, 0.05, 2.50),  # over 100k prompt tokens, where a long-lived worker sits; a fifth of this below
     "gemini-4-carbon": Rate(4, 0.20, 20),
