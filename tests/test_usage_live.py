@@ -1086,6 +1086,70 @@ class ReviewFixTest(LiveCase):
             calls_after = [json.loads(line) for line in f]
         self.assertEqual(len(calls_after), 1)
 
+    def test_archive_agy_conversation_posts_update_and_enforces_loopback_and_opt_out(self):
+        import http.server
+
+        received = []
+        status_box = [200]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length).decode("utf-8")
+                received.append({
+                    "path": self.path,
+                    "connect_proto": self.headers.get("Connect-Protocol-Version"),
+                    "csrf": self.headers.get("x-antigravity-csrf-token"),
+                    "content_type": self.headers.get("Content-Type"),
+                    "body": json.loads(body),
+                })
+                self.send_response(status_box[0])
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, format, *args):
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        env = {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}", "ANTIGRAVITY_CSRF_TOKEN": "tok-secret"}
+        self.assertTrue(usage_live.archive_agy_conversation("conv-arch-1", env=env))
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0], {
+            "path": "/product.v1.ConversationService/UpdateConversation",
+            "connect_proto": "1",
+            "csrf": "tok-secret",
+            "content_type": "application/json",
+            "body": {"conversationId": "conv-arch-1", "annotations": {"archived": True, "tags": ["thebees"]}},
+        })
+
+        # Non-200 fails soft and returns False so callers can fall back to clean.
+        status_box[0] = 500
+        self.assertFalse(usage_live.archive_agy_conversation("conv-arch-2", env=env))
+        self.assertEqual(len(received), 2)
+        status_box[0] = 200
+
+        # Missing env, non-loopback hosts, invalid addresses, invalid IDs, and opt-out are rejected without connecting.
+        for bad_env in (
+            {},
+            {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}"},
+            {"ANTIGRAVITY_CSRF_TOKEN": "tok"},
+            {"ANTIGRAVITY_LS_ADDRESS": "example.com:8080", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+            {"ANTIGRAVITY_LS_ADDRESS": "10.0.0.1:8080", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+            {"ANTIGRAVITY_LS_ADDRESS": f"https://127.0.0.1:{port}", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+            {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{port}/extra", "ANTIGRAVITY_CSRF_TOKEN": "tok"},
+            {**env, "THEBEES_KEEP_AGY_CONVERSATIONS": "1"},
+        ):
+            self.assertFalse(usage_live.archive_agy_conversation("conv-skip", env=bad_env))
+        for bad_sid in ("", "--all", "a b", "bad\nid"):
+            self.assertFalse(usage_live.archive_agy_conversation(bad_sid, env=env))
+        self.assertEqual(len(received), 2)
+
     def test_ask_agy_acp_usage_cleans_ephemeral_session_but_keeps_resumed_session(self):
         fake_acp = self.script(
             "fake-agy-acp-ephemeral",
@@ -1116,7 +1180,7 @@ class ReviewFixTest(LiveCase):
         self.assertEqual(info_res["session_id"], "live-123")
         self.assertEqual(cleaned, ["ephem-999"])
 
-    def test_agy_worker_cleans_readonly_immediately_and_writable_on_rotate_drop_and_retire(self):
+    def test_agy_worker_archives_first_with_clean_fallback_and_handles_readonly_and_writable_lifecycles(self):
         from thebees import worker
 
         def make_worker(writes):
@@ -1138,34 +1202,50 @@ class ReviewFixTest(LiveCase):
             w.set_state = lambda *a, **kw: None
             return w
 
+        # When archive succeeds, clean_agy_conversation is NOT called (transcripts stay on disk).
+        archived = []
         cleaned = []
-        with mock.patch("thebees.usage_live.clean_agy_conversation", side_effect=lambda cmd, sid, **kw: cleaned.append(sid) or True):
-            # Read-only agy cleans right after record_turn and does not write a session file.
+        with (
+            mock.patch("thebees.usage_live.archive_agy_conversation", side_effect=lambda sid, **kw: archived.append(sid) or True),
+            mock.patch("thebees.usage_live.clean_agy_conversation", side_effect=lambda cmd, sid, **kw: cleaned.append(sid) or True),
+        ):
             ro = make_worker(writes=False)
             ro_out = json.dumps({"conversation_id": "ro-conv-1", "status": "SUCCESS", "response": "ok"})
             ro.record_turn(ro_out, "")
             self.assertEqual(ro.session(), "")
-            self.assertEqual(cleaned, ["ro-conv-1"])
+            self.assertEqual(archived, ["ro-conv-1"])
+            self.assertEqual(cleaned, [])
 
-            # Writable agy keeps active session across turns, cleans replaced session on rotation,
-            # cleans on drop_session, and cleans on retire.
             rw = make_worker(writes=True)
             rw.record_turn(json.dumps({"conversation_id": "rw-conv-1", "status": "SUCCESS", "response": "ok"}), "")
             self.assertEqual(rw.session(), "rw-conv-1")
-            self.assertEqual(cleaned, ["ro-conv-1"])
+            self.assertEqual(archived, ["ro-conv-1"])
 
             rw.save_session("rw-conv-2")
             self.assertEqual(rw.session(), "rw-conv-2")
-            self.assertEqual(cleaned, ["ro-conv-1", "rw-conv-1"])
+            self.assertEqual(archived, ["ro-conv-1", "rw-conv-1"])
 
             rw.drop_session()
             self.assertEqual(rw.session(), "")
-            self.assertEqual(cleaned, ["ro-conv-1", "rw-conv-1", "rw-conv-2"])
+            self.assertEqual(archived, ["ro-conv-1", "rw-conv-1", "rw-conv-2"])
 
             rw.save_session("rw-conv-3")
             rw.retire({"body": "done"})
             self.assertEqual(rw.session(), "")
-            self.assertEqual(cleaned, ["ro-conv-1", "rw-conv-1", "rw-conv-2", "rw-conv-3"])
+            self.assertEqual(archived, ["ro-conv-1", "rw-conv-1", "rw-conv-2", "rw-conv-3"])
+            self.assertEqual(cleaned, [])
+
+        # When archive is unavailable (returns False), falls back to clean_agy_conversation.
+        archived_fb = []
+        cleaned_fb = []
+        with (
+            mock.patch("thebees.usage_live.archive_agy_conversation", side_effect=lambda sid, **kw: archived_fb.append(sid) or False),
+            mock.patch("thebees.usage_live.clean_agy_conversation", side_effect=lambda cmd, sid, **kw: cleaned_fb.append(sid) or True),
+        ):
+            ro2 = make_worker(writes=False)
+            ro2.record_turn(json.dumps({"conversation_id": "ro-fb-1", "status": "SUCCESS", "response": "ok"}), "")
+            self.assertEqual(archived_fb, ["ro-fb-1"])
+            self.assertEqual(cleaned_fb, ["ro-fb-1"])
 
 
 if __name__ == "__main__":

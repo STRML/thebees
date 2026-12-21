@@ -396,8 +396,11 @@ class Worker:
         seat = getattr(self, "seat", None) or {}
         if not sid or seat.get("kind") != "agy":
             return False
+        env = base_env(self, sid)
+        if usage_live.archive_agy_conversation(sid, env=env):
+            return True
         cmd = list(seat.get("command") or ["agy"])
-        return usage_live.clean_agy_conversation(cmd, sid, env=base_env(self, sid))
+        return usage_live.clean_agy_conversation(cmd, sid, env=env)
 
     def cleanup_agy_session(self):
         seat = getattr(self, "seat", None) or {}

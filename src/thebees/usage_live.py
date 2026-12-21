@@ -9,6 +9,8 @@ import datetime
 import errno
 import fcntl
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -18,6 +20,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import zoneinfo
 
 from thebees import config as thebees_config
@@ -1013,6 +1016,99 @@ def parse_agy_acp_usage_text(text):
 
 
 AGY_CLEAN_TIMEOUT = 10.0
+AGY_ARCHIVE_TIMEOUT = 5.0
+
+
+def _agy_keep_conversations(env=None):
+    if env is not None and "THEBEES_KEEP_AGY_CONVERSATIONS" in env:
+        raw = env.get("THEBEES_KEEP_AGY_CONVERSATIONS") or ""
+    else:
+        raw = os.environ.get("THEBEES_KEEP_AGY_CONVERSATIONS", "")
+    return str(raw).strip().lower() in ("1", "true", "yes")
+
+
+def _valid_agy_session_id(session_id):
+    if not isinstance(session_id, str):
+        return ""
+    sid = session_id.strip()
+    if not sid or sid.startswith("-") or any(ch.isspace() or ch == "\x00" for ch in sid):
+        return ""
+    return sid
+
+
+def _parse_loopback_address(raw):
+    """Parse `host:port` (or `http://host:port`) and permit only loopback hosts."""
+    if not isinstance(raw, str):
+        return None
+    addr = raw.strip()
+    if not addr or any(ch.isspace() or ch == "\x00" for ch in addr):
+        return None
+    if "://" in addr:
+        if not addr.lower().startswith("http://"):
+            return None
+        parsed = urllib.parse.urlsplit(addr)
+    else:
+        parsed = urllib.parse.urlsplit(f"http://{addr}")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None
+    host = parsed.hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host or not port or not (1 <= port <= 65535):
+        return None
+    if host.lower() != "localhost":
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                return None
+        except ValueError:
+            return None
+    return host, port
+
+
+def archive_agy_conversation(session_id, *, tags=("thebees",), timeout=AGY_ARCHIVE_TIMEOUT, env=None):
+    """Best-effort archive an `agy` conversation via Antigravity's local `ConversationService`.
+
+    Hides the conversation from Antigravity's UI/history lists while keeping its transcript on disk for
+    local session search (matching Claude and Codex workers). Requires `ANTIGRAVITY_LS_ADDRESS`
+    (loopback-only) and `ANTIGRAVITY_CSRF_TOKEN` in `env` (or `os.environ`). Honors
+    `THEBEES_KEEP_AGY_CONVERSATIONS=1`. Fail-soft; never raises."""
+    if _agy_keep_conversations(env):
+        return False
+    sid = _valid_agy_session_id(session_id)
+    if not sid:
+        return False
+    source = env if env is not None else os.environ
+    endpoint = _parse_loopback_address(source.get("ANTIGRAVITY_LS_ADDRESS"))
+    csrf = (source.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if endpoint is None or not csrf or any(ch in csrf for ch in ("\r", "\n", "\x00")):
+        return False
+    host, port = endpoint
+    annotations = {"archived": True}
+    if tags:
+        annotations["tags"] = list(tags)
+    payload = json.dumps({"conversationId": sid, "annotations": annotations}).encode("utf-8")
+    conn = http.client.HTTPConnection(host, port, timeout=max(0.5, float(timeout)))
+    try:
+        conn.request(
+            "POST",
+            "/product.v1.ConversationService/UpdateConversation",
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+            },
+        )
+        resp = conn.getresponse()
+        resp.read(4096)
+        return resp.status == 200
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            conn.close()
 
 
 def clean_agy_conversation(command, session_id, *, timeout=AGY_CLEAN_TIMEOUT, env=None):
@@ -1020,12 +1116,12 @@ def clean_agy_conversation(command, session_id, *, timeout=AGY_CLEAN_TIMEOUT, en
 
     Honors `THEBEES_KEEP_AGY_CONVERSATIONS=1` as a debug opt-out. Fail-soft on older `agy` binaries
     or timeouts; never raises."""
-    if os.environ.get("THEBEES_KEEP_AGY_CONVERSATIONS", "").strip().lower() in ("1", "true", "yes"):
+    if _agy_keep_conversations(env):
         return False
-    if not command or not isinstance(session_id, str):
+    if not command:
         return False
-    sid = session_id.strip()
-    if not sid or sid.startswith("-") or any(ch.isspace() or ch == "\x00" for ch in sid):
+    sid = _valid_agy_session_id(session_id)
+    if not sid:
         return False
     cmd = list(command)
     if "--" in cmd:
