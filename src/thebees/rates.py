@@ -4,7 +4,7 @@ A subscription does not bill these prices, but they track how fast each model us
 import re
 from typing import NamedTuple
 
-AS_OF = "2026-12-18"
+AS_OF = "2026-12-21"
 # Share of fresh input, cached input and output in a long-lived worker's tokens, from 42 turns of a real one
 # (74.4M fresh, 7692M cached, 17.9M output).
 AGENT_MIX = (0.0096, 0.9881, 0.0023)
@@ -26,6 +26,8 @@ RATES = {
     "gpt-6.1-terra": Rate(1, 0.05, 5),
     "gpt-6-luna": Rate(0.10, 0.01, 0.50),
     "claude-fable-5-2": Rate(8, 0.20, 40),
+    "claude-opus-5-6": Rate(4, 0.20, 20),
+    "claude-sonnet-5-6": Rate(2, 0.10, 10),
     "claude-opus-5-5": Rate(4, 0.20, 20),
     "claude-sonnet-5-5": Rate(2, 0.10, 10),
     "claude-haiku-5-5": Rate(0.50, 0.05, 2.50),  # over 100k prompt tokens, where a long-lived worker sits; a fifth of this below

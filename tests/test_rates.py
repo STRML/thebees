@@ -60,6 +60,14 @@ class LookupTests(unittest.TestCase):
         for model in ("gemini-helium", "gemini-helium-high", "gemini-helium-xhigh", "agy/gemini-helium-medium"):
             self.assertEqual(rates.lookup(model), expected, model)
 
+    def test_claude_5_6_rates_are_known(self):
+        opus = rates.Rate(4, 0.20, 20)
+        sonnet = rates.Rate(2, 0.10, 10)
+        for model in ("claude-opus-5-6", "claude-opus-5-6-high", "anthropic/claude-opus-5-6-medium"):
+            self.assertEqual(rates.lookup(model), opus, model)
+        for model in ("claude-sonnet-5-6", "claude-sonnet-5-6-high", "anthropic/claude-sonnet-5-6-medium"):
+            self.assertEqual(rates.lookup(model), sonnet, model)
+
     def test_the_agent_mix_adds_up(self):
         self.assertAlmostEqual(sum(rates.AGENT_MIX), 1.0)
 

@@ -61,13 +61,13 @@ The `index` is a capability score. A role only gets models inside its band, so a
 | Role | Band | Writes | Default models (index, seat, effort) |
 |---|---|---|---|
 | `simple` | 24 to 40 | yes | `claude-haiku-5-5` (30, claude, medium), `gpt-*-terra` (38, codex, medium) |
-| `worker` | 41 to 55 | yes | `gemini-helium-high` (51, agy, read only), `claude-sonnet-5-5` (52, claude, high), `gpt-*-sol` (55, codex, medium) |
-| `deep` | 56 to 62 | yes | `claude-opus-5-5` (56, claude, medium), `gemini-4-neon-high` (58, agy, read only), `gpt-*-astra` (61, codex, medium) |
+| `worker` | 41 to 55 | yes | `gemini-helium-high` (51, agy, read only), `claude-sonnet-5-6` (54, claude, high), `gpt-*-sol` (55, codex, medium) |
+| `deep` | 56 to 62 | yes | `gemini-4-neon-high` (58, agy, read only), `claude-opus-5-6` (60, claude, medium), `gpt-*-astra` (61, codex, medium) |
 | `verifier` | 56 to 62 | read only allowed | the `deep` models |
-| `verifier-lite` | 48 to 55 | read only allowed | `gemini-helium-high` (51, agy, read only), `claude-sonnet-5-5` (52), `gpt-*-sol` (55) |
+| `verifier-lite` | 48 to 55 | read only allowed | `gemini-helium-high` (51, agy, read only), `claude-sonnet-5-6` (54), `gpt-*-sol` (55) |
 
 Each `models:` entry names the seats that run it. Drop the models the user does not have. A Claude-only user fills `deep` and
-`verifier` with Opus, which sits at the floor of those bands. `verifier-lite` is for routine PR verification and `verifier` for
+`verifier` with Opus. `verifier-lite` is for routine PR verification and `verifier` for
 money, security, concurrency or a disputed finding; an agy-only user fills `verifier-lite` with `gemini-helium-high` (51) and `verifier` with `gemini-4-neon-high` (58). If a role ends up with no model from the user's seats, tell
 them: a role with no model cannot pick a seat, and `local.roles` may only name roles that have a band. Local models may sit
 below a band, because the band minimum is waived for them.

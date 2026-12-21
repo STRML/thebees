@@ -482,7 +482,7 @@ class InitE2E(CliE2E):
     def test_every_detected_writer_can_fill_the_worker_deep_and_verifier_bands(self):
         self.write_codex_catalog()
         cases = {
-            ("claude",): ("claude", "claude", "claude", "claude-opus-5-5"),
+            ("claude",): ("claude", "claude", "claude", "claude-opus-5-6"),
             ("codex",): ("codex", "codex", "codex", "gpt-*-astra"),
             ("claude", "codex", "agy"): ("codex", "codex", "codex", "gpt-*-astra"),
         }
@@ -499,7 +499,7 @@ class InitE2E(CliE2E):
 
     def test_a_lone_claude_codex_or_agy_can_fill_verifier_lite(self):
         self.write_codex_catalog()
-        for binary, model in (("claude", "claude-sonnet-5-5"), ("codex", "gpt-*-sol"), ("agy", "gemini-helium-high")):
+        for binary, model in (("claude", "claude-sonnet-5-6"), ("codex", "gpt-*-sol"), ("agy", "gemini-helium-high")):
             with self.subTest(binary=binary):
                 shutil.rmtree(self.bin)
                 os.makedirs(self.bin)
@@ -511,7 +511,7 @@ class InitE2E(CliE2E):
         self.write_codex_catalog()
         self.install("claude", "codex", "agy")
         self.init()
-        self.assertIn(self.starter_pick("verifier-lite")["model"], ("gpt-*-sol", "claude-sonnet-5-5", "gemini-helium-high"))
+        self.assertIn(self.starter_pick("verifier-lite")["model"], ("gpt-*-sol", "claude-sonnet-5-6", "gemini-helium-high"))
 
     def test_a_lone_agy_fills_the_verifier_band_with_neon(self):
         self.install("agy")
@@ -539,7 +539,7 @@ class InitE2E(CliE2E):
             "verifier-lite": {"min": 48, "max": 55, "writes": False},
         })
         efforts = {m["model"]: m.get("effort") for m in cfg["models"]}
-        self.assertEqual(efforts["claude-sonnet-5-5"], "high")
+        self.assertEqual(efforts["claude-sonnet-5-6"], "high")
         self.assertEqual(efforts["gpt-*-sol"], "medium")
         self.assertNotIn("claude-fable-5-2", efforts)
         self.assertFalse({"xhigh", "max"} & set(efforts.values()))
