@@ -744,6 +744,58 @@ class AgyMeterTest(CliCase):
         self.use(self.config(self.fake_agy("echo hello")))
         self.assertEqual(self.seats()["agy"]["score"], FAILED)
 
+    def test_agy_meter_prefers_usage_subcommand_and_cleans_fallback_conversation(self):
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
+        argv_log = os.path.join(self.tmp, "agy-argv.log")
+        payload = json.dumps({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"window": "weekly", "remaining_fraction": 0.75, "reset_time": week}],
+            }]}},
+        })
+        modern = self.script(
+            "agy-modern",
+            f"#!/usr/bin/env python3\nimport json, sys\nopen({argv_log!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\nprint({payload!r})\n",
+        )
+        self.use(self.config(modern))
+        self.assertAlmostEqual(self.seats()["agy"]["score"], 75 - 14 * 3, delta=1)
+        with open(argv_log) as f:
+            modern_calls = [json.loads(line) for line in f]
+        self.assertEqual(modern_calls, [["usage", "--json"]])
+
+        # Legacy binary without `agy usage --json` falls back to `-p /usage --output-format json` and cleans its conversation.
+        legacy_log = os.path.join(self.tmp, "agy-legacy.log")
+        legacy_payload = json.dumps({
+            "conversation_id": "legacy-usage-conv",
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{
+                "name": "Gemini Models",
+                "buckets": [{"window": "weekly", "remaining_fraction": 0.65, "reset_time": week}],
+            }]}},
+        })
+        legacy = self.script(
+            "agy-legacy",
+            f"#!/usr/bin/env python3\nimport json, sys\nopen({legacy_log!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"if sys.argv[1:3] == ['usage', '--json']:\n    print('unknown command: usage')\n    sys.exit(1)\n"
+            f"if sys.argv[1:3] == ['conversations', 'clean']:\n    sys.exit(0)\n"
+            f"print({legacy_payload!r})\n",
+        )
+        shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
+        self.use(self.config(legacy))
+        self.assertAlmostEqual(self.seats()["agy"]["score"], 65 - 14 * 3, delta=1)
+        with open(legacy_log) as f:
+            legacy_calls = [json.loads(line) for line in f]
+        self.assertEqual(
+            legacy_calls,
+            [
+                ["usage", "--json"],
+                ["-p", "/usage", "--output-format", "json"],
+                ["conversations", "clean", "--yes", "legacy-usage-conv"],
+            ],
+        )
+
     def test_agy_usage_json_preserves_float_precision_and_falls_back_to_quota_for_older_cli(self):
         week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
         payload = json.dumps({

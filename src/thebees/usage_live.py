@@ -1012,6 +1012,48 @@ def parse_agy_acp_usage_text(text):
     return out
 
 
+AGY_CLEAN_TIMEOUT = 10.0
+
+
+def clean_agy_conversation(command, session_id, *, timeout=AGY_CLEAN_TIMEOUT, env=None):
+    """Best-effort delete a throwaway `agy` conversation so swarm/probe runs do not clutter history.
+
+    Honors `THEBEES_KEEP_AGY_CONVERSATIONS=1` as a debug opt-out. Fail-soft on older `agy` binaries
+    or timeouts; never raises."""
+    if os.environ.get("THEBEES_KEEP_AGY_CONVERSATIONS", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if not command or not isinstance(session_id, str):
+        return False
+    sid = session_id.strip()
+    if not sid or sid.startswith("-") or any(ch.isspace() or ch == "\x00" for ch in sid):
+        return False
+    cmd = list(command)
+    if "--" in cmd:
+        return False
+    argv = [*cmd, "conversations", "clean", "--yes", sid]
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError:
+        return False
+    try:
+        proc.wait(timeout=max(0.5, float(timeout)))
+        return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        return False
+    except OSError:
+        return False
+
+
 def ask_agy_acp_usage(command, *, session_id=None, cwd=None, timeout=LIVE_READ_TIMEOUT, cancel=None, env=None):
     """Query `agy acp --stdio` with `/usage` (no model call). Returns `(info_dict, error_reason)`."""
     if cancel is not None and cancel.is_set():
@@ -1128,6 +1170,9 @@ def ask_agy_acp_usage(command, *, session_id=None, cwd=None, timeout=LIVE_READ_T
                     LIVE_PROCS.discard(proc)
     except OSError as exc:
         return None, f"cannot run {safe_exe(argv[0])}: {exc.strerror or exc}"
+    finally:
+        if not session_id and resolved_sid:
+            clean_agy_conversation(command, resolved_sid, env=env)
     if cancel is not None and cancel.is_set():
         return None, "cancelled"
     if timed_out.is_set():

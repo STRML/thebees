@@ -318,6 +318,29 @@ class RunCmdTests(unittest.TestCase):
         with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg):
             self.assertEqual(run_cmd.cmd_run(args), 2)
 
+    def test_oneshot_agy_cleans_up_its_conversation_after_run(self):
+        log_path = os.path.join(self.tmp.name, "agy-run.log")
+        fake_agy = os.path.join(self.tmp.name, "fake-agy")
+        with open(fake_agy, "w", encoding="utf-8") as handle:
+            handle.write(
+                f"#!/usr/bin/env python3\nimport json, sys\n"
+                f"open({log_path!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                f"if sys.argv[1:3] == ['conversations', 'clean']:\n    sys.exit(0)\n"
+                f"print(json.dumps({{'conversation_id': 'oneshot-agy-42', 'status': 'SUCCESS', 'response': 'done'}}))\n"
+            )
+        os.chmod(fake_agy, 0o755)
+        cfg = _sample_cfg()
+        cfg["seats"]["agy"] = {"kind": "agy", "command": [fake_agy]}
+        buf = io.StringIO()
+        args = self._parse("--harness", "agy", "--workspace", self.tmp.name, "--json", "say hi")
+        with mock.patch("thebees.run_cmd.thebees_config.load", return_value=cfg), mock.patch("sys.stdout", buf):
+            rc = run_cmd.cmd_run(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())["output"], "done")
+        with open(log_path, encoding="utf-8") as handle:
+            calls = [json.loads(line) for line in handle]
+        self.assertEqual(calls[-1], ["conversations", "clean", "--yes", "oneshot-agy-42"])
+
 
 if __name__ == "__main__":
     unittest.main()

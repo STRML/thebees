@@ -392,10 +392,31 @@ class Worker:
         except FileNotFoundError:
             return ""
 
+    def clean_agy_conversation(self, sid):
+        seat = getattr(self, "seat", None) or {}
+        if not sid or seat.get("kind") != "agy":
+            return False
+        cmd = list(seat.get("command") or ["agy"])
+        return usage_live.clean_agy_conversation(cmd, sid, env=base_env(self, sid))
+
+    def cleanup_agy_session(self):
+        seat = getattr(self, "seat", None) or {}
+        if seat.get("kind") != "agy" or not hasattr(self, "state_dir"):
+            return False
+        sid = self.session()
+        if not sid:
+            return False
+        with contextlib.suppress(FileNotFoundError, OSError):
+            os.remove(self.session_path())
+        return self.clean_agy_conversation(sid)
+
     def save_session(self, sid):
         if sid:
+            prev = self.session()
             with open(self.session_path(), "w", encoding="utf-8") as f:
                 f.write(sid)
+            if prev and prev != sid:
+                self.clean_agy_conversation(prev)
 
     def last_context(self):
         try:
@@ -411,11 +432,14 @@ class Worker:
                 json.dump({"session": sid, "ended_at": time.time(), "peak_context": int(peak_context)}, f)
 
     def drop_session(self):
+        prev = self.session() if hasattr(self, "state_dir") else ""
         for target in (self.session_path(), self.context_path(), self.cold_path(), self.path("usage")):
             try:
                 os.remove(target)
             except FileNotFoundError:
                 pass
+        if prev:
+            self.clean_agy_conversation(prev)
 
     def session_totals(self):
         try:
@@ -1000,9 +1024,12 @@ class Worker:
         parsed = parse_output(stdout)
         rotating = getattr(self, "cold_rotating", False)
         sid = parsed["session"] or self.created_session()
+        seat = getattr(self, "seat", None) or {}
+        readonly_agy = seat.get("kind") == "agy" and not thebees_config.writes(seat)
         commit_session = save and (not rotating or bool(sid))
         if commit_session:
-            self.save_session(sid)
+            if not readonly_agy:
+                self.save_session(sid)
             if count_turn and parsed["peak_context"] is None and (sid or resumed) and hasattr(self, "probe_agy_context"):
                 probed = self.probe_agy_context(sid or resumed)
                 if probed is not None:
@@ -1029,6 +1056,8 @@ class Worker:
         if compactions:
             usage = self.priced_total([usage, *compactions.values()])
         self.record_usage(usage, count_turn=count_turn, counted=counted)
+        if readonly_agy and sid:
+            self.clean_agy_conversation(sid)
         return parsed
 
     def created_session(self):
@@ -1540,6 +1569,7 @@ class Worker:
         if not problem:
             return None
         self.post(self.coordinator, f"{self.agent}: did not start. {problem}", kind="system")
+        self.cleanup_agy_session()
         self.set_state("retired", doing="refused: the room is local-only")
         return local.EXIT_REFUSED
 
@@ -1619,6 +1649,7 @@ class Worker:
         with contextlib.suppress(*store.redis_errors("RedisError")):
             if waiting_blocked or self.r.hget(store.k_member(self.room, self.agent), "state") == "blocked":
                 self.blocked_stop()
+        self.cleanup_agy_session()
         with contextlib.suppress(*store.redis_errors("RedisError")):
             self.set_state("retired", doing=self.stop_reason())
         return 0
@@ -1738,6 +1769,7 @@ class Worker:
         cut_off_path = self.path("cut-off")
         had_cut_off = os.path.exists(cut_off_path)
         ready_path = self.path(f"handoff.{os.getpid()}.ready")
+        old_agy_sid = self.session() if self.seat.get("kind") == "agy" else ""
         sent_brief_id = None
         proc = None
         try:
@@ -1782,6 +1814,10 @@ class Worker:
                     f"{self.agent} moved from {self.harness} to {seat['harness']}: {reason}",
                     kind="system",
                 )
+            if old_agy_sid:
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    os.remove(self.session_path())
+                self.clean_agy_conversation(old_agy_sid)
             return True
         except Exception as exc:
             if proc is not None:
@@ -1908,6 +1944,7 @@ class Worker:
 
     def retire(self, finished):
         first_line = (finished["body"].strip().splitlines() or [""])[0][:200]
+        self.cleanup_agy_session()
         self.set_state("retired", doing=first_line)
         return 0
 

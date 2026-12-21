@@ -132,7 +132,7 @@ so a Fable limit near zero throttles only Fable while leaving other models on th
 |---|---|---|
 | `claude` | The newer of the status line JSON (`session`) and a saved live read (`live`) from `<launcher> -p /usage --setting-sources '' --strict-mcp-config` (zero tokens, no model turn), refreshed when older than `refresh_minutes`. Uses `account:`, `CLAUDE_CONFIG_DIR` in `launcher`, or a `claude-*` launcher name. Also reads Fable's own weekly limit | `claude` on PATH (and optionally `thebees headroom tee` in the status line for in-session updates) |
 | `codex` | The newer by timestamp of the newest `rate_limits` across `$CODEX_HOME/sessions` rollouts (`session`) and a saved live read (`live`) from `<launcher> app-server` (`account/rateLimits/read`, zero tokens), refreshed when older than `refresh_minutes`. An out-of-credits or `ordinaryUsageAllowed: false` reading throttles the seat, and a later reading recovers it. A reached limit is judged only by the windows of the reading that reports it. A named limit (`primary` or `secondary`) stands until its own window has rolled, and with no usable window of its own it stands until a newer reading clears it. Windows borrowed from an older reading only draw the bars | Nothing |
-| `agy` | `agy -p /quota`, cached for five minutes per command, so seats that run different agys never share a reading. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
+| `agy` | `agy usage --json` (falling back to `-p /usage --output-format json` / `-p /quota`), cached for five minutes per command, so seats that run different agys never share a reading. `meter: {agy: "Claude and GPT models"}` reads another pool | Nothing |
 | `{command: [...]}` | The last line the command prints: a JSON number, `null`, `"throttled"` or `"reserved"` | A command that exits 0 |
 
 Live readings are refreshed when the newest reading is older than `headroom.refresh_minutes` (default `10`; `0` turns live
@@ -154,7 +154,7 @@ window of no sensible length, or one with no used percent, is no data. A reset t
 are read together under one 12 second deadline, and a meter that is late is a failed one: its process group is killed and its
 scratch folder removed before the read returns, so it leaves nothing behind. The same happens when `thebees headroom` is stopped by
 SIGTERM (exit `143`), SIGINT or SIGHUP, and no failure is remembered. A hung agy holds up only seats that run the
-same agy command. A meter command gets no stdin. A failed `agy -p /quota` or meter command is remembered for two minutes and not run again in that time.
+same agy command. A meter command gets no stdin. A failed `agy` quota probe or meter command is remembered for two minutes and not run again in that time.
 
 Spawn reads the scores before it takes any lock, and runs only the meters of seats that serve a model in the role's band and may take its work, so a read-only seat is not read
 for a role that writes. A slow meter or picker never holds a lock. That holds in every room mode except local-only, where the picker never

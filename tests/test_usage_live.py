@@ -1062,6 +1062,111 @@ class ReviewFixTest(LiveCase):
         self.assertEqual(parsed["peak_context"], 212450)
         self.assertEqual(saved_ctx, [("conv-123", 212450)])
 
+    def test_clean_agy_conversation_invokes_cli_and_honors_guards_and_opt_out(self):
+        log_path = os.path.join(self.tmp, "clean-argv.log")
+        fake_agy = self.script(
+            "fake-agy-clean",
+            f"#!/usr/bin/env python3\nimport json, sys\nwith open({log_path!r}, 'a') as f:\n    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        )
+        self.assertTrue(usage_live.clean_agy_conversation([fake_agy], "conv-abc-123"))
+        with open(log_path) as f:
+            calls = [json.loads(line) for line in f]
+        self.assertEqual(calls, [["conversations", "clean", "--yes", "conv-abc-123"]])
+
+        # Flag injection, whitespace, empty IDs, and `--` in command are refused without spawning.
+        for bad in ("", "   ", "--all", "a b", "bad\nid"):
+            self.assertFalse(usage_live.clean_agy_conversation([fake_agy], bad))
+        self.assertFalse(usage_live.clean_agy_conversation([fake_agy, "--"], "conv-xyz"))
+
+        # Opt-out env var skips deletion.
+        with mock.patch.dict(os.environ, {"THEBEES_KEEP_AGY_CONVERSATIONS": "1"}):
+            self.assertFalse(usage_live.clean_agy_conversation([fake_agy], "conv-keep"))
+
+        with open(log_path) as f:
+            calls_after = [json.loads(line) for line in f]
+        self.assertEqual(len(calls_after), 1)
+
+    def test_ask_agy_acp_usage_cleans_ephemeral_session_but_keeps_resumed_session(self):
+        fake_acp = self.script(
+            "fake-agy-acp-ephemeral",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    mid, m = msg.get('id'), msg.get('method')\n"
+            "    if m == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1}}), flush=True)\n"
+            "    elif m == 'session/new':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'ephem-999'}}), flush=True)\n"
+            "    elif m == 'session/resume':\n"
+            "        sid = msg['params']['sessionId']\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid}}), flush=True)\n"
+            "    elif m == 'session/prompt':\n"
+            "        sid = msg['params']['sessionId']\n"
+            "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':100,'size':1000}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}), flush=True)\n",
+        )
+        cleaned = []
+        with mock.patch("thebees.usage_live.clean_agy_conversation", side_effect=lambda cmd, sid, **kw: cleaned.append(sid) or True):
+            info_new, err_new = usage_live.ask_agy_acp_usage([fake_acp], cwd=self.tmp, timeout=5.0)
+            info_res, err_res = usage_live.ask_agy_acp_usage([fake_acp], session_id="live-123", cwd=self.tmp, timeout=5.0)
+        self.assertEqual(err_new, "")
+        self.assertEqual(err_res, "")
+        self.assertEqual(info_new["session_id"], "ephem-999")
+        self.assertEqual(info_res["session_id"], "live-123")
+        self.assertEqual(cleaned, ["ephem-999"])
+
+    def test_agy_worker_cleans_readonly_immediately_and_writable_on_rotate_drop_and_retire(self):
+        from thebees import worker
+
+        def make_worker(writes):
+            w = worker.Worker.__new__(worker.Worker)
+            w.room, w.agent, w.key = "r1", "w-agy", "w-agy"
+            w.workspace = self.tmp
+            w.state_dir = self.tmp
+            w.seat = {"kind": "agy", "writes": writes, "command": ["agy"]}
+            w.cold_context_tokens = 0.0
+            w.cold_minutes = 0.0
+            w.cold_rotating = False
+            w.model = "gemini-4-neon"
+            w.r = None
+            w.clear_cold_rotating = lambda: None
+            w.clear_failover_note = lambda: None
+            w.turn_usage = lambda parsed, resumed, save=True: worker.NO_USAGE
+            w.uncounted_compactions = lambda: ({}, None)
+            w.record_usage = lambda *a, **kw: None
+            w.set_state = lambda *a, **kw: None
+            return w
+
+        cleaned = []
+        with mock.patch("thebees.usage_live.clean_agy_conversation", side_effect=lambda cmd, sid, **kw: cleaned.append(sid) or True):
+            # Read-only agy cleans right after record_turn and does not write a session file.
+            ro = make_worker(writes=False)
+            ro_out = json.dumps({"conversation_id": "ro-conv-1", "status": "SUCCESS", "response": "ok"})
+            ro.record_turn(ro_out, "")
+            self.assertEqual(ro.session(), "")
+            self.assertEqual(cleaned, ["ro-conv-1"])
+
+            # Writable agy keeps active session across turns, cleans replaced session on rotation,
+            # cleans on drop_session, and cleans on retire.
+            rw = make_worker(writes=True)
+            rw.record_turn(json.dumps({"conversation_id": "rw-conv-1", "status": "SUCCESS", "response": "ok"}), "")
+            self.assertEqual(rw.session(), "rw-conv-1")
+            self.assertEqual(cleaned, ["ro-conv-1"])
+
+            rw.save_session("rw-conv-2")
+            self.assertEqual(rw.session(), "rw-conv-2")
+            self.assertEqual(cleaned, ["ro-conv-1", "rw-conv-1"])
+
+            rw.drop_session()
+            self.assertEqual(rw.session(), "")
+            self.assertEqual(cleaned, ["ro-conv-1", "rw-conv-1", "rw-conv-2"])
+
+            rw.save_session("rw-conv-3")
+            rw.retire({"body": "done"})
+            self.assertEqual(rw.session(), "")
+            self.assertEqual(cleaned, ["ro-conv-1", "rw-conv-1", "rw-conv-2", "rw-conv-3"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -118,7 +118,7 @@ processes, one refresher at a time). Ask how the user wants each seat read:
   line in each account's settings if desired.
 - A `codex` seat reads the newest rollout under `$CODEX_HOME/sessions`, and refreshes live via `codex app-server` when stale
   (so recovered credits are noticed with no new session). It needs nothing.
-- An `agy` seat asks `agy -p /quota` and caches it for five minutes. It needs nothing. A `command:` on it must be a non-empty list of strings.
+- An `agy` seat asks `agy usage --json` (falling back to `agy -p /usage --output-format json` and `agy -p /quota`) and caches it for five minutes. It needs nothing. A `command:` on it must be a non-empty list of strings.
 - An `omp` seat that draws a Claude plan gets `meter: claude` and `account: <config dir name>`.
 - Anything else can use `meter: {command: [...]}`, a command that prints one JSON number, `null`, `"throttled"` or `"reserved"`.
 - If the user runs a model with its own sub-limit (such as Fable on Claude), add `limit: fable` on that model entry so a

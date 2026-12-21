@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from thebees import blocks, headroom, isolate, lenses, local, review_gate, spawn, store, worker
+from thebees import blocks, headroom, isolate, lenses, local, review_gate, spawn, store, usage_live, worker
 from thebees import config as thebees_config
 
 READONLY_KINDS = ("claude", "codex", "agy")
@@ -394,6 +394,8 @@ def cmd_run(args) -> int:
         elapsed = round(time.monotonic() - started, 2)
 
     parsed = worker.parse_output(stdout) if seat["kind"] != "cmd" else {"text": stdout}
+    if seat["kind"] == "agy" and parsed.get("session"):
+        usage_live.clean_agy_conversation(list(seat.get("command") or ["agy"]), parsed["session"], env=env)
     output = (parsed.get("text") or "").strip()
     if not output and code == 0:
         output = stdout.strip()
