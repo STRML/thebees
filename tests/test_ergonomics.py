@@ -539,7 +539,7 @@ class InitE2E(CliE2E):
             "verifier-lite": {"min": 48, "max": 55, "writes": False},
         })
         efforts = {m["model"]: m.get("effort") for m in cfg["models"]}
-        self.assertEqual(efforts["claude-sonnet-5-6"], "high")
+        self.assertEqual(efforts["claude-sonnet-5-6"], "medium")
         self.assertEqual(efforts["gpt-*-sol"], "medium")
         self.assertNotIn("claude-fable-5-2", efforts)
         self.assertFalse({"xhigh", "max"} & set(efforts.values()))

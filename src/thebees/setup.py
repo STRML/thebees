@@ -18,7 +18,7 @@ HARNESSES = ("claude", "codex", "omp", "agy")
 STARTER_MODELS = {
     "claude": [
         {"model": "claude-haiku-5-5", "index": 30, "effort": "medium"},
-        {"model": "claude-sonnet-5-6", "index": 54, "effort": "high"},
+        {"model": "claude-sonnet-5-6", "index": 54, "effort": "medium"},
         {"model": "claude-opus-5-6", "index": 60, "effort": "medium"},
     ],
     "codex": [

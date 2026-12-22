@@ -275,7 +275,7 @@ class ExampleConfigTest(unittest.TestCase):
         self.assertEqual(models, {
             "gpt-*-astra": (61, ["codex"], "medium"), "claude-opus-5-6": (60, ["claude"], "medium"),
             "gemini-4-neon-high": (58, ["agy"], None), "gpt-*-sol": (55, ["codex"], "medium"),
-            "claude-sonnet-5-6": (54, ["claude"], "high"), "gemini-helium-high": (51, ["agy"], None),
+            "claude-sonnet-5-6": (54, ["claude"], "medium"), "gemini-helium-high": (51, ["agy"], None),
             "gpt-*-terra": (38, ["codex"], "medium"), "claude-haiku-5-5": (30, ["claude"], "medium"),
         })
 
