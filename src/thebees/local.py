@@ -24,7 +24,6 @@ PROBE_TIMEOUT = 2
 STATS_MAX_BYTES = 1_000_000
 MAX_COUNTER = 1_000_000_000
 ROUTER_STATS_PATHS = ("/stats.json", "/router.json")
-ROUTER_GROUP_STATES = frozenset({"serving", "drained", "down", "borrowed"})
 MODES = ("prefer", "only")
 EXIT_REFUSED = 5
 
@@ -117,9 +116,9 @@ def _parse_flag(obj, key):
 
 
 def _parse_nonneg(obj, key):
-    if key not in obj or obj[key] is None:
+    value = obj.get(key)
+    if value is None:
         return None
-    value = obj[key]
     if isinstance(value, bool):
         raise ValueError(key)
     if isinstance(value, int):
@@ -146,23 +145,6 @@ def is_router_stats_url(url):
     except ValueError:
         return False
     return path.endswith(ROUTER_STATS_PATHS)
-
-
-def _looks_like_router_payload(data):
-    total = data.get("total")
-    if isinstance(total, dict) and "inflight" in total:
-        return True
-    cluster = data.get("cluster")
-    if isinstance(cluster, dict) and any(k in cluster for k in ("admission", "boxes", "switcher")):
-        return True
-    groups = data.get("groups")
-    if isinstance(groups, dict):
-        for group in groups.values():
-            if not isinstance(group, dict):
-                return False
-            if any(k in group for k in ("inflight", "down", "drained")) or group.get("state") in ROUTER_GROUP_STATES:
-                return True
-    return False
 
 
 def _mirrored_followers(data, groups):
@@ -198,24 +180,21 @@ def _mirrored_followers(data, groups):
     return set()
 
 
-def parse_router_stats(raw, *, expect_stats=False):
+def parse_router_stats(raw):
     """Parse an mlx-router `/stats.json` or `/router.json` payload into `(stats | None, note)`.
 
-    Non-router 2xx bodies return `(None, "")` unless `expect_stats=True`.
     Malformed JSON, deeply nested payloads, or invalid fields fail soft with `(None, "malformed stats")`."""
     if not raw.strip():
-        return (None, "malformed stats") if expect_stats else (None, "")
+        return None, "malformed stats"
     try:
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("root")
-        if not expect_stats and not _looks_like_router_payload(data):
-            return None, ""
         has_groups = data.get("groups") is not None
         has_cluster = data.get("cluster") is not None
         has_total = data.get("total") is not None
         if not (has_groups or has_cluster or has_total):
-            return (None, "malformed stats") if expect_stats else (None, "")
+            return None, "malformed stats"
 
         groups = data["groups"] if has_groups else {}
         if not isinstance(groups, dict):
@@ -254,6 +233,10 @@ def parse_router_stats(raw, *, expect_stats=False):
             cluster = data["cluster"]
             if not isinstance(cluster, dict):
                 raise ValueError("cluster")
+            switcher = cluster.get("switcher")
+            if switcher is not None and not isinstance(switcher, dict):
+                raise ValueError("switcher")
+            switcher_enabled = _parse_flag(switcher, "enabled") if isinstance(switcher, dict) else None
             admission = cluster.get("admission")
             if admission is not None:
                 if not isinstance(admission, dict):
@@ -263,13 +246,12 @@ def parse_router_stats(raw, *, expect_stats=False):
                 waiters = _parse_nonneg(admission, "waiters")
                 recovery_waiters = _parse_nonneg(admission, "recovery_waiters")
                 # In mlx-router, `waiters` already includes `recovery_waiters`.
-                queued = waiters if waiters is not None else (recovery_waiters or 0)
+                queued = max(waiters or 0, recovery_waiters or 0)
             boxes = cluster.get("boxes")
             if boxes is not None:
                 if not isinstance(boxes, dict):
                     raise ValueError("boxes")
-                total_boxes = len(boxes)
-                healthy_boxes = 0
+                box_healthy = 0
                 for box in boxes.values():
                     if not isinstance(box, dict):
                         raise ValueError("box")
@@ -277,10 +259,13 @@ def parse_router_stats(raw, *, expect_stats=False):
                     poll = _parse_flag(box, "poll_ok")
                     adm = _parse_flag(box, "admitting")
                     if quar is not True and poll is not False and adm is not False:
-                        healthy_boxes += 1
+                        box_healthy += 1
                     n = _parse_nonneg(box, "in_flight")
                     if n is not None:
                         box_inflights.append(n)
+                if switcher_enabled is not False:
+                    total_boxes = len(boxes)
+                    healthy_boxes = box_healthy
 
         if total_inflight is not None:
             inflight = total_inflight
@@ -319,7 +304,7 @@ def fetch_probe_once(url, timeout=PROBE_TIMEOUT, *, expect_stats=False):
         return False, failure_reason(exc, timeout=timeout), None, ""
     if len(body) > STATS_MAX_BYTES:
         return True, "", None, "stats too large"
-    stats, stats_note = parse_router_stats(body, expect_stats=True)
+    stats, stats_note = parse_router_stats(body)
     return True, "", stats, stats_note
 
 
@@ -455,7 +440,12 @@ def seat_row(cfg, name, taken, answer, stats=None, stats_note=""):
     if blocked:
         score = None
     elif up and effective_free:
-        score = ((bonus if not queued else 0.0) + 100.0 * effective_free / size) * health / (1.0 + queued)
+        free_pct = (
+            (effective_free * 10_000 // size) / 100.0
+            if size.bit_length() > 1000
+            else 100.0 * effective_free / size
+        )
+        score = ((bonus if not queued else 0.0) + free_pct) * health / (1.0 + queued)
         load_parts = [f"inflight {inflight}"] if inflight else []
         if queued:
             load_parts.append(f"queued {queued}")

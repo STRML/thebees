@@ -76,7 +76,7 @@ def read_file(path):
 
 
 def _redact_url_userinfo(url):
-    return re.sub(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@", r"\1***@", url)
+    return re.sub(r"^(\s*[A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@", r"\1***@", url)
 
 
 def check_seat_url(name, entry, key):
