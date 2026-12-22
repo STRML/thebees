@@ -75,6 +75,25 @@ def read_file(path):
     return raw
 
 
+def _redact_url_userinfo(url):
+    return re.sub(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@", r"\1***@", url)
+
+
+def check_seat_url(name, entry, key):
+    url = entry.get(key)
+    if url is None:
+        return
+    if not isinstance(url, str):
+        raise SystemExit(f"thebees config: seats.{name}.{key} must be an http or https URL, got {type(url).__name__}")
+    try:
+        text, _ = isolate.parse_endpoint(url)
+    except ValueError as exc:
+        raise SystemExit(
+            f"thebees config: seats.{name}.{key} {_redact_url_userinfo(url)!r} is refused: {exc}"
+        ) from None
+    entry[key] = text
+
+
 def check_seat(name, entry):
     if entry.get("kind") not in KINDS:
         raise SystemExit(f"thebees config: seat '{name}' has kind {entry.get('kind')!r}; use one of {KINDS}")
@@ -101,12 +120,8 @@ def check_seat(name, entry):
         raise SystemExit(f"thebees config: seats.{name}.local must be true or false, got {entry['local']!r}")
     if entry["kind"] not in LOCAL_KINDS:
         raise SystemExit(f"thebees config: seats.{name} is a {entry['kind']} seat; local seats are one of {LOCAL_KINDS}")
-    probe = entry.get("probe")
-    if probe is not None and not (isinstance(probe, str) and probe.startswith(("http://", "https://"))):
-        raise SystemExit(f"thebees config: seats.{name}.probe must be an http or https URL, got {probe!r}")
-    stats_url = entry.get("stats_url")
-    if stats_url is not None and not (isinstance(stats_url, str) and stats_url.startswith(("http://", "https://"))):
-        raise SystemExit(f"thebees config: seats.{name}.stats_url must be an http or https URL, got {stats_url!r}")
+    check_seat_url(name, entry, "probe")
+    check_seat_url(name, entry, "stats_url")
     probe_timeout = entry.get("probe_timeout")
     if "probe_timeout" in entry and (
         probe_timeout is None or not is_finite(probe_timeout) or not 0 < probe_timeout <= MAX_PROBE_TIMEOUT
