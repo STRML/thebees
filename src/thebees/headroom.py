@@ -1097,8 +1097,11 @@ def read_cloud(
 
 
 def read_local(row):
-    return {**summarize({}, "local", row["score"], row["reason"]),
-            "capacity": row["capacity"], "used": row["used"], "free": row["free"]}
+    out = {**summarize({}, "local", row["score"], row["reason"]),
+           "capacity": row["capacity"], "used": row["used"], "free": row["free"]}
+    if row.get("cluster") is not None:
+        out["cluster"] = row["cluster"]
+    return out
 
 
 def read_safely(cfg, name, now, **opts):
@@ -1762,6 +1765,10 @@ def print_table(seats):
     rows = [("SEAT", "KIND", "METER", "SCORE", "AGE", "SOURCE", "WINDOWS", "NOTE")]
     for name, reading in seats.items():
         detail = describe_windows(reading) or (f"{reading['used']}/{reading['capacity']} slots used" if "capacity" in reading else "")
+        cluster = reading.get("cluster")
+        if cluster:
+            live = f"inflight {cluster['inflight']}, queued {cluster['queued']}"
+            detail = f"{detail}; {live}" if detail else live
         rows.append((
             name, reading["kind"], reading["meter"] or "-", score_text(reading["score"]),
             ago(reading["age_s"]), reading.get("source") or "-", detail or "-", reading["note"] or "-",

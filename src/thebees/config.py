@@ -93,8 +93,9 @@ def check_seat(name, entry):
             raise SystemExit(f"thebees config: seats.{name}.command must be a non-empty list of strings")
         isolate.refuse_terminator(command, f"thebees config: seats.{name}.command")
     if not is_local(entry):
-        if "probe_timeout" in entry:
-            raise SystemExit(f"thebees config: seats.{name}.probe_timeout is only for a local seat (local: true)")
+        for key in ("probe_timeout", "stats_url"):
+            if key in entry:
+                raise SystemExit(f"thebees config: seats.{name}.{key} is only for a local seat (local: true)")
         return
     if entry["local"] is not True:
         raise SystemExit(f"thebees config: seats.{name}.local must be true or false, got {entry['local']!r}")
@@ -103,6 +104,9 @@ def check_seat(name, entry):
     probe = entry.get("probe")
     if probe is not None and not (isinstance(probe, str) and probe.startswith(("http://", "https://"))):
         raise SystemExit(f"thebees config: seats.{name}.probe must be an http or https URL, got {probe!r}")
+    stats_url = entry.get("stats_url")
+    if stats_url is not None and not (isinstance(stats_url, str) and stats_url.startswith(("http://", "https://"))):
+        raise SystemExit(f"thebees config: seats.{name}.stats_url must be an http or https URL, got {stats_url!r}")
     probe_timeout = entry.get("probe_timeout")
     if "probe_timeout" in entry and (
         probe_timeout is None or not is_finite(probe_timeout) or not 0 < probe_timeout <= MAX_PROBE_TIMEOUT

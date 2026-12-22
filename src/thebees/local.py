@@ -10,16 +10,20 @@ import concurrent.futures
 import datetime
 import http.client
 import json
+import math
 import os
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from thebees import config as thebees_config
 from thebees import store
 
 PROBE_TIMEOUT = 2
+STATS_MAX_BYTES = 1_000_000
+ROUTER_STATS_PATHS = ("/stats.json", "/router.json")
 MODES = ("prefer", "only")
 EXIT_REFUSED = 5
 
@@ -97,15 +101,205 @@ def failure_reason(exc, timeout=PROBE_TIMEOUT):
     return str(cause) or type(cause).__name__
 
 
-def probe_once(url, timeout=PROBE_TIMEOUT):
+def _nonneg_int(value):
+    """Strict non-negative integer (rejects bools, floats that aren't finite ints, negatives, and strings)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        return None
+    n = int(value)
+    return n if n >= 0 else None
+
+
+def _decode_json_object(raw, *, expect_stats):
+    if isinstance(raw, (bytes, bytearray, str)):
+        if not raw.strip():
+            return None, "malformed stats" if expect_stats else ""
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return None, "malformed stats" if expect_stats else ""
+    else:
+        data = raw
+    if not isinstance(data, dict):
+        return None, "malformed stats" if expect_stats else ""
+    return data, ""
+
+
+def _parse_flag(obj, key):
+    val = obj.get(key)
+    if val is None:
+        return None, True
+    if not isinstance(val, bool):
+        return None, False
+    return val, True
+
+
+def _parse_nonneg_field(obj, key):
+    if key not in obj or obj[key] is None:
+        return None, True
+    n = _nonneg_int(obj[key])
+    return n, n is not None
+
+
+def is_router_stats_url(url):
+    if not isinstance(url, str):
+        return False
+    path = urllib.parse.urlsplit(url).path.rstrip("/")
+    return path.endswith(ROUTER_STATS_PATHS)
+
+
+def parse_router_stats(raw, *, expect_stats=False):
+    """Parse an mlx-router `/stats.json` or `/router.json` payload into `(stats | None, note)`.
+
+    Non-router 2xx bodies (e.g. `{"status": "ok"}` or `ok`) return `(None, "")` unless `expect_stats=True`.
+    Malformed JSON or invalid recognized fields fail soft and return `(None, "malformed stats")`."""
+    data, note = _decode_json_object(raw, expect_stats=expect_stats)
+    if data is None:
+        return None, note
+
+    has_groups = data.get("groups") is not None
+    has_cluster = data.get("cluster") is not None
+    has_total = data.get("total") is not None
+    if not (has_groups or has_cluster or has_total):
+        return (None, "malformed stats") if expect_stats else (None, "")
+
+    bad = (None, "malformed stats")
+    total_groups = serving_groups = group_inflight = 0
+    saw_group_inflight = False
+    if has_groups:
+        groups = data["groups"]
+        if not isinstance(groups, dict):
+            return bad
+        for group in groups.values():
+            if not isinstance(group, dict):
+                return bad
+            total_groups += 1
+            state = group.get("state")
+            if isinstance(state, str):
+                serving = state == "serving"
+            elif state is not None:
+                return bad
+            else:
+                down, ok_d = _parse_flag(group, "down")
+                drained, ok_r = _parse_flag(group, "drained")
+                if not (ok_d and ok_r):
+                    return bad
+                serving = not down and not drained
+            serving_groups += int(serving)
+            n, ok = _parse_nonneg_field(group, "inflight")
+            if not ok:
+                return bad
+            if n is not None:
+                group_inflight += n
+                saw_group_inflight = True
+
+    total_inflight = None
+    if has_total:
+        total = data["total"]
+        if not isinstance(total, dict):
+            return bad
+        total_inflight, ok = _parse_nonneg_field(total, "inflight")
+        if not ok:
+            return bad
+
+    queued = box_inflight = 0
+    holding = down_draining = saw_box_inflight = False
+    cluster_state = healthy_boxes = total_boxes = None
+    if has_cluster:
+        cluster = data["cluster"]
+        if not isinstance(cluster, dict):
+            return bad
+        cluster_state = cluster.get("state")
+        if cluster_state is not None and not isinstance(cluster_state, str):
+            return bad
+        admission = cluster.get("admission")
+        if admission is not None:
+            if not isinstance(admission, dict):
+                return bad
+            h, ok_h = _parse_flag(admission, "holding")
+            d, ok_d = _parse_flag(admission, "down_draining")
+            if not (ok_h and ok_d):
+                return bad
+            holding, down_draining = bool(h), bool(d)
+            for key in ("waiters", "recovery_waiters"):
+                n, ok = _parse_nonneg_field(admission, key)
+                if not ok:
+                    return bad
+                queued += n or 0
+        boxes = cluster.get("boxes")
+        if boxes is not None:
+            if not isinstance(boxes, dict):
+                return bad
+            total_boxes = len(boxes)
+            healthy_boxes = 0
+            for box in boxes.values():
+                if not isinstance(box, dict):
+                    return bad
+                quar, ok_q = _parse_flag(box, "quarantined")
+                poll, ok_p = _parse_flag(box, "poll_ok")
+                adm, ok_a = _parse_flag(box, "admitting")
+                if not (ok_q and ok_p and ok_a):
+                    return bad
+                if quar is not True and poll is not False and adm is not False:
+                    healthy_boxes += 1
+                n, ok = _parse_nonneg_field(box, "in_flight")
+                if not ok:
+                    return bad
+                if n is not None:
+                    box_inflight += n
+                    saw_box_inflight = True
+
+    if total_inflight is not None:
+        inflight = total_inflight
+    elif saw_group_inflight:
+        inflight = group_inflight
+    elif saw_box_inflight:
+        inflight = box_inflight
+    else:
+        inflight = 0
+
+    return {
+        "inflight": inflight,
+        "queued": queued,
+        "serving_groups": serving_groups,
+        "total_groups": total_groups,
+        "holding": holding,
+        "down_draining": down_draining,
+        "cluster_state": cluster_state,
+        "healthy_boxes": healthy_boxes,
+        "total_boxes": total_boxes,
+    }, ""
+
+
+def fetch_probe_once(url, timeout=PROBE_TIMEOUT, *, expect_stats=False):
+    """Fetch `url` once without proxies, returning `(up, reason, stats, stats_note)`."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(url, timeout=timeout):
-            return True, ""
+        with opener.open(url, timeout=timeout) as response:
+            body = response.read(STATS_MAX_BYTES)
     except urllib.error.HTTPError as exc:
-        return False, f"HTTP {exc.code}"
+        return False, f"HTTP {exc.code}", None, ""
     except (OSError, http.client.HTTPException, ValueError) as exc:
-        return False, failure_reason(exc, timeout=timeout)
+        return False, failure_reason(exc, timeout=timeout), None, ""
+    stats, stats_note = parse_router_stats(body, expect_stats=expect_stats)
+    return True, "", stats, stats_note
+
+
+def fetch_probe(url, timeout=PROBE_TIMEOUT, *, expect_stats=False):
+    """`(up, why not, stats, stats_note)` bounded by `timeout` seconds, name lookup included."""
+    answer = []
+    thread = threading.Thread(
+        target=lambda: answer.append(fetch_probe_once(url, timeout=timeout, expect_stats=expect_stats)),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(timeout)
+    return answer[0] if answer else (False, f"timed out after {timeout:g}s", None, "")
+
+
+def probe_once(url, timeout=PROBE_TIMEOUT):
+    return fetch_probe_once(url, timeout=timeout)[:2]
 
 
 def probe(url, timeout=PROBE_TIMEOUT):
@@ -113,23 +307,59 @@ def probe(url, timeout=PROBE_TIMEOUT):
 
     The lookup has no timeout of its own, so the request runs in a thread that is given up on at the deadline.
     Proxy settings are ignored."""
-    answer = []
-    thread = threading.Thread(target=lambda: answer.append(probe_once(url, timeout=timeout)), daemon=True)
-    thread.start()
-    thread.join(timeout)
-    return answer[0] if answer else (False, f"timed out after {timeout:g}s")
+    return fetch_probe(url, timeout=timeout)[:2]
+
+
+def probe_stats_all(cfg, *, include_stats_url=True):
+    """`{seat: (up, reason, stats, stats_note)}`, asking each distinct `(URL, timeout, expect_stats)` once, together."""
+    seat_specs = {}
+    distinct = set()
+    for name in seat_names(cfg):
+        entry = cfg["seats"][name]
+        timeout = probe_timeout(cfg, name)
+        probe_url = entry.get("probe")
+        stats_url = entry.get("stats_url") if include_stats_url else None
+        p_spec = (probe_url, timeout, is_router_stats_url(probe_url) or probe_url == stats_url) if probe_url else None
+        s_spec = (stats_url, timeout, True) if stats_url else None
+        seat_specs[name] = (p_spec, s_spec)
+        if p_spec:
+            distinct.add(p_spec)
+        if s_spec:
+            distinct.add(s_spec)
+    ordered = sorted(distinct)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ordered))) as executor:
+        answers = dict(zip(
+            ordered,
+            executor.map(lambda spec: fetch_probe(spec[0], timeout=spec[1], expect_stats=spec[2]), ordered),
+        ))
+    out = {}
+    for name, (p_spec, s_spec) in seat_specs.items():
+        if p_spec and s_spec and p_spec == s_spec:
+            out[name] = answers[p_spec]
+        elif p_spec and s_spec:
+            up, why, p_stats, p_note = answers[p_spec]
+            s_up, s_why, s_stats, s_note = answers[s_spec]
+            if not up:
+                out[name] = (False, why, None, "")
+            elif s_stats is not None:
+                out[name] = (True, "", s_stats, s_note)
+            elif p_stats is not None:
+                out[name] = (True, "", p_stats, p_note or s_note)
+            else:
+                note = s_note or (f"stats unavailable: {s_why}" if not s_up else "")
+                out[name] = (True, "", None, note)
+        elif s_spec:
+            out[name] = answers[s_spec]
+        elif p_spec:
+            out[name] = answers[p_spec]
+        else:
+            out[name] = (True, "", None, "")
+    return out
 
 
 def probe_all(cfg):
     """{seat: (up, why not)}, asking each distinct (URL, timeout) once, together. A seat without a probe counts as up."""
-    specs = {
-        name: (cfg["seats"][name].get("probe"), probe_timeout(cfg, name))
-        for name in seat_names(cfg)
-    }
-    distinct = sorted({spec for spec in specs.values() if spec[0]})
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(distinct))) as executor:
-        answers = dict(zip(distinct, executor.map(lambda spec: probe(spec[0], timeout=spec[1]), distinct)))
-    return {name: answers[spec] if spec[0] else (True, "") for name, spec in specs.items()}
+    return {name: answer[:2] for name, answer in probe_stats_all(cfg, include_stats_url=False).items()}
 
 
 def pool_usage(r, cfg, skip=None):
@@ -146,13 +376,57 @@ def pool_usage(r, cfg, skip=None):
     return used
 
 
-def seat_row(cfg, name, taken, answer):
+def seat_row(cfg, name, taken, answer, stats=None, stats_note=""):
     pool_name, size = thebees_config.pool(cfg, name), capacity(cfg, name)
     up, why = answer
     free = max(0, size - taken)
     bonus = (cfg.get("local") or {}).get("bonus", 0.0)
     reasons = ([] if up else [why or "down"]) + ([f"pool {pool_name} full ({taken}/{size})"] if not free else [])
-    return {
+    score = bonus + 100 * free / size if up and free else None
+    if stats is not None and up:
+        total_groups = stats["total_groups"]
+        serving_groups = stats["serving_groups"]
+        inflight = stats["inflight"]
+        queued = stats["queued"]
+        if total_groups > 0 and serving_groups == 0:
+            up = False
+            score = None
+            reasons.append("no serving groups")
+        elif stats["total_boxes"] and stats["healthy_boxes"] == 0 and total_groups == 0:
+            up = False
+            score = None
+            reasons.append("no healthy boxes")
+        elif stats["down_draining"]:
+            score = None
+            reasons.append("cluster draining")
+        elif stats["holding"]:
+            score = None
+            reasons.append("cluster holding")
+        else:
+            if total_groups > 0 and serving_groups < total_groups:
+                reasons.append(f"{serving_groups}/{total_groups} groups serving")
+            cluster_load = inflight + queued
+            effective_used = max(taken, cluster_load)
+            effective_free = max(0, size - effective_used)
+            if not effective_free:
+                score = None
+                if free:
+                    reasons.append(f"cluster busy ({cluster_load}/{size})")
+            else:
+                health_factor = serving_groups / total_groups if total_groups > 0 else 1.0
+                queue_penalty = 1.0 / (1.0 + queued) if queued > 0 else 1.0
+                effective_bonus = bonus if queued == 0 else 0.0
+                score = (effective_bonus + 100.0) * (effective_free / size) * health_factor * queue_penalty
+                load_parts = []
+                if inflight:
+                    load_parts.append(f"inflight {inflight}")
+                if queued:
+                    load_parts.append(f"queued {queued}")
+                if load_parts:
+                    reasons.append(", ".join(load_parts))
+    if stats_note:
+        reasons.append(stats_note)
+    row = {
         "seat": name,
         "pool": pool_name,
         "capacity": size,
@@ -160,9 +434,12 @@ def seat_row(cfg, name, taken, answer):
         "free": free,
         "up": up,
         "reason": "; ".join(reasons),
-        "score": bonus + 100 * free / size if up and free else None,
+        "score": score,
         "models": models_for(cfg, name),
     }
+    if stats is not None:
+        row["cluster"] = stats
+    return row
 
 
 def status(r, cfg, skip=None):
@@ -170,8 +447,14 @@ def status(r, cfg, skip=None):
     names = seat_names(cfg)
     if not names:
         return []
-    answers, used = probe_all(cfg), pool_usage(r, cfg, skip)
-    return [seat_row(cfg, name, used.get(thebees_config.pool(cfg, name), 0), answers[name]) for name in names]
+    answers, used = probe_stats_all(cfg), pool_usage(r, cfg, skip)
+    return [
+        seat_row(
+            cfg, name, used.get(thebees_config.pool(cfg, name), 0),
+            answers[name][:2], stats=answers[name][2], stats_note=answers[name][3],
+        )
+        for name in names
+    ]
 
 
 def scores_of(rows):
@@ -351,7 +634,7 @@ def print_report(report, room):
     print("\t".join(("SEAT", "POOL", "USED", "FREE", "SCORE", "STATUS", "MODELS")))
     for row in report["seats"]:
         status = "up" if row["up"] else f"down ({row['reason']})"
-        if row["up"] and not row["free"]:
+        if row["up"] and row["reason"]:
             status = f"up, {row['reason']}"
         score = "-" if row["score"] is None else f"{row['score']:.0f}"
         print("\t".join((

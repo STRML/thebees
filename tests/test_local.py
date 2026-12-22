@@ -519,5 +519,255 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(len(dirs), 3)
 
 
+class RouterStatsTest(unittest.TestCase):
+    """Live mlx-router cluster usage statistics via probe (/stats.json, /router.json) or stats_url."""
+
+    def setUp(self):
+        self.server = ProbeServer()
+        self.addCleanup(self.server.stop)
+        self.health_server = ProbeServer(body=b'{"status":"ok"}')
+        self.addCleanup(self.health_server.stop)
+
+    @staticmethod
+    def _stats_url(server, path="/stats.json"):
+        return f"http://127.0.0.1:{server.server_address[1]}{path}"
+
+    @staticmethod
+    def _stats_payload(inflight=0, waiters=0, recovery_waiters=0, holding=False, down_draining=False,
+                       groups=None, sessions=5):
+        import json
+        if groups is None:
+            groups = {
+                "A": {"inflight": inflight, "down": False, "state": "serving"},
+            }
+        return json.dumps({
+            "sessions": sessions,
+            "total": {"inflight": inflight},
+            "groups": groups,
+            "cluster": {
+                "enabled": True,
+                "state": "idle",
+                "admission": {
+                    "holding": holding,
+                    "down_draining": down_draining,
+                    "waiters": waiters,
+                    "recovery_waiters": recovery_waiters,
+                },
+            },
+        }).encode()
+
+    def _cfg(self, extra_seat="", extra_local=""):
+        return load(
+            "seats:\n"
+            "  cloud: {kind: cmd}\n"
+            f"  omp-studio: {{kind: omp, local: true, profile: studio, pool: studio, capacity: 4{extra_seat}}}\n"
+            "models:\n"
+            "  - {model: cloud-1, index: 55, seats: [cloud]}\n"
+            "  - {model: studio/ds41, index: 48, seats: [omp-studio]}\n"
+            "roles:\n"
+            "  worker: {min: 48, max: 58}\n"
+            + (extra_local + "\n" if extra_local else "")
+        )
+
+    def test_stats_url_config_validation(self):
+        for bad in (
+            "seats:\n  cloud: {kind: claude, stats_url: 'http://127.0.0.1:11234/stats.json'}\n",
+            "seats:\n  gpu: {kind: cmd, local: true, stats_url: 11234}\n",
+            "seats:\n  gpu: {kind: cmd, local: true, stats_url: 'file:///etc/passwd'}\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as caught:
+                load(bad)
+            self.assertIn("stats_url", str(caught.exception))
+
+    def test_idle_cluster_is_preferred_over_cloud_and_ignores_sticky_sessions(self):
+        self.server.body = self._stats_payload(inflight=0, waiters=0, sessions=12)
+        cfg = self._cfg(
+            extra_seat=f", probe: '{self._stats_url(self.server)}'",
+            extra_local="local: {roles: [worker], bonus: 50}",
+        )
+        answers = local.probe_stats_all(cfg)
+        self.assertEqual(self.server.hits, 1)
+        up, why, stats, note = answers["omp-studio"]
+        self.assertTrue(up)
+        self.assertEqual((why, note), ("", ""))
+        self.assertEqual(stats["inflight"], 0)
+        self.assertEqual(stats["queued"], 0)
+        row = local.seat_row(cfg, "omp-studio", 0, (up, why), stats=stats, stats_note=note)
+        self.assertEqual(row["score"], 150.0)
+        self.assertEqual(row["reason"], "")
+        picked = thebees_config.choose(cfg, "worker", {"cloud": 60.0}, None, local_scores={"omp-studio": row["score"]})
+        self.assertEqual(picked["harness"], "omp-studio")
+
+    def test_busy_and_queued_cluster_is_deprioritized_and_routes_to_cloud(self):
+        # Moderate inflight load lowers score proportionally.
+        self.server.body = self._stats_payload(inflight=3, waiters=0)
+        cfg = self._cfg(extra_seat=f", probe: '{self._stats_url(self.server)}'")
+        up, why, stats, note = local.probe_stats_all(cfg)["omp-studio"]
+        busy_row = local.seat_row(cfg, "omp-studio", 0, (up, why), stats=stats, stats_note=note)
+        self.assertEqual(busy_row["score"], 25.0)
+        self.assertIn("inflight 3", busy_row["reason"])
+        picked = thebees_config.choose(cfg, "worker", {"cloud": 40.0}, None, local_scores={"omp-studio": busy_row["score"]})
+        self.assertEqual(picked["harness"], "cloud")
+
+        # Active admission queue strips local bonus and heavily deprioritizes even with free slots.
+        self.server.body = self._stats_payload(inflight=1, waiters=2)
+        cfg_bonus = self._cfg(
+            extra_seat=f", probe: '{self._stats_url(self.server)}'",
+            extra_local="local: {roles: [worker], bonus: 100}",
+        )
+        up, why, stats, note = local.probe_stats_all(cfg_bonus)["omp-studio"]
+        queued_row = local.seat_row(cfg_bonus, "omp-studio", 0, (up, why), stats=stats, stats_note=note)
+        self.assertLess(queued_row["score"], 15.0)
+        self.assertIn("queued 2", queued_row["reason"])
+        picked = thebees_config.choose(
+            cfg_bonus, "worker", {"cloud": 30.0}, None, local_scores={"omp-studio": queued_row["score"]},
+        )
+        self.assertEqual(picked["harness"], "cloud")
+
+    def test_saturated_holding_and_unhealthy_cluster_excludes_local_seat(self):
+        cfg = self._cfg(extra_local="local: {roles: [worker], bonus: 100}")
+        # Saturated: inflight + queued >= capacity.
+        sat, _ = local.parse_router_stats(self._stats_payload(inflight=3, waiters=1), expect_stats=True)
+        row = local.seat_row(cfg, "omp-studio", 0, (True, ""), stats=sat)
+        self.assertIsNone(row["score"])
+        self.assertIn("cluster busy (4/4)", row["reason"])
+        self.assertEqual(
+            thebees_config.choose(cfg, "worker", {"cloud": 10.0}, None, local_scores=local.scores_of([row]))["harness"],
+            "cloud",
+        )
+
+        # Cluster actively holding or draining requests.
+        hold, _ = local.parse_router_stats(self._stats_payload(holding=True), expect_stats=True)
+        hold_row = local.seat_row(cfg, "omp-studio", 0, (True, ""), stats=hold)
+        self.assertIsNone(hold_row["score"])
+        self.assertIn("cluster holding", hold_row["reason"])
+
+        drain, _ = local.parse_router_stats(self._stats_payload(down_draining=True), expect_stats=True)
+        drain_row = local.seat_row(cfg, "omp-studio", 0, (True, ""), stats=drain)
+        self.assertIsNone(drain_row["score"])
+        self.assertIn("cluster draining", drain_row["reason"])
+
+        # Zero serving groups marks seat down.
+        down_groups = {"A": {"inflight": 0, "down": True, "state": "down"}}
+        no_srv, _ = local.parse_router_stats(self._stats_payload(groups=down_groups), expect_stats=True)
+        down_row = local.seat_row(cfg, "omp-studio", 0, (True, ""), stats=no_srv)
+        self.assertFalse(down_row["up"])
+        self.assertIsNone(down_row["score"])
+        self.assertIn("no serving groups", down_row["reason"])
+
+        # Partial group outage scales score down.
+        half_groups = {
+            "A": {"inflight": 0, "down": False, "state": "serving"},
+            "B": {"inflight": 0, "down": True, "state": "down"},
+        }
+        half, _ = local.parse_router_stats(self._stats_payload(groups=half_groups), expect_stats=True)
+        half_row = local.seat_row(cfg, "omp-studio", 0, (True, ""), stats=half)
+        self.assertTrue(half_row["up"])
+        self.assertEqual(half_row["score"], 100.0)  # (100 bonus + 100) * 1.0 * 0.5
+        self.assertIn("1/2 groups serving", half_row["reason"])
+
+    def test_own_workers_are_not_double_counted_against_inflight(self):
+        cfg = self._cfg()
+        stats, _ = local.parse_router_stats(self._stats_payload(inflight=2, waiters=0), expect_stats=True)
+        row = local.seat_row(cfg, "omp-studio", 2, (True, ""), stats=stats)
+        self.assertEqual(row["score"], 50.0)
+
+    def test_unreachable_and_timeout_cluster_fails_soft_to_cloud(self):
+        # Unreachable probe URL pointing at /stats.json excludes local seat -> cloud chosen.
+        cfg_down = self._cfg(extra_seat=f", probe: '{closed_port_url()}'")
+        up, why, stats, note = local.probe_stats_all(cfg_down)["omp-studio"]
+        self.assertFalse(up)
+        self.assertIsNone(stats)
+        row = local.seat_row(cfg_down, "omp-studio", 0, (up, why), stats=stats, stats_note=note)
+        self.assertIsNone(row["score"])
+        self.assertEqual(
+            thebees_config.choose(cfg_down, "worker", {"cloud": 15.0}, None, local_scores=local.scores_of([row]))["harness"],
+            "cloud",
+        )
+
+        # Slow/timed-out /stats.json with short probe_timeout stays fast and fails soft to cloud.
+        self.server.delay = 0.5
+        cfg_slow = self._cfg(extra_seat=f", probe: '{self._stats_url(self.server)}', probe_timeout: 0.1")
+        started = time.monotonic()
+        up, why, stats, note = local.probe_stats_all(cfg_slow)["omp-studio"]
+        self.assertLess(time.monotonic() - started, 0.4)
+        self.assertFalse(up)
+        self.assertIn("0.1s", why)
+        self.assertIsNone(stats)
+
+        # Healthy /health probe with unreachable separate stats_url keeps seat up with note.
+        cfg_sep = self._cfg(
+            extra_seat=f", probe: '{self.health_server.url}', stats_url: '{closed_port_url()}', probe_timeout: 0.2",
+        )
+        up, why, stats, note = local.probe_stats_all(cfg_sep)["omp-studio"]
+        self.assertTrue(up)
+        self.assertIsNone(stats)
+        self.assertIn("stats unavailable", note)
+        row = local.seat_row(cfg_sep, "omp-studio", 0, (up, why), stats=stats, stats_note=note)
+        self.assertEqual(row["score"], 100.0)
+        self.assertIn("stats unavailable", row["reason"])
+
+    def test_malformed_stats_payload_is_handled_safely(self):
+        bad_payloads = (
+            b"{not json",
+            b"[]",
+            b'{"groups": ["bad"]}',
+            b'{"groups": {"A": "bad"}}',
+            b'{"groups": {"A": {"inflight": -1, "state": "serving"}}}',
+            b'{"groups": {"A": {"inflight": true, "state": "serving"}}}',
+            b'{"total": {"inflight": "lots"}}',
+            b'{"cluster": {"admission": {"waiters": -2}}}',
+            b'{"cluster": {"admission": "broken"}}',
+            b'{"cluster": {"admission": {"holding": "yes"}}}',
+            b'{"cluster": {"boxes": []}}',
+            b'{"cluster": {"boxes": {"s1": {"quarantined": 1}}}}',
+        )
+        for body in bad_payloads:
+            with self.subTest(body=body):
+                stats, note = local.parse_router_stats(body, expect_stats=True)
+                self.assertIsNone(stats)
+                self.assertEqual(note, "malformed stats")
+
+        # Live server returning malformed JSON on /stats.json fails soft without crashing.
+        self.server.body = b"{truncated"
+        cfg = self._cfg(extra_seat=f", probe: '{self._stats_url(self.server)}'")
+        up, why, stats, note = local.probe_stats_all(cfg)["omp-studio"]
+        self.assertTrue(up)
+        self.assertIsNone(stats)
+        self.assertEqual(note, "malformed stats")
+        row = local.seat_row(cfg, "omp-studio", 0, (up, why), stats=stats, stats_note=note)
+        self.assertEqual(row["score"], 100.0)
+        self.assertIn("malformed stats", row["reason"])
+
+        # Plain health endpoint JSON is ignored without a malformed warning.
+        self.assertEqual(local.parse_router_stats(b'{"status":"ok"}', expect_stats=False), (None, ""))
+
+    def test_headroom_read_local_exposes_cluster_stats_and_table_detail(self):
+        import io
+        from contextlib import redirect_stdout
+        from thebees import headroom
+
+        stats, _ = local.parse_router_stats(self._stats_payload(inflight=2, waiters=1), expect_stats=True)
+        cfg = self._cfg()
+        row = local.seat_row(cfg, "omp-studio", 0, (True, ""), stats=stats)
+        reading = {"kind": "omp", **headroom.read_local(row)}
+        self.assertEqual(reading["cluster"], stats)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            headroom.print_table({"omp-studio": reading})
+        output = buf.getvalue()
+        self.assertIn("inflight 2, queued 1", output)
+        self.assertIn("0/4 slots used", output)
+
+    def test_probe_equals_stats_url_is_fetched_once(self):
+        self.server.body = self._stats_payload(inflight=1, waiters=0)
+        url = self._stats_url(self.server, path="/router.json")
+        cfg = self._cfg(extra_seat=f", probe: '{url}', stats_url: '{url}'")
+        up, why, stats, note = local.probe_stats_all(cfg)["omp-studio"]
+        self.assertEqual(self.server.hits, 1)
+        self.assertTrue(up)
+        self.assertEqual(stats["inflight"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

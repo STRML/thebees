@@ -491,8 +491,9 @@ inside it, so keep it from calling the cloud. A cloud seat's `launcher` is uncha
 |---|---|
 | `pool` | Seats that share one machine name the same pool. Defaults to the seat name |
 | `capacity` | Live workers the pool allows across all rooms. Default `1`. Seats in one pool must agree |
-| `probe` | An http or https URL. A 2xx answer within `probe_timeout` seconds (default `2`) means up. Without one the seat counts as up |
-| `probe_timeout` | Optional finite number of seconds above `0` and at most `30` before `probe` times out (default `2`; useful over Tailscale or slower links, bounded well below spawn lock TTL). Local seats only |
+| `probe` | An http or https URL. A 2xx answer within `probe_timeout` seconds (default `2`) means up. If it returns an `mlx-router` `/stats.json` or `/router.json` payload, live cluster load and queue stats are read from the same response. Without one the seat counts as up |
+| `stats_url` | Optional http or https URL for an `mlx-router` `/stats.json` or `/router.json` endpoint (local seats only, same `probe_timeout` deadline). When idle, the seat keeps its full score; inflight requests, admission waiters, degraded groups, or active holds/drains lower or exclude the score so traffic spills to cloud seats |
+| `probe_timeout` | Optional finite number of seconds above `0` and at most `30` before `probe` and `stats_url` time out (default `2`; useful over Tailscale or slower links, bounded well below spawn lock TTL). Local seats only |
 
 A local seat scores `100 * free / capacity`. A seat that is full or whose probe fails is excluded. `thebees` computes this
 itself, so a `picker` does not need to know local seats, and `spread_penalty` does not apply to them. Presence counts:
