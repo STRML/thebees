@@ -1,6 +1,6 @@
 # Store: Redis Streams Rooms & State
 
-> Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
+> Generated: 2026-12-22 | Base commit: e23ddfb | Token-lean codemap
 
 Source: `src/thebees/store.py` (with `src/thebees/wakeups.py` for wake modeling).
 

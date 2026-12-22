@@ -1,6 +1,6 @@
 # Architecture: thebees
 
-> Generated: 2026-12-15 | Base commit: 1140310 | Token-lean codemap
+> Generated: 2026-12-22 | Base commit: e23ddfb | Token-lean codemap
 
 Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/thebees/cli.py::main`).
 
@@ -27,6 +27,7 @@ Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/
 | Worker loop and failover | `src/thebees/worker.py::Worker.loop`, `launcher`, `attempt_failover` | `worker.md` |
 | Fatal seats and cooldowns | `src/thebees/blocks.py::classify`, `record`, `find` | `worker.md` |
 | Headroom and seat choice | `src/thebees/headroom.py::scores`, `run_tee`, `src/thebees/local.py::pick_only`, `config.py::choose` | `routing.md` |
+| Headroom macOS app | `apps/headroom-mac/Sources/HeadroomCore/HeadroomModel.swift`, `ThebeesClient.swift`, `SpeedModels.swift` | `routing.md` |
 | Lenses, panels, mutations | `src/thebees/lenses.py::resolve_lens`, `panel.py::check_diff`, `panel_cmd.py::cmd_panel`, `mutate.py::run_mutations` | `routing.md` |
 | Queens coordinator mesh | `src/thebees/queens.py::cmd_queens`, `Client`, `frame`, `src/thebees/queens_discord.py::DiscordClient`, `src/thebees/queens_board.py::QueensApp`, `src/thebees/queens_hub.py::create_app` | `cli.md` |
 | TUI picker and board | `src/thebees/board.py::ThebeesApp`, `PickerScreen`, `BoardScreen`, `src/thebees/hive.py` | `board.md` |
@@ -37,11 +38,11 @@ Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/
 
 | File | Size | Read when... |
 |---|---|---|
-| `codemaps/cli.md` | 44 lines / 4.0 KB | CLI verbs, flags, worker scope, `init`, `selfupdate` |
+| `codemaps/cli.md` | 48 lines / 5.9 KB | CLI verbs, flags, worker scope, `init`, `selfupdate`, `climb`, `queens` |
 | `codemaps/store.md` | 39 lines / 4.7 KB | Redis keys, streams, cursors, verdicts, room lifecycle |
-| `codemaps/worker.md` | 44 lines / 4.3 KB | Worker loops, launcher, failover, session sync |
-| `codemaps/routing.md` | 40 lines / 5.0 KB | Spawn, seats, headroom, vendors, lenses, panels |
-| `codemaps/board.md` | 39 lines / 3.5 KB | TUI screens, picker, preview, hive |
+| `codemaps/worker.md` | 45 lines / 4.7 KB | Worker loops, launcher, failover, transcripts, session sync |
+| `codemaps/routing.md` | 42 lines / 6.7 KB | Spawn, seats, headroom, vendors, lenses, panels |
+| `codemaps/board.md` | 39 lines / 4.0 KB | TUI screens, picker, preview, hive |
 
 ## System Flow
 

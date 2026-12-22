@@ -1,6 +1,6 @@
 # Worker: Headless Member Runtime
 
-> Generated: 2026-12-08 | Base commit: 69d5906 | Token-lean codemap
+> Generated: 2026-12-22 | Base commit: e23ddfb | Token-lean codemap
 
 Sources: `src/thebees/worker.py`, `src/thebees/transcript.py`, `src/thebees/blocks.py`, `src/thebees/isolate.py`, `src/thebees/session_model.py`, `src/thebees/omp_providers.py`.
 
@@ -25,7 +25,7 @@ run_worker(args) -> install SIGTERM/SIGHUP exit_on_signal -> Worker(args, cfg)
 
 | Area | Symbols | Behavior |
 |---|---|---|
-| Live transcripts | `transcript.py::TranscriptTailer`, `format_event`, `Worker.watch_model` | Streams formatted Claude/Codex/OMP/agy tool calls, text, errors, and turn headers to `<state_dir>/<room>/<agent>.log` in real time while the seat runs |
+| Live transcripts | `transcript.py::TranscriptTailer`, `format_event`, `Worker.watch_model` | Streams prefixed Claude/Codex/OMP/agy tool calls, text, errors, and turn headers to `<state_dir>/<room>/<agent>.log` in real time while the seat runs |
 | Wake batching | `worker.py::WakeCollector` (`add_many`, `finish`), `Worker.coalesce`, `filter_stale_panel_reviews` | Bounds wake batches (`WAKE_MAX_POSTS=100`, `WAKE_MAX_BYTES=200 KiB`), preserves brief & stop signals, skips carried posts already handled, drops superseded or checkout-mismatched `panel-review:<sha>` wakes |
 | Seat launchers | `worker.py::claude_seat`, `codex_seat`, `omp_seat`, `agy_seat`, `cmd_seat`, `launcher` | Builds per-harness CLI argv, resume flags, read-only lockdown (Claude `--disallowedTools` / `agy --sandbox --mode plan`), and workspace snapshots (`workspace_snapshot`, skipped with `--no-snapshot`) |
 | Prompts & lenses | `worker.py::default_worker_prompt`, `default_ultra_prompt`, `Worker.system_prompt` | Loads `prompts/worker.md` + appends `prompts/ultra.md` (or `ULTRA_VERIFIER_GUIDE` for readonly verifiers) when `ultra` is active + appends `<state_dir>/<room>/<agent>.lens` if present |
