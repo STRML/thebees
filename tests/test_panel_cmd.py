@@ -1655,6 +1655,43 @@ class PanelCleanTests(PanelCase):
         self.assertTrue(os.path.isdir(self.wt(head)))
         self.assertEqual(self.state_of()["sha_wts"], {head: self.wt(head)})
 
+        # `--track api --force` stopped only api's verifier, leaving default-track verifiers untouched.
+        shutdown_targets = [
+            f.get("to")
+            for _, f in self.r.xrange(store.k_stream(self.room))
+            if f.get("body") == store.SHUTDOWN
+        ]
+        self.assertEqual(shutdown_targets, ["v-api-executor"])
+        self.assertTrue(os.path.isfile(store.room_file(self.room, "stop-v-api-executor")))
+        self.assertFalse(os.path.lexists(store.room_file(self.room, "stop-v-executor")))
+        self.assertFalse(os.path.lexists(store.room_file(self.room, "stop-v-deslop")))
+
+    def test_clean_force_stops_live_verifiers_only_for_matching_repo_and_handles_empty_sha_wts(self):
+        head = self.start_panel()
+        other = os.path.join(self.tmp, "other-force")
+        init_repo(other)
+        code, _, _, err = run_panel("clean", "--room", self.room, "--repo", other, "--force")
+        self.assertEqual(code, 1)
+        self.assertIn("belongs to another repository", err)
+        self.assertTrue(os.path.isdir(self.wt(head)))
+        self.assertFalse(os.path.lexists(store.room_file(self.room, "stop-v-executor")))
+
+        # Clear sha_wts first to verify --force still stops orphaned live verifiers on the matching repo.
+        state = self.state_of()
+        shutil.rmtree(self.wt(head))
+        state["sha_wts"] = {}
+        self.r.hset(store.k_meta(self.room), store.panel_state_field(""), json.dumps(state))
+        code, _, _, err = self.clean("--force")
+        self.assertEqual(code, 0, err)
+        shutdown_targets = sorted(
+            f.get("to")
+            for _, f in self.r.xrange(store.k_stream(self.room))
+            if f.get("body") == store.SHUTDOWN
+        )
+        self.assertEqual(shutdown_targets, ["v-deslop", "v-executor"])
+        self.assertTrue(os.path.isfile(store.room_file(self.room, "stop-v-executor")))
+        self.assertTrue(os.path.isfile(store.room_file(self.room, "stop-v-deslop")))
+
     def test_recorded_paths_from_redis_are_validated_before_anything_is_removed(self):
         head = self.start_panel()
         self.retire("v-executor", "v-deslop")

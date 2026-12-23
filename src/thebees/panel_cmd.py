@@ -1805,16 +1805,41 @@ def _clean_track(
         return False
 
 
+def _stop_panel_verifiers(r, room, agents, *, frm="coordinator", reason="panel clean --force"):
+    """Post `__SHUTDOWN__` and write stop sentinels for present panel verifiers."""
+    stopped = []
+    for agent in agents:
+        r.xadd(store.k_stream(room), store.make_fields(frm, agent, store.SHUTDOWN))
+        try:
+            spawn.write_stop_sentinels(room, agent, reason, r=r)
+        except OSError as exc:
+            sys.stderr.write(
+                f"thebees panel clean: warning: stop file for {store.terminal_line(agent)} failed: {exc}\n"
+            )
+        stopped.append(agent)
+    return stopped
+
+
+def _track_matches_repo(state, repo, *, all_repos=False):
+    declared = state.get("repo_root")
+    real = _safe_realpath(declared) if isinstance(declared, str) and declared.strip() else None
+    if real is None:
+        return False
+    return True if all_repos else real == repo.root
+
+
 def cleanup_room_panel_worktrees(r, room, *, repo_dir=None, force=False, allow_present=False, track=None, all_repos=False):
     """Remove the panel worktrees a room recorded; returns 0, or 1 when anything was refused or left behind.
 
     Only `sha_wts` is emptied. Each panel's expected lenses and base and head commits stay in the room's meta,
     so the quorum is as pending or as passed after the cleanup as before it. Unless `force` or `allow_present`
     (for `thebees done`, which has just stopped the workers), nothing is removed while a verifier of a selected
-    track is present. By default, a recorded path is removed only when it is a panel worktree under the thebees
-    state directory that the repository at `repo_dir` (default: the current directory) lists as its own; with
-    `all_repos=True` (used by `thebees done` and `thebees panel clean --all-repos`), each track is validated
-    against its own declared `repo_root` with the same state-directory, room-ownership, and `panel-wt-` checks.
+    track is present. When `force` is set (and not `allow_present`), present read-only verifiers on the
+    cleaned track(s) are sent `__SHUTDOWN__` and a stop sentinel before their worktrees are removed. By default,
+    a recorded path is removed only when it is a panel worktree under the thebees state directory that the
+    repository at `repo_dir` (default: the current directory) lists as its own; with `all_repos=True` (used by
+    `thebees done` and `thebees panel clean --all-repos`), each track is validated against its own declared
+    `repo_root` with the same state-directory, room-ownership, and `panel-wt-` checks.
     """
     states = store.parse_panel_states(r, room)
     if track is not None:
@@ -1824,43 +1849,71 @@ def cleanup_room_panel_worktrees(r, room, *, repo_dir=None, force=False, allow_p
         sys.stderr.write(
             f"thebees panel clean: the panel state of track {store.terminal_line(name or '-')} cannot be read; skipped\n"
         )
-    pending = {t: state for t, state in states.items() if state and _sha_wts(state)}
+    valid_tracks = {t: state for t, state in states.items() if state}
+    pending = {t: state for t, state in valid_tracks.items() if _sha_wts(state)}
+    roster = store.list_roster(r, room)
+    cfg_loaded = thebees_config.load()
     if not pending:
-        return 1 if corrupt else 0
+        has_live_orphans = bool(
+            force and not allow_present and any(
+                m["present"] and m.get("state") != "retired" and (m.get("track") or "") in valid_tracks
+                and thebees_config.is_readonly_role(cfg_loaded, m.get("role"))
+                for m in roster
+            )
+        )
+        if not has_live_orphans:
+            return 1 if corrupt else 0
     try:
         _claim_or_verify_panel_owner(r, room)
     except PanelError as exc:
         sys.stderr.write(f"thebees panel clean: {store.terminal_line(str(exc))}; nothing was removed\n")
         return 1
-    roster = store.list_roster(r, room)
-    if not (force or allow_present):
-        cfg = thebees_config.load()
+    if pending and not (force or allow_present):
         live = sorted(
             m["agent"] for m in roster
             if m["present"] and m.get("state") != "retired" and (m.get("track") or "") in pending
-            and thebees_config.is_readonly_role(cfg, m.get("role"))
+            and thebees_config.is_readonly_role(cfg_loaded, m.get("role"))
         )
         if live:
             safe_live = ", ".join(store.terminal_line(agent) for agent in live)
             sys.stderr.write(
-                f"thebees panel clean: verifier(s) {safe_live} are still present; stop them or pass --force. "
-                "Nothing was removed.\n"
+                f"thebees panel clean: verifier(s) {safe_live} are still present; stop them, run `thebees done`, "
+                "or pass --force to stop them and remove worktrees. Nothing was removed.\n"
             )
             return 1
-    state_root = os.path.realpath(store.state_root())
-    room_roots = _room_state_roots(r, room, state_root)
-    if allow_present and not force and DONE_PID_WAIT_SECONDS > 0:
-        deadline = time.monotonic() + DONE_PID_WAIT_SECONDS
-        while _live_pid_workspaces(store.list_roster(r, room), room_roots) and time.monotonic() < deadline:
-            time.sleep(0.05)
-    keep_dirty = bool((allow_present or all_repos) and not force)
-    cfg_loaded = thebees_config.load() if not (force or allow_present) else None
+    repo = None
     if not all_repos:
         try:
             repo = _load_repo(repo_dir or os.getcwd())
         except PanelError as exc:
             sys.stderr.write(f"thebees panel clean: {store.terminal_line(str(exc))}; nothing was removed\n")
             return 1
+    state_root = os.path.realpath(store.state_root())
+    room_roots = _room_state_roots(r, room, state_root)
+    if force and not allow_present:
+        stop_tracks = {
+            t for t, state in valid_tracks.items()
+            if _track_matches_repo(state, repo, all_repos=all_repos)
+        }
+        live_to_stop = sorted(
+            m["agent"] for m in roster
+            if m["present"] and m.get("state") != "retired" and (m.get("track") or "") in stop_tracks
+            and thebees_config.is_readonly_role(cfg_loaded, m.get("role"))
+        )
+        if live_to_stop:
+            _stop_panel_verifiers(r, room, live_to_stop)
+            if DONE_PID_WAIT_SECONDS > 0:
+                deadline = time.monotonic() + DONE_PID_WAIT_SECONDS
+                while any(_member_has_live_pid(room_roots, agent) for agent in live_to_stop) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+    if not pending:
+        return 1 if corrupt else 0
+    if allow_present and not force and DONE_PID_WAIT_SECONDS > 0:
+        deadline = time.monotonic() + DONE_PID_WAIT_SECONDS
+        while _live_pid_workspaces(store.list_roster(r, room), room_roots) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    keep_dirty = bool((allow_present or all_repos) and not force)
+    if not all_repos:
         results = [
             _clean_track(
                 r, room, name, repo, state_root,
@@ -1964,6 +2017,6 @@ def add_arguments(options):
     sub.add_argument("--dry-run", action="store_true", help="show who would be retargeted and change nothing")
 
     sub = action("clean", "remove a room's panel worktrees, keeping what the panels expect")
-    sub.add_argument("--force", action="store_true", help="remove them even while verifiers are present")
+    sub.add_argument("--force", action="store_true", help="stop present verifiers on the cleaned track(s) and remove worktrees even if dirty")
     sub.add_argument("--all-repos", action="store_true", help="clean panel worktrees across every declared track repository")
     return actions
