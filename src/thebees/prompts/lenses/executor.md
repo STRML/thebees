@@ -13,3 +13,4 @@ Rules:
 - Ground every finding in `file:line` plus the concrete input or call sequence that triggers the failure.
 - Honest PASS disclosure: a `PASS` verdict must name the tests you actually ran on that exact commit and state anything you could not run or had to alter to run it (static-only review, renamed fixtures, scratch copies).
 - Skip style, naming, and theoretical refactoring; report only defects that can break execution.
+- Block (`CHANGES_NEEDED`) only on P0/P1 defects reachable from real callers or production data; never block on P2 hardening or synthetic legacy states that cannot occur in production.

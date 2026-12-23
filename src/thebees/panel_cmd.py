@@ -40,6 +40,8 @@ MAX_BRIEF_ROWS = 40
 STAGES = ("all", "chaos-first")
 GIT_TIMEOUT = 120
 DONE_PID_WAIT_SECONDS = 2.0
+ROUND_ROOM_RE = re.compile(r"(?:^|[-_])r(?:[2-9]|[1-9]\d+)$", re.IGNORECASE)
+RETHINK_CHECKPOINT_ROUNDS = (4, 8)
 
 
 class PanelError(Exception):
@@ -734,7 +736,7 @@ def _signal_rows(check):
     ]
 
 
-def review_brief(*, lens, head, base, range_from, check, invariants=None, mutants=(), note=""):
+def review_brief(*, lens, head, base, range_from, check, invariants=None, mutants=(), note="", review_round=1):
     """The review request posted to one verifier.
 
     Everything in it is generated here or validated first: full commit ids, counts, paths reduced to a plain
@@ -742,11 +744,22 @@ def review_brief(*, lens, head, base, range_from, check, invariants=None, mutant
     test printed, is copied into it.
     """
     context = [panel.safe_path(c["path"]) for c in check["repo_context"] if not c["untrusted_in_diff"]]
+    delta_lines = (
+        [
+            f"Re-verification round {review_round}: check ONLY whether your prior blocking findings are fixed and "
+            f"whether the delta {range_from[:12]}..{head[:12]} introduced a new P0/P1 regression. Do NOT raise new "
+            "blocking findings on unchanged code already reviewed in earlier rounds, and do NOT block on P2 "
+            "hardening or synthetic inputs impossible from real callers."
+        ]
+        if range_from != base
+        else []
+    )
     lines = [
         f"Panel review, {lens} lens.",
         f"Commit under review (HEAD): {head}",
         f"Merge base: {base}",
         f"Review `git diff {range_from}..{head}` in your workspace, a detached checkout of that commit.",
+        *delta_lines,
         f"Diff size: {check['files_changed']} files, +{check['lines_added']}/-{check['lines_removed']} lines.",
         *_listed("Changed files:", [panel.safe_path(p) for p in check["changed_paths"]]),
         *([f"Invariants the change must keep: {invariants}"] if invariants else []),
@@ -1312,7 +1325,7 @@ def _has_unread_review_post(ctx, agent, sha):
         cursor = last_seen
 
 
-def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=None, mutants=(), note="", dry_run=False):
+def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=None, mutants=(), note="", dry_run=False, after_rethink=False):
     """Point the track's panel at `new_sha`; the one path `panel spawn` and `panel reverify` share.
 
     Verifiers that passed `new_sha` or already work in its worktree are left alone. Every other live one must be
@@ -1323,8 +1336,24 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
     another commit's checkout. Returns (worktree path, report).
     """
     new_wt = _worktree_path(ctx.room, ctx.track, new_sha)
+    prev_sha = state.get("head_sha")
+    prev_rounds = max(int(state.get("rounds") or 0), len(_sha_wts(state)))
+    next_round = prev_rounds if (prev_sha == new_sha and prev_rounds > 0) else (prev_rounds + 1)
+    if (
+        prev_sha
+        and prev_sha != new_sha
+        and (next_round in RETHINK_CHECKPOINT_ROUNDS or next_round >= RETHINK_CHECKPOINT_ROUNDS[-1])
+        and not after_rethink
+        and int(state.get("rethink_cleared_round") or 0) < next_round
+    ):
+        raise PanelError(
+            2,
+            f"review round {next_round} blocked for track {ctx.track or '-'}: already ran {next_round - 1} rounds "
+            "without quorum. Stop patching edge cases, run /rethink to cut scope/complexity or consult the user, "
+            "then pass --after-rethink",
+        )
     statuses = _verdict_statuses(ctx, new_sha)
-    report = {"passed": [], "current": [], "retargeted": [], "not_present": [], "failed": [], "pruned": []}
+    report = {"passed": [], "current": [], "retargeted": [], "not_present": [], "failed": [], "pruned": [], "round": next_round}
     meta_key = store.k_meta(ctx.room)
     targets = []
     for member in _track_verifiers(ctx):
@@ -1375,7 +1404,7 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
                 review_brief(
                     lens=panel.safe_path(member.get("lens") or "verifier"), head=new_sha, base=base_sha,
                     range_from=prev_sha if reviewed_prev.get(member["agent"]) in store.VERDICT_STATUSES else base_sha,
-                    check=check, invariants=invariants, mutants=mutants, note=note,
+                    check=check, invariants=invariants, mutants=mutants, note=note, review_round=next_round,
                 ),
             )
             for member in targets
@@ -1385,7 +1414,9 @@ def _retarget_track_verifiers(ctx, state, new_sha, *, check=None, invariants=Non
             _remove_worktree(ctx.repo.root, new_wt)
         raise
 
-    state.update(head_sha=new_sha, sha_wts={**_sha_wts(state), new_sha: new_wt})
+    state.update(head_sha=new_sha, sha_wts={**_sha_wts(state), new_sha: new_wt}, rounds=next_round)
+    if after_rethink:
+        state["rethink_cleared_round"] = next_round
     _write_state(ctx.r, ctx.room, ctx.track, state)
     for member, brief in briefs:
         _retarget_one(ctx, member, new_wt, new_sha, brief, report, room_roots=room_roots)
@@ -1502,6 +1533,12 @@ def _cmd_spawn(args, r):
         for _, label in to_spawn:
             _refuse_mismatched_member(ctx, label)
         state, prior_wts = _read_state(r, room, track, dry_run=dry_run)
+        if not state and ROUND_ROOM_RE.search(room) and not getattr(args, "allow_new_room", False):
+            raise PanelError(
+                2,
+                f"room {room!r} looks like a fresh fix-round room (-rN); reuse the existing room with "
+                f"`thebees panel reverify --room <room> --sha {head}` instead (or pass --allow-new-room)",
+            )
         _refuse_other_repo(state, repo)
         state = state or {}
         state.update(
@@ -1510,6 +1547,7 @@ def _cmd_spawn(args, r):
         )
         panel_wt, report = _retarget_track_verifiers(
             ctx, state, head, check=check, invariants=invariants, mutants=mutants, dry_run=dry_run,
+            after_rethink=bool(getattr(args, "after_rethink", False)),
         )
         result = {
             "room": room, "track": track, "head_sha": head, "base_sha": merge_base, "workspace": panel_wt,
@@ -1570,6 +1608,7 @@ def _cmd_reverify(args, r):
         state = fresh_state
         panel_wt, report = _retarget_track_verifiers(
             ctx, state, new_sha, note=" ".join((getattr(args, "note", None) or "").split()), dry_run=dry_run,
+            after_rethink=bool(getattr(args, "after_rethink", False)),
         )
     undeclared = [lens for lens in report.get("required_lenses", ()) if lens not in state["expected_lenses"]]
     if undeclared:
@@ -1912,6 +1951,8 @@ def add_arguments(options):
     sub.add_argument("--mutate-file", help="`thebees mutate --json` report for this commit, kept outside the workspace")
     sub.add_argument("--from", dest="frm", type=store.ident, default="coordinator", help="who posts the review requests")
     sub.add_argument("--ultra", action="store_true", help="enable ULTRA COOK verifier bar (adds simplifier + promotes verifier-lite)")
+    sub.add_argument("--allow-new-room", action="store_true", help="allow creating a new room whose name ends in -rN")
+    sub.add_argument("--after-rethink", action="store_true", help="acknowledge /rethink or scope cut after a review-round checkpoint")
     sub.add_argument("--dry-run", action="store_true", help="show what would be spawned and change nothing")
 
     sub = action("reverify", "move a track's panel to a new commit and ask it to review again")
@@ -1919,6 +1960,7 @@ def add_arguments(options):
     sub.add_argument("--workspace", help="clean git worktree that must be at --sha")
     sub.add_argument("--note", help="a line for the verifiers about what changed")
     sub.add_argument("--from", dest="frm", type=store.ident, default="coordinator", help="who posts the review requests")
+    sub.add_argument("--after-rethink", action="store_true", help="acknowledge /rethink or scope cut after a review-round checkpoint")
     sub.add_argument("--dry-run", action="store_true", help="show who would be retargeted and change nothing")
 
     sub = action("clean", "remove a room's panel worktrees, keeping what the panels expect")

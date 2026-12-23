@@ -13,3 +13,4 @@ Rules:
 - Grep callers and read surrounding repo files before calling any symbol unused or non-idiomatic; verify every proposed deletion preserves edge-case, security, and fail-closed invariants.
 - Cite exact `file:line` ranges with concrete lines to delete or inline, tagged `P1` (must tighten before merge) or `P2` (optional polish).
 - Never suggest abstractions that merely move lines around; every finding must be a net reduction in code, noise, or review burden.
+- Never block (P1) by asking to delete a targeted fix another verifier in the same room explicitly required without flagging the conflict to the coordinator first.

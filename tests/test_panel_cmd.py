@@ -242,7 +242,7 @@ class PanelSpawnTests(PanelCase):
             self.state_of(),
             {
                 "expected_lenses": ["executor", "deslop", "chaos"], "base_sha": self.base, "head_sha": head,
-                "repo_root": self.repo, "sha_wts": {head: self.wt(head)},
+                "repo_root": self.repo, "rounds": 1, "sha_wts": {head: self.wt(head)},
             },
         )
         self.assertEqual(git(self.wt(head), "rev-parse", "HEAD"), head)
@@ -768,6 +768,44 @@ class PanelRetargetTests(PanelCase):
         self.assertFalse(os.path.lexists(self.wt(head_a)), "superseded checkout is pruned once every verifier moves")
         self.assertEqual(git(self.wt(head_b), "rev-parse", "HEAD"), head_b)
 
+    def test_fresh_round_room_refused_and_round_checkpoint_blocks_until_after_rethink(self):
+        head_0 = chaos_change(self.repo, "a0")
+        code, _, _, err = self.spawn_panel("--lenses", "executor", room="review-acc-r2")
+        self.assertEqual(code, 2)
+        self.assertIn("--allow-new-room", err)
+
+        code, out, _, err = self.spawn_panel("--lenses", "executor", "--allow-new-room", room="review-acc-r2")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out["round"], 1)
+
+        head_a = self.start_panel("executor")
+        self.assertIn("Panel review, executor lens.", self.reviews("v-executor", head_a)[0]["body"])
+        self.assertNotIn("Re-verification round", self.reviews("v-executor", head_a)[0]["body"])
+
+        self.verdict("v-executor", head_a, "CHANGES_NEEDED")
+        self.idle()
+        head_b = chaos_change(self.repo, "b")
+        code, out2, _, err = self.reverify(head_b)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out2["round"], 2)
+        self.assertIn("Re-verification round 2:", self.reviews("v-executor", head_b)[0]["body"])
+
+        self.idle()
+        head_c = chaos_change(self.repo, "c")
+        code, out3, _, err = self.reverify(head_c)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out3["round"], 3)
+
+        self.idle()
+        head_d = chaos_change(self.repo, "d")
+        code, _, _, err = self.reverify(head_d)
+        self.assertEqual(code, 2)
+        self.assertIn("--after-rethink", err)
+
+        code, out4, _, err = self.reverify(head_d, "--after-rethink")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out4["round"], 4)
+
     def test_unqualified_verdicts_hold_at_the_declared_head_until_every_verifier_passes_it(self):
         head_a = self.start_panel()
         self.verdict("v-executor", head_a)
@@ -1033,7 +1071,7 @@ class PanelRetargetTests(PanelCase):
         subdir = os.path.join(wt_a, "src")
         store.join_member(self.r, self.room, "helper", role="worker", harness="claude", model="m", workspace=subdir)
         head_c = chaos_change(self.repo, "c")
-        code, out, _, err = self.reverify(head_c)
+        code, out, _, err = self.reverify(head_c, "--after-rethink")
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.isdir(wt_a), "subdirectory workspace protects parent worktree")
         self.assertNotIn(wt_a, out["pruned"])
@@ -1189,7 +1227,7 @@ class PanelRetargetTests(PanelCase):
         commit(wt_b, "local detached commit", **{"local_commit.txt": "precious\n"})
         self.idle("v-executor")
         head_c = chaos_change(self.repo, "c-after-detached")
-        code, out, _, err = self.reverify(head_c)
+        code, out, _, err = self.reverify(head_c, "--after-rethink")
         self.assertEqual(code, 0, err)
         self.assertNotIn(wt_b, out["pruned"])
         self.assertIn("modified HEAD", err)
@@ -1274,7 +1312,7 @@ class PanelRetargetTests(PanelCase):
         # 4. Non-force `panel clean --all-repos` also protects live PID even when presence expired.
         self.idle("v-executor")
         self.idle("v-deslop")
-        code, out, _, err = self.reverify(head_b)
+        code, out, _, err = self.reverify(head_b, "--after-rethink")
         self.assertEqual(code, 0, err)
         pid_file = store.room_file(self.room, "v-deslop.pid")
         os.makedirs(os.path.dirname(pid_file), exist_ok=True)
@@ -1437,10 +1475,10 @@ class PanelRetargetTests(PanelCase):
             return 1
 
         with mock.patch.object(spawn, "run_restart", side_effect=crash_in_working):
-            code, _, _, _ = self.reverify(head_d)
+            code, _, _, _ = self.reverify(head_d, "--after-rethink")
         self.assertEqual(code, 1)
         self.assertEqual(self.r.hget(store.k_member(self.room, "v-executor"), "state"), "working")
-        code, out, _, err = self.reverify(head_d)
+        code, out, _, err = self.reverify(head_d, "--after-rethink")
         self.assertEqual(code, 0, err)
         self.assertIn("v-executor", out["retargeted"])
 
@@ -1479,7 +1517,7 @@ class PanelRetargetTests(PanelCase):
         self.idle("v-executor")
         head_e = chaos_change(self.repo, "e-concurrent-ignore")
         wt_e = self.wt(head_e)
-        code, _, _, err = self.reverify(head_e)
+        code, _, _, err = self.reverify(head_e, "--after-rethink")
         self.assertEqual(code, 0, err)
         orig_rename = os.rename
         injected = {"done": False}
@@ -1508,11 +1546,11 @@ class PanelRetargetTests(PanelCase):
             **{".gitattributes": "*.txt text eol=crlf\n", "note.txt": "line1\nline2\n"},
         )
         wt_crlf = self.wt(head_crlf)
-        code, _, _, err = self.reverify(head_crlf)
+        code, _, _, err = self.reverify(head_crlf, "--after-rethink")
         self.assertEqual(code, 0, err)
         self.idle("v-executor")
         head_after_crlf = chaos_change(self.repo, "after-crlf")
-        code, out, _, err = self.reverify(head_after_crlf)
+        code, out, _, err = self.reverify(head_after_crlf, "--after-rethink")
         self.assertEqual(code, 0, err)
         self.assertIn(wt_crlf, out["pruned"])
         self.assertFalse(os.path.lexists(wt_crlf))
@@ -1521,7 +1559,7 @@ class PanelRetargetTests(PanelCase):
         self.idle("v-executor")
         head_q = chaos_change(self.repo, "q-quarantine")
         wt_q = self.wt(head_q)
-        code, _, _, err = self.reverify(head_q)
+        code, _, _, err = self.reverify(head_q, "--after-rethink")
         self.assertEqual(code, 0, err)
         tracked_q = os.path.join(wt_q, "src", "app.py")
         with open(tracked_q, "r+b") as open_fd:
@@ -1579,7 +1617,7 @@ class PanelCleanTests(PanelCase):
             self.state_of(),
             {
                 "expected_lenses": ["executor", "deslop"], "base_sha": self.base, "head_sha": head,
-                "repo_root": self.repo, "sha_wts": {},
+                "repo_root": self.repo, "rounds": 1, "sha_wts": {},
             },
         )
         for agent in ("v-executor", "v-deslop"):

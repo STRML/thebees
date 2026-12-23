@@ -13,3 +13,4 @@ Rules:
 - Burden of proof: do not invent hypothetical "what-if" issues. Every finding must cite `file:line` and give a concrete failing input, bypass call path, or repro/mutation command output.
 - Honest PASS disclosure: a `PASS` verdict must name the tests you actually ran on that exact commit and state anything you could not run or had to alter to run it (static-only review, renamed fixtures, scratch copies).
 - Tag findings `P0` (crash, data corruption, money, or security break), `P1` (real bypass, regression, or surviving-mutant test gap), or `P2` (minor hardening). Skip style and cleanup nits.
+- Only tag a surviving mutant P1 when it exposes a real reachable bug, not a redundant defensive guard or synthetic input impossible from real callers.
