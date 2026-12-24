@@ -13,6 +13,7 @@ from collections import Counter
 from pathlib import PurePosixPath
 
 PROSE_EXTENSIONS = frozenset({".md", ".txt", ".rst", ".adoc"})
+UI_EXTENSIONS = frozenset({".tsx", ".jsx", ".html", ".css", ".scss", ".vue", ".svelte", ".astro"})
 AGENT_MARKDOWN_BASENAMES = frozenset(
     {"claude.md", "agents.md", "context.md", "gemini.md", "contributing.md"}
 )
@@ -95,6 +96,11 @@ BROAD_EXCEPT_RE = re.compile(
     r"^except(?:\s+(?:Exception|BaseException)(?:\s+as\s+\w+)?)?\s*:\s*(pass)?$"
 )
 EMPTY_CATCH_RE = re.compile(r"\bcatch\s*\([^)]*\)\s*\{\s*\}")
+UI_SLOP_RE = re.compile(
+    r"\bborder-l-(?:[248]\b|\[[2-9]\d*px\])|"
+    r"\bborder-left(?:-width)?\s*:\s*[2-9]\d*px\b|"
+    r"(?i:\bwelcome back,\s*[^\n<]{1,40}(?:here(?:'s| is) what|what(?:'s| is) happening))"
+)
 CHAOS_RULES = (
     ("concurrency_lock", re.compile(
         r"\b(?:threading|multiprocessing|asyncio|flock|rlock|mutex|semaphore|lock)\b|"
@@ -226,9 +232,11 @@ class _SignalScan:
 
     def start_file(self, path: str) -> None:
         self.path = path
-        self.marker = COMMENT_MARKERS.get(PurePosixPath(path).suffix.lower())
+        suffix = PurePosixPath(path).suffix.lower()
+        self.marker = COMMENT_MARKERS.get(suffix)
         self.is_test = is_test_path(path)
         self.is_prose = _is_prose_file(path)
+        self.is_ui = suffix in UI_EXTENSIONS
         self._pending_except = None
 
     def _emit(self, bucket: list[dict], kind: str, rule: str, line: int) -> None:
@@ -284,6 +292,8 @@ class _SignalScan:
             if added:
                 self._scan_comment(line, body)
             return
+        if added and self.is_ui and not self.is_test and UI_SLOP_RE.search(text):
+            self._emit(self.slop, "slop", "ui_slop", line)
         code = _mask_code(text, self.marker).strip()
         if not code:
             return

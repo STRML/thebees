@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from thebees import panel
 from thebees.panel import check_diff, check_plan, cmd_panel_check
 
-SLOP_RULES = {"high_comment_ratio", "ai_tell_comment", "excuse_comment", "debug_leftover", "swallowed_error"}
+SLOP_RULES = {"high_comment_ratio", "ai_tell_comment", "excuse_comment", "debug_leftover", "swallowed_error", "ui_slop"}
 CHAOS_RULES = {"concurrency_lock", "database_sql", "parser_codec", "hooks_ipc", "money_state"}
 
 
@@ -490,6 +490,30 @@ class TestSignals(unittest.TestCase):
         for path, line in clean:
             with self.subTest(path=path, line=line):
                 self.assertNotIn("debug_leftover", _rules(_check_patch(_patch(path, added=[line]))["slop_signals"]))
+
+    def test_ui_slop_fires_only_on_non_test_ui_files(self):
+        hits = [
+            ("web/Orders.tsx", '<li className="border-l-4 border-blue-500 p-3">'),
+            ("web/Row.jsx", '<div className="border-l-[3px] border-emerald-500">'),
+            ("web/card.css", ".order-row { border-left: 4px solid #3b82f6; }"),
+            ("web/card.scss", ".row { border-left-width: 3px; }"),
+            ("web/Dashboard.tsx", "<p>Welcome back, Sam. Here is what is happening today.</p>"),
+        ]
+        for path, line in hits:
+            with self.subTest(hit=path, line=line):
+                res = _check_patch(_patch(path, added=[line]))
+                self.assertEqual(_rules(res["slop_signals"]), ["ui_slop"])
+                self.assertIn("deslop", res["required_lenses"])
+        clean = [
+            ("web/Orders.tsx", '<li className="border-l border-zinc-200 p-3">'),
+            ("web/card.css", ".row { border-left: 1px solid #e5e7eb; }"),
+            ("web/Orders.tsx", "// border-l-4 comment only"),
+            ("web/Orders.test.tsx", '<li className="border-l-4 border-blue-500">'),
+            ("src/a.py", 'cls = "border-l-4"'),
+        ]
+        for path, line in clean:
+            with self.subTest(clean=path, line=line):
+                self.assertNotIn("ui_slop", _rules(_check_patch(_patch(path, added=[line]))["slop_signals"]))
 
     def test_swallowed_error_single_line_two_line_and_empty_catch(self):
         def slop(path, added, **kw):
