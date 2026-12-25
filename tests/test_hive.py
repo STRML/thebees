@@ -379,7 +379,10 @@ class SettingsFileTests(unittest.TestCase):
 
     def test_a_missing_file_gives_defaults_and_is_not_created_by_reading(self):
         loaded = settings.Settings(self.path)
-        self.assertEqual((loaded.values, loaded.problem), ({"view": "cards", "bell": False, "message": True}, ""))
+        self.assertEqual(
+            (loaded.values, loaded.problem),
+            ({"view": "cards", "overview": "auto", "bell": False, "message": True}, ""),
+        )
         self.assertFalse(os.path.exists(self.path))
 
     def test_a_broken_file_gives_defaults_and_a_reason(self):
@@ -391,7 +394,10 @@ class SettingsFileTests(unittest.TestCase):
 
     def test_unknown_values_fall_back_one_key_at_a_time(self):
         self.put(json.dumps({"view": "spiral", "bell": 1, "message": False}))
-        self.assertEqual(settings.Settings(self.path).values, {"view": "cards", "bell": False, "message": False})
+        self.assertEqual(
+            settings.Settings(self.path).values,
+            {"view": "cards", "overview": "auto", "bell": False, "message": False},
+        )
 
     def test_saving_one_key_keeps_the_rest_of_the_file(self):
         self.put(json.dumps({"bell": True, "later": 3}))

@@ -4,6 +4,21 @@ Run `thebees board` to open the room picker, or `thebees board --room <R>` to ju
 
 ![thebees board](assets/board.gif)
 
+## Overview panel
+
+Whenever a room has tracked workers (`--track`) or a room goal (`thebees goal "<headline>" --subtitle "<summary>"`),
+`thebees board` renders a live **Overview** summary right under the header:
+
+- Shows `Overview · X of Y tasks done`, the optional bold goal headline + muted subtitle, and one row per track (plus
+  `Other` for untracked writers; read-only verifiers and the coordinator are excluded from task denominators, matching
+  the hive).
+- Each row shows a status dot, track name, segmented per-member progress bar (green = verified, blue = working, orange =
+  blocked, red = gone, dim = waiting), `done/total` tally, and active worker names (`working` / `blocked` / `gone`, or
+  `done` once complete).
+- Click any track row to jump straight to its most actionable worker on the roster.
+- Press `O` to toggle Overview on or off for the current run, or change `Overview panel` (`auto` / `on` / `off`) in `,`
+  settings. Overview hides automatically on short terminals or when zoomed so posts and messages always stay readable.
+
 ## Roster & animated avatars
 
 The orange `⊘` badge marks a blocked worker on the roster and in the hive. The room picker shows the number of blocked workers beside the working count.
@@ -97,7 +112,8 @@ When a room has `thebees --room <R> ultra on` enabled, the board switches to a v
 
 ## Settings
 
-`,` opens settings on the board and in the picker: roster view, alert bell and message pane. They are saved in
+`,` opens settings on the board and in the picker: roster view, alert bell, message pane and overview panel (`auto` /
+`on` / `off`). They are saved in
 `~/.config/thebees/board.json` (`THEBEES_BOARD_SETTINGS` overrides the path). `thebees view` and `--bell` apply to one run and are not saved.
 
 ## Room picker & archive view
@@ -168,6 +184,7 @@ or messages.
 | `f` | Toggle live follow (moving down past the last post turns it back on) | - |
 | `z` | Zoom the message pane, or the hive when the roster has focus (`esc` restores) | - |
 | `v` | Switch the roster between cards and the hive | Switch tab |
+| `O` | Toggle the track Overview panel (`auto` / `on` / `off` in `,` settings) | - |
 | `,` | Settings | Settings |
 | `o` | Open selected member's `workspace` directory | - |
 | `b` | Return immediately to room picker (or Archived tab for archived rooms) | - |

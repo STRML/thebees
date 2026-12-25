@@ -86,7 +86,7 @@ thebees room roll OLD NEW
 
 Exits `1` when `OLD` has no stream or `NEW` already exists, and `2` when both names are the same. It:
 
-- Copies the title, every member's roster hash (role, state, doing, model, harness and the rest), groups, notes and presence.
+- Copies the title, goal/subtitle, ultra mode, every member's roster hash (role, state, doing, model, harness and the rest), groups, notes and presence.
 - Re-posts each member's newest brief to that member (topic `brief`).
 - Posts a pinned summary (from `thebees`, to `all`, kind `fyi`, topic `pinned`) with each member's role, state, doing and notes, and the archive id. It wakes no one and arrives with each member's next wake.
 - Writes the new room and every member's cursor before it records the move, so a post that follows the move mid-roll is still delivered. If archiving fails, it removes the new room and the move and leaves the old room as it was. It refuses a new name that was itself rolled away.
@@ -101,9 +101,10 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 |---|---|
 | `thebees join --as ID [--replay] [--group G]... [--role R] [--track TITLE] [--harness H] [--model M] [--workspace DIR]` | Register presence and set read cursor (`now`, or start with `--replay`) |
 | `thebees state --as ID [working\|waiting\|blocked\|retired] [--doing TEXT] [--model M]` | Update roster state, doing line, or model |
-| `thebees verify <agent> [--undo]` | Mark a member's work as verified, so its track counts it as done on the hive |
+| `thebees verify <agent> [--undo]` | Mark a member's work as verified, so its track counts it as done in the board Overview and hive |
 | `thebees usage --as ID [--tokens-in N] [--tokens-cached N] [--tokens-out N] [--cost USD]` | Add turn token and cost totals |
 | `thebees title [TEXT]` | Print or set the room title |
+| `thebees goal [HEADLINE] [--subtitle TEXT] [--clear]` | Print or set the room Overview goal headline and optional subtitle (coordinator-only when writing; carried across room rolls and archives) |
 | `thebees roster [--archive ID]` | List all members (including absent/retired), state, role, model with the seat that runs it, and groups |
 | `thebees agents` | List currently present agent ids (90s presence TTL) |
 | `thebees rooms [--archived]` | List live rooms (sweeping idle ones) or archived rooms. A live room with more than 1,500 posts in the last 24 hours gets a warning on stderr that suggests `thebees room roll` and `--cc` / `--kind fyi` |

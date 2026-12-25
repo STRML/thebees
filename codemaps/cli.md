@@ -20,7 +20,7 @@ Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`sr
 | Group | Verbs | Handler / Module |
 |---|---|---|
 | Messaging | `send`, `done`, `stop`, `poll`, `wait`, `tail`, `history`, `watch`, `thread`, `search`, `notes`, `inbox`, `prune` | `cli.py::cmd_*` |
-| Membership | `join`, `agents`, `roster`, `state`, `title`, `ultra`, `verify`, `verdicts`, `usage` | `cli.py::cmd_*` + `session_model.py::sync_caller_session` |
+| Membership | `join`, `agents`, `roster`, `state`, `title`, `goal`, `ultra`, `verify`, `verdicts`, `usage` | `cli.py::cmd_*` + `session_model.py::sync_caller_session` |
 | Rooms & logs | `rooms`, `room` (`roll`), `archive`, `unarchive`, `clear`, `logs`/`log`, `stats` | `cli.py::cmd_*` + `wakeups.py::count_room` |
 | Spawning & lifecycle | `spawn`, `restart`, `worker` | `spawn.py::run_spawn`, `spawn.py::run_restart`, `worker.py::run_worker` |
 | Review, panels, run & mutator | `panel-check`, `panel`, `lenses`, `verdicts`, `run`, `mutate` | `panel.py::cmd_panel_check`, `panel_cmd.py::cmd_panel`, `lenses.py::cmd_lenses`, `cli.py::cmd_verdicts`, `review_gate.py::mark_from_verdicts`, `run_cmd.py::cmd_run`, `mutate.py::cmd_mutate` |

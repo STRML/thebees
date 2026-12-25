@@ -4,11 +4,13 @@ import os
 import tempfile
 
 VIEWS = ("cards", "hive")
+OVERVIEW_MODES = ("auto", "on", "off")
 # key: (label, choices, the words shown for each choice). The first choice is the default.
 OPTIONS = {
     "view": ("Roster view", VIEWS, VIEWS),
     "bell": ("Alert bell", (False, True), ("off", "on")),
     "message": ("Message pane", (True, False), ("shown", "hidden")),
+    "overview": ("Overview panel", OVERVIEW_MODES, OVERVIEW_MODES),
 }
 
 

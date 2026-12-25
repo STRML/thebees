@@ -249,6 +249,11 @@ PULSE_BG = "on #102418"
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 SPARK_BUCKETS = 8
 BUDGET_BAR_WIDTH = 6
+OVERVIEW_BAR_CHAR = "▅"
+OVERVIEW_MAX_BAR = 12
+OVERVIEW_WORKER_STYLE = "#b392f0"
+OVERVIEW_IDLE_BAR = "#30363d"
+OVERVIEW_ULTRA_IDLE_BAR = "#4a1d10"
 PREVIEW_MIN_HEIGHT = 9
 PREVIEW_MIN_TERMINAL = 22
 ALERT_KINDS = frozenset({"question", "system", "done", "blocked"})
@@ -261,7 +266,8 @@ FRAME_SECONDS = 1 / 30
 BLOCKED_WHILE_COMPOSING = frozenset({
     "compose", "copy", "expand", "filter", "finish", "graph", "help", "leave", "log", "move", "move_horiz",
     "open_workspace", "page", "picker", "search", "search_next", "select_unit", "stop_worker", "thread",
-    "settings", "step_room", "switch_room", "toggle_bell", "toggle_follow", "toggle_message", "view", "zoom",
+    "settings", "step_room", "switch_room", "toggle_bell", "toggle_follow", "toggle_message",
+    "toggle_overview", "view", "zoom",
 })
 PICKER_HINTS = "1 live · 2 archived · / find · enter open · a archive · x clear · r refresh · , settings · ? help · q quit"
 ARCHIVE_PICKER_HINTS = "1 live · 2 archived · / find · enter view · u restore · x delete · r refresh · , settings · ? help · q quit"
@@ -275,7 +281,7 @@ PICKER_HELP = (
         ("/", "Filter rooms by name or title (enter locks, esc clears)"),
         ("enter", "Open board (read-only for archived rooms)"),
         ("r", "Refresh room lists"),
-        (",", "Settings: roster view, alert bell, message pane"),
+        (",", "Settings: roster view, overview panel, alert bell, message pane"),
     )),
     ("Live tab", (
         ("a", "Archive selected room (press again to force)"),
@@ -318,6 +324,7 @@ BOARD_HELP = (
         ("f", "Toggle live follow"),
         ("z", "Zoom the message pane, or the hive when the roster has focus (esc restores)"),
         ("v", "Switch the roster between cards and the hive"),
+        ("O", "Toggle the track Overview panel (auto / on / off in , settings)"),
     )),
     ("Unit commands", (
         ("m", "Post message as operator (tab toggles @selected/all; @who or /to overrides)"),
@@ -330,7 +337,7 @@ BOARD_HELP = (
         ("a", "Toggle alert bell (rings on questions, crashes, and done)"),
     )),
     ("General", (
-        (",", "Settings: roster view, alert bell, message pane"),
+        (",", "Settings: roster view, overview panel, alert bell, message pane"),
         ("?", "Toggle this help screen"),
         ("q", "Quit"),
     )),
@@ -356,6 +363,7 @@ ARCHIVE_BOARD_HELP = (
         ("p", "Cycle sender filter (esc clears)"),
         ("z", "Zoom the message pane, or the hive when the roster has focus (esc restores)"),
         ("v", "Switch the roster between cards and the hive"),
+        ("O", "Toggle the track Overview panel (auto / on / off in , settings)"),
         ("l", "Peek worker log on disk (if still present)"),
         ("g", "Toggle tactical comms map (agent-to-agent flow graph)"),
         ("o", "Open selected member's workspace directory"),
@@ -641,6 +649,13 @@ class Post:
         return store.ends_thebees({"body": self.body, "kind": self.kind, "done_report": self.done_report}, sender_role)
 
 
+@dataclass(frozen=True)
+class OverviewGroup:
+    title: str
+    members: tuple
+    is_other: bool = False
+
+
 @dataclass
 class Snapshot:
     title: str = ""
@@ -649,12 +664,16 @@ class Snapshot:
     reset: bool = False
     stalled: bool = False
     ultra: bool = False
+    goal: str = ""
+    goal_subtitle: str = ""
 
 
 def fetch_meta_header(r, room, archive_id=None):
     key = store.archive_meta(archive_id) if archive_id else store.k_meta(room)
-    title, ultra = r.hmget(key, "title", store.ULTRA_MODE_FIELD)
-    return title or "", ultra == "1"
+    title, ultra, goal, goal_subtitle = r.hmget(
+        key, "title", store.ULTRA_MODE_FIELD, store.GOAL_FIELD, store.GOAL_SUBTITLE_FIELD,
+    )
+    return title or "", ultra == "1", goal or "", goal_subtitle or ""
 
 
 def fetch_member_names(r, room, archive_id=None):
@@ -714,7 +733,7 @@ def fetch(r, room, last_id, loaded, archive_id=None, *, stall_minutes=store.DEFA
     entries = fetch_entries(r, room, last_id, archive_id=archive_id)
     members = fetch_members(r, room, archive_id=archive_id)
     stalled = not archive_id and bool(store.stalled_room(r, room, stall_minutes, members=members))
-    title, ultra = fetch_meta_header(r, room, archive_id=archive_id)
+    title, ultra, goal, goal_subtitle = fetch_meta_header(r, room, archive_id=archive_id)
     return Snapshot(
         title,
         members,
@@ -722,6 +741,8 @@ def fetch(r, room, last_id, loaded, archive_id=None, *, stall_minutes=store.DEFA
         reset,
         stalled,
         ultra,
+        goal,
+        goal_subtitle,
     )
 
 
@@ -984,6 +1005,8 @@ class BoardState:
         self.archive_id = archive_id
         self.bell = bell
         self.title = ""
+        self.goal = ""
+        self.goal_subtitle = ""
         self.stalled = False
         self.ultra = False
         self.members = {}
@@ -1035,6 +1058,8 @@ class BoardState:
         self.log_max = 0
         self.loaded = False
         self.view = "cards"
+        self.overview_mode = "auto"
+        self.overview_row_targets = []
         self.hive_full = False
         self.hive_rows = 0
         self.hive_scene = None
@@ -1070,6 +1095,8 @@ class BoardState:
             latest = new_posts[-1]
             self.last_beam = (latest.sender, latest.to, now)
         self.title = clean(snap.title)
+        self.goal = clean(snap.goal)
+        self.goal_subtitle = clean(snap.goal_subtitle)
         self.stalled = snap.stalled
         self.ultra = snap.ultra
         self.members = {clean(name): self.clean_info(info) for name, info in snap.members.items()}
@@ -1515,6 +1542,38 @@ class BoardState:
         self.view = "cards" if self.view == "hive" else "hive"
         self.hive_full = False
 
+    def overview_groups(self):
+        """Grouped task tracks matching hive.group_tracks semantics (excludes coordinator & read-only verifiers)."""
+        names = [*self.active(), *(n for n in self.retired() if self.verified(n))]
+        tracked, other = {}, []
+        for name in names:
+            if self.is_coordinator(name):
+                continue
+            info = self.info(name)
+            if info.get("role") in hive.READONLY_ROLES:
+                continue
+            track = (info.get("track") or "").strip()
+            if track:
+                tracked.setdefault(track, []).append(name)
+            else:
+                other.append(name)
+        groups = [OverviewGroup(title, tuple(sorted(members)), False) for title, members in sorted(tracked.items())]
+        if other:
+            groups.append(OverviewGroup("Other", tuple(sorted(other)), True))
+        return groups
+
+    def overview_wanted(self):
+        if self.overview_mode == "off":
+            return False
+        groups = self.overview_groups()
+        has_goal = bool(self.goal or self.goal_subtitle)
+        if self.overview_mode == "on":
+            return has_goal or bool(groups)
+        return has_goal or any(not g.is_other for g in groups)
+
+    def toggle_overview(self):
+        self.overview_mode = "off" if self.overview_wanted() else "on"
+
     def toggle_zoom(self):
         if self.hive_shown and self.focus == "roster" and not (self.zoom or self.show_log or self.show_graph):
             self.hive_full = not self.hive_full
@@ -1767,6 +1826,243 @@ def mission_banner(state, now=None):
                     glow = lerp_hex(GOLD, "#ffffff", intensity)
                     text.stylize(Style(color=glow, bold=True), i, i + 1)
     return text
+
+
+def overview_desired_rows(state):
+    groups = state.overview_groups()
+    has_goal = bool(state.goal or state.goal_subtitle)
+    if not groups and not has_goal:
+        return 0
+    return 1 + int(has_goal) + len(groups)
+
+
+def _overview_member_color(state, name, *, ultra=False):
+    if state.verified(name):
+        return GREEN
+    status = state.status(name)
+    if status == "working":
+        return "#ff9e00" if ultra else BLUE
+    if status == "blocked":
+        return hive.BLOCKED_HEX
+    if status == "gone":
+        return GONE_STYLE
+    return OVERVIEW_ULTRA_IDLE_BAR if ultra else OVERVIEW_IDLE_BAR
+
+
+def overview_bar(state, members, col_w, *, ultra=False):
+    """Segmented per-member progress bar padded to `col_w` cells."""
+    bar = Text()
+    if len(members) <= col_w:
+        for name in members:
+            bar.append(OVERVIEW_BAR_CHAR, style=_overview_member_color(state, name, ultra=ultra))
+        if len(members) < col_w:
+            bar.append(" " * (col_w - len(members)))
+        return bar
+    # Proportionally map large groups into `col_w` cells without dropping any active state bucket.
+    buckets = [
+        (sum(1 for m in members if state.verified(m)), GREEN),
+        (sum(1 for m in members if not state.verified(m) and state.status(m) == "working"), "#ff9e00" if ultra else BLUE),
+        (sum(1 for m in members if not state.verified(m) and state.status(m) == "blocked"), hive.BLOCKED_HEX),
+        (sum(1 for m in members if not state.verified(m) and state.status(m) == "gone"), GONE_STYLE),
+        (sum(1 for m in members if not state.verified(m) and state.status(m) == "waiting"),
+         OVERVIEW_ULTRA_IDLE_BAR if ultra else OVERVIEW_IDLE_BAR),
+    ]
+    non_zero = [(i, count, color) for i, (count, color) in enumerate(buckets) if count > 0]
+    total = len(members)
+    if col_w >= len(non_zero):
+        alloc = {i: 1 for i, _, _ in non_zero}
+        rem = col_w - len(non_zero)
+        raw = [(i, (count / total) * rem) for i, count, _ in non_zero]
+        for i, share in raw:
+            alloc[i] += int(share)
+        left = col_w - sum(alloc.values())
+        for i, _ in sorted(raw, key=lambda item: item[1] - int(item[1]), reverse=True)[:left]:
+            alloc[i] += 1
+    else:
+        alloc = {}
+        for i, _, _ in sorted(non_zero, key=lambda item: item[1], reverse=True)[:col_w]:
+            alloc[i] = 1
+    for i, _, color in non_zero:
+        cells = alloc.get(i, 0)
+        if cells:
+            bar.append(OVERVIEW_BAR_CHAR * cells, style=color)
+    return bar
+
+
+def _overview_dot(state, members, *, ultra=False):
+    done = sum(1 for m in members if state.verified(m))
+    if members and done == len(members):
+        return "● ", GREEN
+    pending = [m for m in members if not state.verified(m)]
+    statuses = {state.status(m) for m in pending}
+    if "blocked" in statuses:
+        return "● ", hive.BLOCKED_HEX
+    if "working" in statuses:
+        return "● ", "#ff9e00" if ultra else BLUE
+    if "gone" in statuses:
+        return "● ", GONE_STYLE
+    return "○ ", ULTRA_EMBER if ultra else DIM
+
+
+def overview_group_status(state, group, rem_width, *, ultra=False):
+    if rem_width <= 0:
+        return Text("")
+    dim = ULTRA_EMBER if ultra else DIM
+    done = sum(1 for m in group.members if state.verified(m))
+    if group.members and done == len(group.members):
+        return fit(Text("done", style=dim), rem_width)
+    pending = [m for m in group.members if not state.verified(m)]
+    working = [m for m in pending if state.status(m) == "working"]
+    blocked = [m for m in pending if state.status(m) == "blocked"]
+    gone = [m for m in pending if state.status(m) == "gone"]
+    waiting = [m for m in pending if state.status(m) == "waiting"]
+    out = Text()
+    worker_style = "#ffbe2e" if ultra else OVERVIEW_WORKER_STYLE
+
+    def add_group(names, style, suffix):
+        if not names:
+            return
+        if out.plain:
+            out.append(" · ", style=dim)
+        for idx, name in enumerate(names):
+            if idx:
+                out.append(", ", style=dim)
+            out.append(name, style=style)
+        out.append(f" {suffix}", style=dim)
+
+    add_group(working, worker_style, "cooking" if ultra else "working")
+    add_group(blocked, hive.BLOCKED_HEX, "blocked")
+    add_group(gone, GONE_STYLE, "gone")
+    if not out.plain and waiting:
+        if len(waiting) <= 2:
+            add_group(waiting, dim, "waiting")
+        else:
+            out.append(f"{len(waiting)} waiting", style=dim)
+    if out.cell_len > rem_width:
+        out.truncate(rem_width, overflow="ellipsis")
+    return out
+
+
+def overview_member_for_group(state, members):
+    """Pick the most actionable member in a clicked Overview track (working > blocked > gone > waiting > first)."""
+    if not members:
+        return None
+    pending = [m for m in members if not state.verified(m)]
+    for wanted in ("working", "blocked", "gone", "waiting"):
+        hit = next((m for m in pending if state.status(m) == wanted), None)
+        if hit is not None:
+            return hit
+    active = [m for m in members if m in state.active()]
+    return active[0] if active else members[0]
+
+
+def overview_view(state, width, max_rows=None):
+    """Render the Overview section (header, optional goal+subtitle, and per-track progress bars).
+
+    Returns `(Text, row_targets)` where `row_targets[i]` is the tuple of member names for track row `i`, or `None`
+    for non-track rows (header, goal, overflow summary). Returns `(None, [])` when nothing is shown.
+    """
+    width = max(width, 10)
+    groups = state.overview_groups()
+    has_goal = bool(state.goal or state.goal_subtitle)
+    if not groups and not has_goal:
+        return None, []
+    if max_rows is not None and max_rows < 2:
+        return None, []
+
+    ultra = _is_ultra(state)
+    dim = ULTRA_EMBER if ultra else DIM
+    bright = "#fff4cc" if ultra else "#e6edf3"
+    total = sum(len(g.members) for g in groups)
+    done = sum(1 for g in groups for m in g.members if state.verified(m))
+
+    header = Text("🔥 Overview", style=f"bold {ULTRA_GOLD}") if ultra else Text("Overview", style=f"bold {bright}")
+    if total:
+        done_style = ("#ffd93d" if ultra else "#7ee787") if done == total else dim
+        header.append(" · ", style=dim)
+        header.append(f"{done} of {plural(total, 'task')} done", style=done_style)
+    header = fit(header, width)
+    lines = [header]
+    targets = [None]
+
+    if has_goal:
+        goal_line = Text("  ")
+        avail = max(width - 2, 1)
+        if state.goal and state.goal_subtitle:
+            head_w = cell_len(state.goal)
+            if head_w + 3 < avail:
+                goal_line.append(state.goal, style=f"bold {bright}")
+                goal_line.append("  ")
+                sub_w = avail - head_w - 2
+                goal_line.append(hive.clip(state.goal_subtitle, sub_w), style="#ffcf99" if ultra else dim)
+            else:
+                goal_line.append(hive.clip(state.goal, avail), style=f"bold {bright}")
+        elif state.goal:
+            goal_line.append(hive.clip(state.goal, avail), style=f"bold {bright}")
+        else:
+            goal_line.append(hive.clip(state.goal_subtitle, avail), style="#ffcf99" if ultra else dim)
+        lines.append(fit(goal_line, width))
+        targets.append(None)
+
+    if not groups:
+        return Text("\n").join(lines), targets
+
+    avail_group_rows = len(groups) if max_rows is None else max(max_rows - len(lines), 0)
+    if avail_group_rows == 0:
+        return Text("\n").join(lines), targets
+    hidden = []
+    if len(groups) > avail_group_rows:
+        if avail_group_rows == 1:
+            shown_groups, hidden = [], groups
+        else:
+            shown_groups, hidden = groups[: avail_group_rows - 1], groups[avail_group_rows - 1 :]
+    else:
+        shown_groups = groups
+
+    max_name = max(cell_len(g.title) for g in groups)
+    max_bar = min(max(len(g.members) for g in groups), OVERVIEW_MAX_BAR)
+    if width < 56:
+        name_w = min(max(max_name, 10), max(width // 3, 10))
+        bar_w = min(max_bar, 6)
+        status_gap = 2
+    else:
+        name_w = clamp(max_name, 14, min(30, max(width // 3, 14)))
+        bar_w = max(max_bar, 4)
+        status_gap = 3
+    ratio_w = max(len(f"{sum(state.verified(m) for m in g.members)}/{len(g.members)}") for g in groups)
+
+    for group in shown_groups:
+        g_done = sum(1 for m in group.members if state.verified(m))
+        g_total = len(group.members)
+        dot, dot_style = _overview_dot(state, group.members, ultra=ultra)
+        row = Text("  ")
+        row.append(dot, style=dot_style)
+        clipped = hive.clip(group.title, name_w)
+        pad_name = " " * max(name_w - cell_len(clipped), 0)
+        name_style = ("#f5e6d8" if ultra else "#c9d1d9") if g_done == g_total else bright
+        row.append(clipped + pad_name, style=name_style)
+        row.append("  ")
+        row.append_text(overview_bar(state, group.members, bar_w, ultra=ultra))
+        row.append("  ")
+        row.append(f"{g_done}/{g_total}".rjust(ratio_w), style=dim)
+        rem = width - row.cell_len - status_gap
+        if rem > 0:
+            row.append(" " * status_gap)
+            row.append_text(overview_group_status(state, group, rem, ultra=ultra))
+        lines.append(fit(row, width))
+        targets.append(group.members)
+
+    if hidden:
+        rem_done = sum(1 for g in hidden for m in g.members if state.verified(m))
+        rem_total = sum(len(g.members) for g in hidden)
+        more = Text(
+            f"  +{plural(len(hidden), 'more track')} ({rem_done}/{rem_total} done)",
+            style=dim,
+        )
+        lines.append(fit(more, width))
+        targets.append(None)
+
+    return Text("\n").join(lines), targets
 
 
 def comms_bus_view(state, width, now):
@@ -2627,6 +2923,11 @@ def row_keys(text, width):
     return [(row.plain, row.spans) for row in rows]
 
 
+class OverviewPanel(Panel):
+    def on_click(self, event):
+        self.screen.click_overview(event.get_content_offset(self))
+
+
 class Pane(Panel, can_focus=True):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -2679,7 +2980,7 @@ class BoardScreen(Screen):
     #banner { height: 1; background: #102418; color: #7ee787; }
     BoardScreen.ultra-cook #banner { background: #240a04; color: #ffe066; }
     BoardScreen.ultra-cook #hints { color: #b86b42; }
-    #roster, #detail { height: auto; }
+    #roster, #detail, #overview { height: auto; }
     #detail { padding-top: 1; padding-left: 1; }
     #roster, #posts, #message { border-left: outer #21262d; }
     #roster.active-pane, #posts.active-pane, #message.active-pane { border-left: outer #58a6ff; }
@@ -2730,6 +3031,7 @@ class BoardScreen(Screen):
         Binding("l", "log", "log"),
         Binding("g", "graph", "comms map"),
         Binding("v", "view", "roster view"),
+        Binding("O", "toggle_overview", "overview", show=False),
         Binding("comma", "settings", "settings", show=False),
         Binding("s", "stop_worker", "stop"),
         Binding("d", "finish", "done"),
@@ -2754,6 +3056,7 @@ class BoardScreen(Screen):
             bell=bell or self.settings["bell"],
         )
         self.state.view, self.state.show_message = self.settings["view"], self.settings["message"]
+        self.state.overview_mode = self.settings["overview"]
         if hive_full:
             self.state.hive_full, self.state.focus = True, "roster"
         self.interval = interval
@@ -2768,6 +3071,8 @@ class BoardScreen(Screen):
         with Vertical(id="top"):
             yield Panel(id="header")
             yield Panel(id="banner")
+            yield Rule(id="overview-rule")
+            yield OverviewPanel(id="overview", rows_fit=True)
             yield Rule(id="roster-rule")
             yield Panel(id="roster-label")
             yield Pane(id="roster", rows_fit=True)
@@ -2799,6 +3104,8 @@ class BoardScreen(Screen):
 
     def on_mount(self):
         self.query_one("#banner").display = False
+        self.query_one("#overview-rule").display = False
+        self.query_one("#overview").display = False
         self.query_one("#compose").display = False
         self.query_one("#search").display = False
         self.query_one(f"#{self.state.focus}").focus()
@@ -2967,6 +3274,30 @@ class BoardScreen(Screen):
         if reserved and st.message_visible:
             reserved += MIN_MESSAGE_ROWS + 2
         spare = max(room - reserved, 0)
+        overview_rule = self.query_one("#overview-rule")
+        overview = self.query_one("#overview", OverviewPanel)
+        ov_rows = 0
+        if st.overview_wanted() and not st.hive_alone:
+            min_roster = CARD_LINES if st.active() else 1
+            desired = overview_desired_rows(st)
+            ov_budget = min(desired, max(spare - min_roster - 1, 0), max((room + chrome) // 3, 4))
+            if ov_budget >= 2:
+                ov_text, targets = overview_view(st, width, max_rows=ov_budget)
+                if ov_text is not None:
+                    st.overview_row_targets = targets
+                    ov_rows = len(targets)
+                    overview.update(ov_text, layout=False)
+        if ov_rows:
+            overview_rule.display = True
+            overview.display = True
+            overview.styles.height = ov_rows
+            room = max(room - ov_rows - 1, 0)
+            spare = max(spare - ov_rows - 1, 0)
+        else:
+            st.overview_row_targets = []
+            overview_rule.display = False
+            overview.display = False
+            overview.styles.height = 0
         hive_space = max(spare - HIVE_DETAIL_ROWS, 0)
         if not st.hive_alone:
             hive_space = max(hive_space - 1, 0)
@@ -3095,6 +3426,17 @@ class BoardScreen(Screen):
             if not isinstance(self.app, ThebeesApp) or (action == "step_room" and self.state.archived):
                 return False
         return not (self.state.typing and action in BLOCKED_WHILE_COMPOSING)
+
+    def click_overview(self, offset):
+        if offset is None:
+            return
+        targets = self.state.overview_row_targets
+        if 0 <= offset.y < len(targets) and targets[offset.y]:
+            chosen = overview_member_for_group(self.state, targets[offset.y])
+            if chosen is not None:
+                self.state.member = chosen
+                self.state.focus = "roster"
+                self.refresh_board()
 
     def click_pane(self, pane, offset):
         if offset is not None:
@@ -3353,6 +3695,10 @@ class BoardScreen(Screen):
         self.state.toggle_view()
         self.refresh_board()
 
+    def action_toggle_overview(self):
+        self.state.toggle_overview()
+        self.refresh_board()
+
     def action_settings(self):
         self.app.push_screen(SettingsModal(self.settings, self.apply_setting), lambda _: self.refresh_board())
 
@@ -3360,6 +3706,8 @@ class BoardScreen(Screen):
         st = self.state
         if key == "view":
             st.view, st.hive_full = self.settings["view"], False
+        elif key == "overview":
+            st.overview_mode = self.settings["overview"]
         elif key == "bell":
             st.bell = self.settings["bell"]
         else:
@@ -4467,6 +4815,7 @@ class ThebeesApp(App):
             self.mark_seen(source)
             old, new = source.state, target.state
             new.view, new.hive_full, new.focus = old.view, old.hive_full, old.focus
+            new.overview_mode = old.overview_mode
             new.bell = old.bell
             new.set_message(old.show_message)
             self.switch_screen(target)

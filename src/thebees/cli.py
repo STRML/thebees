@@ -748,6 +748,33 @@ def cmd_title(r, args):
     return 0
 
 
+def cmd_goal(r, args):
+    text = getattr(args, "text", None)
+    subtitle = getattr(args, "subtitle", None)
+    clear = bool(getattr(args, "clear", False))
+    if clear and (text is not None or subtitle is not None):
+        sys.stderr.write("thebees goal: --clear cannot be combined with goal text or --subtitle\n")
+        return 2
+    if clear or text is not None or subtitle is not None:
+        from thebees import spawn
+        if (refused := spawn.refuse_if_worker("goal")) is not None:
+            return refused
+        store.set_goal(r, args.room, goal=text, subtitle=subtitle, clear=clear)
+    goal, sub = store.get_goal(r, args.room)
+    if args.json:
+        print(json.dumps({"room": args.room, "goal": goal, "subtitle": sub}))
+        return 0
+    if goal and sub:
+        print(f"{store.terminal_line(goal)} — {store.terminal_line(sub)}")
+    elif goal:
+        print(store.terminal_line(goal))
+    elif sub:
+        print(store.terminal_line(sub))
+    else:
+        print(f"room {store.terminal_line(args.room)}: no goal set")
+    return 0
+
+
 def cmd_ultra(r, args):
     mode = getattr(args, "mode", None)
     if mode is not None:
@@ -1570,6 +1597,10 @@ def build_parser():
     options.add_argument("--tokens-out", type=int, default=0)
     options.add_argument("--cost", type=float, help="USD for this turn, when reported")
     command("title", "print or set the room title").add_argument("text", nargs="?")
+    options = command("goal", "print or set the room overview goal headline and optional subtitle")
+    options.add_argument("text", nargs="?", help="short bold goal headline shown in the board Overview")
+    options.add_argument("--subtitle", help="optional one-line summary shown beside the goal headline")
+    options.add_argument("--clear", action="store_true", help="clear the room goal and subtitle")
     options = command("roster", "list members with role, model, state, groups and presence")
     options.add_argument("--archive", type=store.archive_id, help="read an archived room (<room>:<epoch-ms>)")
 
@@ -1749,6 +1780,7 @@ DISPATCH = {
     "verify": cmd_verify,
     "verdicts": cmd_verdicts,
     "title": cmd_title,
+    "goal": cmd_goal,
     "ultra": cmd_ultra,
     "roster": cmd_roster,
     "local": lambda r, args: _lazy("local").cmd_local(r, args),

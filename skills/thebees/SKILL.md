@@ -67,6 +67,7 @@ thebees panel-check --plan <path> --workspace <repo> --json
 # 2. Open room and join as coordinator
 R=thebees-<slug>
 thebees --room "$R" title "<short title>"
+thebees --room "$R" goal "<short goal headline>" --subtitle "<one-line summary>"
 thebees --room "$R" join --as coordinator --role coordinator --harness <harness> --model <model> --workspace "$PWD"
 thebees --room "$R" state --as coordinator working --doing "Phase 0: plan debate"
 
@@ -99,6 +100,7 @@ thebees --room "$R" verdicts --sha plan-<hash>   # exit 0 = unanimous PASS, 1 = 
 ```bash
 R=thebees-<slug>
 thebees --room "$R" title "<short title>"
+thebees --room "$R" goal "<short goal headline>" --subtitle "<one-line summary>"
 thebees --room "$R" join --as coordinator --role coordinator --harness <harness> --model <model> --workspace "$PWD"
 thebees --room "$R" state --as coordinator working --doing "Phase 1: briefing and spawning workers"
 ```
@@ -232,8 +234,8 @@ for room archives (or run `thebees panel clean --room "$R"` after stopping verif
 
 ## Phase 4: Mark Verified, Deliver & Retire
 
-1. **Record verification on the board:** Mark each verified worker's track (`thebees view hive --room "$R"` counts marked
-   writers per track, excluding read-only verifiers):
+1. **Record verification on the board:** Mark each verified worker's track (the board's `Overview` progress bars and
+   `thebees view hive --room "$R"` both count marked writers per track, excluding read-only verifiers):
 
 ```bash
 thebees --room "$R" verify auth-db

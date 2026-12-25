@@ -13,7 +13,7 @@ Source: `src/thebees/store.py` (with `src/thebees/wakeups.py` for wake modeling)
 | `store.py::k_presence(room, agent)` | String (TTL `PRESENCE_TTL` = 90s) | Liveness heartbeat; expired presence marks non-retired members `gone` |
 | `store.py::k_member(room, agent)` | Hash | Member metadata (`role`, `track`, `harness`, `model`, `effort`, `workspace`, `state`, `doing`, `lens`, `verified`, usage counters, plus `PRIVATE_FIELDS`) |
 | `store.py::k_groups(room, agent)` | Set | Group names matching `@group` recipients |
-| `store.py::k_meta(room)` | Hash | Room `title`, `local_mode`, `ultra_mode`, `panel_state:<track>` JSON declarations, rollover metadata |
+| `store.py::k_meta(room)` | Hash | Room `title`, `goal`, `goal_subtitle`, `local_mode`, `ultra_mode`, `panel_state:<track>` JSON declarations, rollover metadata |
 | `store.py::k_notes(room, agent)` | Hash | Persistent scratchpad (`body`, `at`, capped at `NOTES_MAX_BYTES` = 16 KiB) |
 | `store.py::k_moved(room)` | String (TTL) | Redirect pointer set by `roll_room` (`old -> new`) |
 | `store.py::k_spawn_lock(room)` / `k_pool_lock(pool)` | Lock | Distributed spawn & local-pool slot serialization |
@@ -34,6 +34,6 @@ Source: `src/thebees/store.py` (with `src/thebees/wakeups.py` for wake modeling)
 | Verdicts | `supersede_verdicts`, `_verdict_order`, `_scan_verdicts`, `collect_verdicts`, `latest_verdict_by_verifier`, `parse_panel_states` | Bidirectional SHA prefix match (exact for `plan-*`); fail-closed quorum over all non-retired read-only verifiers + declared `panel_state:*` expected lenses (`<missing:lens>` / `<corrupt:panel_state>` `PENDING`; declared `head_sha` enforced when `sha is None`) |
 | Membership | `join_member`, `touch_presence`, `shown_state`, `roster_entry`, `list_roster`, `list_archived_roster` | `replay=True` with `backlog=SPAWN_BACKLOG` (20) sets `backlog_floor` so broadcasts are capped while direct `@agent` posts replay |
 | Archiving | `archive_room` (`_LUA_ARCHIVE`), `unarchive_room` (`_LUA_UNARCHIVE`), `delete_archive`, `clear_room` (`_LUA_CLEAR`), `sweep_idle` | Lua scripts check present members unless `force=True`; `sweep_idle` also checks `has_worker_process` (`*.pid`) |
-| Room Rollover | `roll_room`, `moved_to`, `_open_successor`, `_carry_latest_verdicts`, `_carry_pending_posts`, `_held_verdict` | Creates `new` + cursors + copies `title`/`local_mode`/`ultra_mode`/`panel_state:*` before redirect; carries latest verdicts with `origin_id`/`origin_hops` and `cc=to` (held, non-waking) plus unread/roll-window posts |
+| Room Rollover | `roll_room`, `moved_to`, `_open_successor`, `_carry_latest_verdicts`, `_carry_pending_posts`, `_held_verdict`, `get_goal`, `set_goal` | Creates `new` + cursors + copies `title`/`goal`/`goal_subtitle`/`local_mode`/`ultra_mode`/`panel_state:*` before redirect; carries latest verdicts with `origin_id`/`origin_hops` and `cc=to` (held, non-waking) plus unread/roll-window posts |
 | Stalls | `room_state_counts`, `stall_members`, `failed_state`, `stalled_room`, `claim_stall_alert` | Flags rooms with no working members and an unaddressed crash/block older than `DEFAULT_STALL_MINUTES` (15) |
 | Analytics | `wakeups.py::count_room`, `wakeups.py::count_seat`, `wakeups.py::seats_from_roster` | Reconstructs turn wakes, held posts, and ack ratios from stream history |

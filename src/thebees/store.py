@@ -44,6 +44,8 @@ PRIVATE_FIELDS = (
     "spawn_base", "spawn_coordinator", "worker_pid", "ultra", OMP_COMPACTIONS_COUNTED, *SESSION_FIELDS,
 )
 ULTRA_MODE_FIELD = "ultra_mode"
+GOAL_FIELD = "goal"
+GOAL_SUBTITLE_FIELD = "goal_subtitle"
 SPAWN_BACKLOG = 20
 BACKLOG_PAGE_SIZE = 100
 MEMBER_CONTEXT_SCAN_CAP = 2000
@@ -2068,10 +2070,39 @@ def set_ultra(r, room, enabled):
         r.hdel(key, ULTRA_MODE_FIELD)
 
 
+def get_goal(r, room, archive_id=None):
+    key = archive_meta(archive_id) if archive_id else k_meta(room)
+    goal, subtitle = r.hmget(key, GOAL_FIELD, GOAL_SUBTITLE_FIELD)
+    return goal or "", subtitle or ""
+
+
+def set_goal(r, room, goal=None, subtitle=None, *, clear=False):
+    key = k_meta(room)
+    if clear:
+        r.hdel(key, GOAL_FIELD, GOAL_SUBTITLE_FIELD)
+        return
+    if goal is not None:
+        cleaned = goal.strip()
+        if cleaned:
+            r.hset(key, GOAL_FIELD, cleaned)
+        else:
+            r.hdel(key, GOAL_FIELD)
+        if subtitle is None:
+            r.hdel(key, GOAL_SUBTITLE_FIELD)
+    if subtitle is not None:
+        cleaned_sub = subtitle.strip()
+        if cleaned_sub:
+            r.hset(key, GOAL_SUBTITLE_FIELD, cleaned_sub)
+        else:
+            r.hdel(key, GOAL_SUBTITLE_FIELD)
+
+
 def _is_carried_meta_field(field, value):
     if field.startswith(PANEL_STATE_PREFIX) or field.startswith(PANEL_HANDOFF_PREFIX):
         return True
-    return bool(value and field in ("title", "local_mode", ULTRA_MODE_FIELD, "panel_owner"))
+    return bool(value and field in (
+        "title", "local_mode", ULTRA_MODE_FIELD, GOAL_FIELD, GOAL_SUBTITLE_FIELD, "panel_owner",
+    ))
 
 
 def _is_panel_meta_field(field):
