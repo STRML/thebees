@@ -1126,6 +1126,9 @@ class Worker:
         try:
             model = observed_model(out_path, self.codex_home())
             if model:
+                if self.seat.get("kind") == "omp" and "/" not in model and self.model and "/" in self.model:
+                    prefix, _, _ = self.model.partition("/")
+                    model = f"{prefix}/{model}"
                 target = store.moved_to(self.r, self.room)
                 self.r.hset(store.k_member(target, self.agent), "model", model)
             return model
@@ -2843,7 +2846,11 @@ def reported_model(obj, codex_home):
         return codex_session_model(obj.get("thread_id"), codex_home)
     message = obj.get("message") or {}
     if kind in ("message_start", "turn_end") and message.get("role") == "assistant":
-        return message.get("model")
+        model = message.get("model")
+        provider = message.get("provider")
+        if model and provider and "/" not in model:
+            return f"{provider}/{model}"
+        return model
     return None
 
 

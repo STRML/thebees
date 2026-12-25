@@ -1809,6 +1809,7 @@ def pick(cfg, role, r=None, *, room=None, track=None, needs_tools=False, lens=No
     from thebees import spawn
     now = datetime.datetime.now()
     prefer = thebees_config.prefer_for(cfg, role, lens)
+    avoid = thebees_config.avoid_for(cfg, role, lens)
     if room is not None and r is not None:
         mode = local.get_mode(r, room)
         pick_args = types.SimpleNamespace(
@@ -1825,6 +1826,7 @@ def pick(cfg, role, r=None, *, room=None, track=None, needs_tools=False, lens=No
     return thebees_config.choose(
         cfg, role, spawn.headroom(cfg, role, needs_tools=needs_tools, prefer=prefer),
         None, offered, below, needs_tools=needs_tools, prefer=prefer, prefer_only_seats=prefer_only_seats,
+        avoid=avoid,
     )
 
 

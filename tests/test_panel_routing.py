@@ -222,5 +222,45 @@ class NeedsToolsTest(unittest.TestCase):
         self.assertIn("tools", str(ctx.exception))
 
 
+class LensAvoidTest(unittest.TestCase):
+    def test_pentester_avoids_openai_when_other_vendors_available(self):
+        cfg = _panel_cfg()
+        scores = {"claude": 10, "codex": 95, "codex-b": 90, "agy": 20}
+        avoid = thebees_config.avoid_for(cfg, "verifier", "pentester")
+        self.assertIn("openai", avoid)
+
+        # Without avoid, codex (95) wins easily; with pentester avoid, claude (10) wins over codex (95)
+        # while needs_tools=True excludes toolless agy.
+        self.assertEqual(thebees_config.choose(cfg, "verifier", scores, needs_tools=True)["harness"], "codex")
+        chosen = thebees_config.choose(cfg, "verifier", scores, needs_tools=True, avoid=avoid)
+        self.assertEqual(chosen["harness"], "claude")
+
+    def test_pentester_falls_back_to_openai_when_no_other_seat_available(self):
+        cfg = _panel_cfg()
+        scores = {"claude": "throttled", "codex": 50, "codex-b": "throttled", "agy": "throttled"}
+        avoid = thebees_config.avoid_for(cfg, "verifier", "pentester")
+        chosen = thebees_config.choose(cfg, "verifier", scores, needs_tools=True, avoid=avoid)
+        self.assertEqual(chosen["harness"], "codex")
+
+    def test_config_lenses_avoid_yaml_validation(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tmp:
+            tmp.write("lenses:\n  chaos:\n    avoid: [openai, claude]\n")
+            path = tmp.name
+        try:
+            cfg = thebees_config.load(path)
+            self.assertEqual(thebees_config.avoid_for(cfg, "verifier", "chaos"), ["openai", "claude"])
+        finally:
+            os.unlink(path)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tmp:
+            tmp.write("lenses:\n  chaos:\n    avoid: [nonexistent-vendor-or-seat]\n")
+            path = tmp.name
+        try:
+            with self.assertRaises(SystemExit):
+                thebees_config.load(path)
+        finally:
+            os.unlink(path)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -70,6 +70,58 @@ class RestartUnitTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 4)
         connect.assert_not_called()
 
+    def test_omp_reported_and_recorded_model_preserves_provider_prefix(self):
+        # 1. reported_model combines provider + bare model when omp emits both
+        msg_with_provider = {
+            "type": "turn_end",
+            "message": {"role": "assistant", "provider": "studio", "model": "DeepSeek-V4.1-Flash"},
+        }
+        self.assertEqual(worker.reported_model(msg_with_provider, None), "studio/DeepSeek-V4.1-Flash")
+
+        # 2. Worker.record_model keeps self.model's <provider>/ prefix even when omp omits provider
+        r = fakeredis.FakeRedis(decode_responses=True)
+        w = object.__new__(worker.Worker)
+        w.r = r
+        w.room = "demo"
+        w.agent = "executor"
+        w.seat = {"kind": "omp", "local": True}
+        w.model = "studio/DeepSeek-V4.1-Flash"
+        w.codex_home = lambda: None
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as tmp:
+            tmp.write(json.dumps({"type": "turn_end", "message": {"role": "assistant", "model": "DeepSeek-V4.1-Flash"}}) + "\n")
+            path = tmp.name
+        try:
+            recorded = w.record_model(path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(recorded, "studio/DeepSeek-V4.1-Flash")
+        self.assertEqual(r.hget(store.k_member("demo", "executor"), "model"), "studio/DeepSeek-V4.1-Flash")
+
+    def test_restart_model_recovers_local_omp_provider_prefix(self):
+        cfg = {
+            "seats": {"omp-studio": {"kind": "omp", "local": True, "profile": "swarm-local"}},
+            "models": [{"model": "studio/DeepSeek-V4.1-Flash", "index": 36, "seats": ["omp-studio"]}],
+        }
+        seat_cfg = cfg["seats"]["omp-studio"]
+        # Recovers from running cmdline when Redis lost the prefix
+        self.assertEqual(
+            spawn._restart_model(
+                cfg, "omp-studio", seat_cfg,
+                {"model": "DeepSeek-V4.1-Flash"},
+                {"model": "studio/DeepSeek-V4.1-Flash"},
+            ),
+            "studio/DeepSeek-V4.1-Flash",
+        )
+        # Recovers from config models even when process is already dead (empty cmd_info)
+        self.assertEqual(
+            spawn._restart_model(
+                cfg, "omp-studio", seat_cfg,
+                {"model": "DeepSeek-V4.1-Flash"},
+                {},
+            ),
+            "studio/DeepSeek-V4.1-Flash",
+        )
+
 
 class RestartNamespaceTests(unittest.TestCase):
     """Per-prefix state roots, legacy stop sentinels, the worker lock, spawn refusal, and restart-worker.sh."""

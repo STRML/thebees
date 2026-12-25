@@ -218,6 +218,7 @@ MODEL_VENDORS = (
     ("gpt-", "openai"),
     ("gemini-", "google"),
 )
+KNOWN_VENDORS = frozenset((*KIND_VENDORS.values(), *(name for _, name in MODEL_VENDORS), "local"))
 
 
 def _prefer_item_matches_model(listed, item):
@@ -237,10 +238,31 @@ def check_prefer(items, where, seats, models):
     return list(dict.fromkeys(stripped))
 
 
+def check_avoid(items, where, seats, models):
+    if items is None:
+        return []
+    if not isinstance(items, list) or not all(isinstance(item, str) and item.strip() for item in items):
+        raise SystemExit(f"thebees config: {where} must be a list of vendor, seat or model names, got {items!r}")
+    model_names = [m["model"] for m in models if isinstance(m, dict) and isinstance(m.get("model"), str)]
+    stripped = [item.strip() for item in items]
+    for item in stripped:
+        if (
+            item.lower() not in KNOWN_VENDORS
+            and item not in seats
+            and not any(_prefer_item_matches_model(listed, item) for listed in model_names)
+        ):
+            raise SystemExit(
+                f"thebees config: {where} entry {item!r} does not match any known vendor, configured seat or model"
+            )
+    return list(dict.fromkeys(stripped))
+
+
 def check_roles(roles, seats, models):
     for role, band in roles.items():
         if isinstance(band, dict) and "prefer" in band:
             band["prefer"] = check_prefer(band.get("prefer"), f"roles.{role}.prefer", seats, models)
+        if isinstance(band, dict) and "avoid" in band:
+            band["avoid"] = check_avoid(band.get("avoid"), f"roles.{role}.avoid", seats, models)
 
 
 def parse_lenses(raw, seats, models):
@@ -256,10 +278,13 @@ def parse_lenses(raw, seats, models):
             entry = {}
         if not isinstance(entry, dict):
             raise SystemExit(f"thebees config: lenses.{name} must be a mapping, got {entry!r}")
-        unknown = set(entry.keys()) - {"prefer"}
+        unknown = set(entry.keys()) - {"prefer", "avoid"}
         if unknown:
             raise SystemExit(f"thebees config: lenses.{name} has unknown key(s) {sorted(unknown)!r}")
-        out[name] = {"prefer": check_prefer(entry.get("prefer"), f"lenses.{name}.prefer", seats, models)}
+        out[name] = {
+            "prefer": check_prefer(entry.get("prefer"), f"lenses.{name}.prefer", seats, models),
+            "avoid": check_avoid(entry.get("avoid"), f"lenses.{name}.avoid", seats, models),
+        }
     return out
 
 
@@ -858,6 +883,42 @@ def prefer_for(cfg, role=None, lens=None):
     return list(dict.fromkeys((*lens_items, *role_items)))
 
 
+def avoid_for(cfg, role=None, lens=None):
+    """Vendors/seats/models to avoid for `(role, lens)` unless no other candidate is eligible."""
+    builtin_items = ()
+    lens_items = ()
+    if lens:
+        bare = lens.split(":", 1)[1] if ":" in lens else lens
+        meta = lenses.BUILTIN_LENSES.get(lens) or lenses.BUILTIN_LENSES.get(bare)
+        if meta:
+            builtin_items = meta.avoid_vendors
+        lenses_cfg = (cfg or {}).get("lenses") or {}
+        lens_entry = lenses_cfg.get(lens)
+        if lens_entry is None and ":" in lens:
+            lens_entry = lenses_cfg.get(bare)
+        lens_items = (lens_entry or {}).get("avoid") or ()
+    band = ((cfg or {}).get("roles") or {}).get(role) if role else None
+    role_items = (band.get("avoid") or ()) if isinstance(band, dict) else ()
+    return list(dict.fromkeys((*builtin_items, *lens_items, *role_items)))
+
+
+def is_avoided(cfg, avoid, seat_name, model_name):
+    """Whether `(seat_name, model_name)` matches any vendor, seat, or model entry in `avoid`."""
+    if not avoid:
+        return False
+    cand_vendor = (vendor(cfg, seat_name, model_name) or "").lower()
+    seats = (cfg or {}).get("seats") or {}
+    for item in avoid:
+        if item in seats:
+            if seat_name == item:
+                return True
+        elif cand_vendor and item.lower() == cand_vendor:
+            return True
+        elif seat_name == item or _prefer_item_matches_model(model_name, item):
+            return True
+    return False
+
+
 def prefer_rank(prefer, seat_name, model_name, seats=None):
     """Lowest matching index in `prefer` (by seat name or model match), else `len(prefer)` (0 when empty)."""
     if not prefer:
@@ -1091,15 +1152,17 @@ def best(found, prefer=None, seats=None):
 
 def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, local_model=None, *,
            model_override=None, vendor_load=None, track_vendors=None, panel_vendors=None, needs_tools=False,
-           prefer=None, prefer_only_seats=None):
+           prefer=None, prefer_only_seats=None, avoid=None):
     """Pick by tier, optional `prefer` order, and headroom among models in the role's band, strongly preferring the Pareto line of cost per task.
 
     Cloud candidates are docked for cost. Local seats join undocked when `local_scores` is given, and with `local_below`
     only when no cloud seat with a score has undocked headroom above it (except local seats explicitly named in `prefer`).
-    Vendor diversity docks apply to scores only and never move a candidate across tiers."""
+    Vendor diversity docks apply to scores only and never move a candidate across tiers. Candidates matched by `avoid`
+    are skipped whenever any non-avoided candidate is available."""
     band = role_band(cfg, role)
     marked = blocks_for(cfg)
     effective_prefer = None if model_override else prefer
+    effective_avoid = None if model_override else avoid
     found = candidates(
         cfg, band, scores, load, marked=marked, model_override=model_override,
         role=role, needs_tools=needs_tools, prefer=effective_prefer,
@@ -1145,16 +1208,25 @@ def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, lo
             names = ", ".join(f"{key.description}: {mark.reason}" for key, mark in blocked.items())
             message += f". Blocked: {names}"
         raise SystemExit(message)
+    if effective_avoid:
+        preferred = [c for c in docked if not is_avoided(cfg, effective_avoid, c[2], c[3]["model"])]
+        if preferred:
+            docked = preferred
     return best(docked, prefer=effective_prefer, seats=cfg["seats"])
 
 
-def choose_local(cfg, role, local_scores, model=None, *, needs_tools=False, prefer=None):
+def choose_local(cfg, role, local_scores, model=None, *, needs_tools=False, prefer=None, avoid=None):
     """The best local seat for the role, or None when none is up with a free slot."""
     effective_prefer = None if model else prefer
+    effective_avoid = None if model else avoid
     found = [
         (*c, 0.0)
         for c in local_candidates(cfg, role_band(cfg, role), local_scores, model, role=role, needs_tools=needs_tools, prefer=effective_prefer)
     ]
+    if effective_avoid and found:
+        preferred = [c for c in found if not is_avoided(cfg, effective_avoid, c[2], c[3]["model"])]
+        if preferred:
+            found = preferred
     return best(found, prefer=effective_prefer, seats=cfg["seats"]) if found else None
 
 

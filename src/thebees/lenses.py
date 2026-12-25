@@ -23,6 +23,7 @@ class LensMeta(NamedTuple):
     needs_tools: bool
     min_role: str
     phase: str
+    avoid_vendors: tuple[str, ...] = ()
 
 
 class Lens(NamedTuple):
@@ -75,6 +76,7 @@ BUILTIN_LENSES: dict[str, LensMeta] = {
         needs_tools=True,
         min_role="verifier",
         phase="both",
+        avoid_vendors=("openai",),
     ),
     "simplifier": LensMeta(
         name="simplifier",

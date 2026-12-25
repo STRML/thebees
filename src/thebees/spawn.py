@@ -19,7 +19,7 @@ import time
 from types import SimpleNamespace
 
 from thebees import config as thebees_config
-from thebees import blocks, lenses, local, session_model, store
+from thebees import blocks, isolate, lenses, local, session_model, store
 from thebees import headroom as thebees_headroom
 
 PICKER_TIMEOUT = 20
@@ -151,18 +151,20 @@ def pick_auto(cfg, args, r, now, mode, scores):
     track_vendors = getattr(load, "track_vendors", None)
     panel_vendors = getattr(load, "panel_vendors", None)
     needs_tools = bool(getattr(args, "lens_needs_tools", False))
-    prefer = thebees_config.prefer_for(cfg, args.role, getattr(args, "lens_label", None))
+    lens_label = getattr(args, "lens_label", None)
+    prefer = thebees_config.prefer_for(cfg, args.role, lens_label)
+    avoid = thebees_config.avoid_for(cfg, args.role, lens_label)
     if mode == "prefer":
         rows = local.status(r, cfg, skip)
         chosen = thebees_config.choose_local(
-            cfg, args.role, local.scores_of(rows), args.model, needs_tools=needs_tools, prefer=prefer,
+            cfg, args.role, local.scores_of(rows), args.model, needs_tools=needs_tools, prefer=prefer, avoid=avoid,
         )
         if chosen:
             return chosen
         chosen = thebees_config.choose(
             cfg, args.role, scores, load, model_override=args.model,
             vendor_load=vendor_load, track_vendors=track_vendors,
-            panel_vendors=panel_vendors, needs_tools=needs_tools, prefer=prefer,
+            panel_vendors=panel_vendors, needs_tools=needs_tools, prefer=prefer, avoid=avoid,
         )
         sys.stderr.write(local.fallback_note(args.room, cfg, rows, chosen))
         return chosen
@@ -173,7 +175,7 @@ def pick_auto(cfg, args, r, now, mode, scores):
         cfg, args.role, scores, load, offered, below, args.model, model_override=args.model,
         vendor_load=vendor_load, track_vendors=track_vendors,
         panel_vendors=panel_vendors, needs_tools=needs_tools,
-        prefer=prefer, prefer_only_seats=prefer_only_seats,
+        prefer=prefer, prefer_only_seats=prefer_only_seats, avoid=avoid,
     )
 
 
@@ -1015,6 +1017,32 @@ def _wait_for_restart_confirm(r, room, agent, new_pid, ready_path, timeout):
         time.sleep(0.05)
 
 
+def _restart_model(cfg, harness, seat_cfg, member, cmd_info):
+    """Model to pass on restart, preserving `<provider>/` for omp seats when Redis recorded a bare model id."""
+    model = member.get("model") or cmd_info.get("model") or None
+    if seat_cfg.get("kind") != "omp" or not model or "/" in model:
+        return model
+    cmd_model = cmd_info.get("model") or ""
+    if "/" in cmd_model and (
+        cmd_model.rpartition("/")[2] == model
+        or (thebees_config.is_local(seat_cfg) and not isolate.omp_model_problem(cmd_model))
+    ):
+        return cmd_model
+    served = [
+        entry["model"]
+        for entry in (cfg.get("models") or ())
+        if isinstance(entry, dict) and harness in (entry.get("seats") or ()) and isinstance(entry.get("model"), str)
+    ]
+    exact = [m for m in served if "/" in m and m.rpartition("/")[2] == model]
+    if len(exact) == 1:
+        return exact[0]
+    if thebees_config.is_local(seat_cfg):
+        valid = [m for m in served if not isolate.omp_model_problem(m)]
+        if len(valid) == 1:
+            return valid[0]
+    return model
+
+
 def run_restart(args, *, before_launch=None):
     """Stop one worker process and respawn it in place with its recorded spawn flags.
 
@@ -1084,12 +1112,12 @@ def run_restart(args, *, before_launch=None):
 
     cfg = thebees_config.load()
     try:
-        thebees_config.seat(cfg, harness)
+        seat_cfg = thebees_config.seat(cfg, harness)
     except SystemExit as exc:
         sys.stderr.write(f"thebees restart: {exc}\n")
         return 1
 
-    model = member.get("model") or cmd_info.get("model") or None
+    model = _restart_model(cfg, harness, seat_cfg, member, cmd_info)
     effort = member.get("effort") or cmd_info.get("effort") or None
     workspace = getattr(args, "workspace", None) or member.get("workspace") or cmd_info.get("workspace") or None
     role = member.get("role") or "worker"

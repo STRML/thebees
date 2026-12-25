@@ -539,10 +539,14 @@ def pick_only(cfg, args, rows, *, needs_tools=False):
     allowed = sorted({model for row in rows for model in row["models"]})
     if args.model and not any(thebees_config.model_matches(m, args.model) for m in allowed):
         raise Refused(f"room {args.room} is local-only and no local seat lists model {args.model}; allowed: {', '.join(allowed)}")
-    prefer = thebees_config.prefer_for(cfg, args.role, getattr(args, "lens_label", None))
-    seat = thebees_config.choose_local(cfg, args.role, scores_of(rows), args.model, needs_tools=needs_tools, prefer=prefer)
+    lens_label = getattr(args, "lens_label", None)
+    prefer = thebees_config.prefer_for(cfg, args.role, lens_label)
+    avoid = thebees_config.avoid_for(cfg, args.role, lens_label)
+    seat = thebees_config.choose_local(
+        cfg, args.role, scores_of(rows), args.model, needs_tools=needs_tools, prefer=prefer, avoid=avoid,
+    )
     if not seat:
-        if needs_tools and thebees_config.choose_local(cfg, args.role, scores_of(rows), args.model, prefer=prefer):
+        if needs_tools and thebees_config.choose_local(cfg, args.role, scores_of(rows), args.model, prefer=prefer, avoid=avoid):
             raise Refused(f"room {args.room} is local-only and no available local seat has tools")
         raise Refused(f"room {args.room} is local-only and no local seat is available ({unavailable(rows)})")
     return {**seat, "model": args.model or seat["model"], "effort": args.effort or seat["effort"]}
