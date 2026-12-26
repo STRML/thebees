@@ -320,6 +320,7 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
     lens_label = getattr(args, "lens_label", None) or ""
     lens_needs_tools = bool(getattr(args, "lens_needs_tools", False))
     no_snapshot = bool(getattr(args, "no_snapshot", False))
+    blind = bool(getattr(args, "blind", False))
     ultra = bool(getattr(args, "ultra", False))
     effort = seat.get("effort") or ""
     spawn_base = getattr(args, "base", None) or ""
@@ -347,6 +348,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
             fields["lens_needs_tools"] = "1"
         if no_snapshot:
             fields["no_snapshot"] = "1"
+        if blind:
+            fields["blind"] = "1"
         if ultra:
             fields["ultra"] = "1"
         if spawn_base:
@@ -365,6 +368,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
             drop.append("lens_needs_tools")
         if not no_snapshot:
             drop.append("no_snapshot")
+        if not blind:
+            drop.append("blind")
         if not ultra:
             drop.append("ultra")
         if not effort:
@@ -407,6 +412,8 @@ def join_or_rejoin(r, args, seat, *, preserve_stop=False, preserve_auto_seat=Fal
         extra["lens_needs_tools"] = "1"
     if no_snapshot:
         extra["no_snapshot"] = "1"
+    if blind:
+        extra["blind"] = "1"
     if ultra:
         extra["ultra"] = "1"
     if spawn_base:
@@ -510,6 +517,7 @@ def _resolve_spawn_options(cfg, args, r):
         if args.role is None:
             args.role = resolved_lens.min_role if resolved_lens else "worker"
         no_snapshot = bool(getattr(args, "no_snapshot", False))
+        blind = bool(getattr(args, "blind", False))
     else:
         if resolved_lens:
             lens_label = resolved_lens.label
@@ -525,6 +533,7 @@ def _resolve_spawn_options(cfg, args, r):
                 args.role = existing.get("role") or "worker"
                 role_inherited = True
         no_snapshot = bool(getattr(args, "no_snapshot", False)) or (existing.get("no_snapshot") == "1")
+        blind = bool(getattr(args, "blind", False)) or (existing.get("blind") == "1")
 
     if (resolved_lens or lens_label) and not thebees_config.is_readonly_role(cfg, args.role):
         return (
@@ -565,6 +574,7 @@ def _resolve_spawn_options(cfg, args, r):
     args.lens_label = lens_label
     args.lens_needs_tools = lens_needs_tools
     args.no_snapshot = no_snapshot
+    args.blind = blind
     args.lens_body = lens_body
     args.ultra = member_ultra
     return None
@@ -1179,6 +1189,7 @@ def run_restart(args, *, before_launch=None):
         lens_label=member.get("lens") or "",
         lens_needs_tools=member.get("lens_needs_tools") == "1",
         no_snapshot=member.get("no_snapshot") == "1",
+        blind=member.get("blind") == "1",
         ultra=member.get("ultra") == "1",
     )
     join_or_rejoin(

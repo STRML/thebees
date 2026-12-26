@@ -9,9 +9,9 @@ Sources: `src/thebees/spawn.py`, `src/thebees/config.py`, `src/thebees/headroom.
 | Entry / Helper | Behavior |
 |---|---|
 | `spawn.py::run_spawn` | Refuses sandbox (exit 4) & duplicate pid (exit 3) -> `_resolve_spawn_options` -> `pick_and_join` -> `post_brief` -> `start_worker` (detached `python -m thebees ... worker`) |
-| `spawn.py::_resolve_spawn_options` | Resolves `--lens`, `--ultra` (and room `ultra_mode`), defaults/promotes `--role` (`verifier-lite` -> `verifier` for `min_role == "verifier"`, plus `ULTRA_ROLE_PROMOTION`: `simple`->`worker`, `worker`->`deep`, `verifier-lite`->`verifier` when ultra), rejects writing roles with `--lens`, inherits `role`/`lens`/`lens_needs_tools`/`no_snapshot`/`ultra` on manual respawn |
+| `spawn.py::_resolve_spawn_options` | Resolves `--lens`, `--blind`, `--ultra` (and room `ultra_mode`), defaults/promotes `--role` (`verifier-lite` -> `verifier` for `min_role == "verifier"`, plus `ULTRA_ROLE_PROMOTION`: `simple`->`worker`, `worker`->`deep`, `verifier-lite`->`verifier` when ultra), rejects writing roles with `--lens`, inherits `role`/`lens`/`lens_needs_tools`/`no_snapshot`/`blind`/`ultra` on manual respawn |
 | `spawn.py::pick_and_join` | Prefetches quota scores OUTSIDE locks -> acquires `k_spawn_lock(room)` + ordered `k_pool_lock(pool)` (`spawn_locks`) -> `pick_seat` -> `_write_lens_file` -> `join_or_rejoin` |
-| `spawn.py::join_or_rejoin` | Joins or updates member hash (preserving cursor on rejoin); persists `effort`, `spawn_base`, `spawn_coordinator`, `auto_seat`, `lens`, `lens_needs_tools`, `no_snapshot` |
+| `spawn.py::join_or_rejoin` | Joins or updates member hash (preserving cursor on rejoin); persists `effort`, `spawn_base`, `spawn_coordinator`, `auto_seat`, `lens`, `lens_needs_tools`, `no_snapshot`, `blind` |
 | `spawn.py::failover_pick_and_join` | Re-runs seat picking under locks with `preserve_stop=True` and stamps `failover_at` cooldown |
 | `spawn.py::run_restart` | Refuses sandbox -> verifies member, pid file, `_verify_worker_pid` (with rolled-room support), `waiting` state (unless `--force`), seat & local-only validity -> SIGTERM + `_wait_for_exit` (15s default) -> `join_or_rejoin` (preserves `auto_seat` & `verified`) -> `launch_worker` with `THEBEES_HANDOFF_READY` -> `_wait_for_restart_confirm` |
 

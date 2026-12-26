@@ -21,7 +21,7 @@ Source: `src/thebees/store.py` (with `src/thebees/wakeups.py` for wake modeling)
 
 ## Member Privacy & State Constants
 
-- `store.py::PRIVATE_FIELDS`: stripped from `list_roster` / board display (`replay_floor`, `backlog_floor`, `auto_seat`, `failover_at`, `lens_needs_tools`, `no_snapshot`, `spawn_base`, `spawn_coordinator`, `worker_pid`, `ultra`, `SESSION_FIELDS`).
+- `store.py::PRIVATE_FIELDS`: stripped from `list_roster` / board display (`replay_floor`, `backlog_floor`, `auto_seat`, `failover_at`, `lens_needs_tools`, `no_snapshot`, `blind`, `spawn_base`, `spawn_coordinator`, `worker_pid`, `ultra`, `SESSION_FIELDS`).
 - `store.py::FAILURE_FIELDS`: `failure_id`, `failure_at`, `failure_kind`, `failure_reason` (written atomically via `RECORD_FAILURE` Lua).
 - `store.py::SHUTDOWN = "__SHUTDOWN__"`; completion is `kind="done"` from coordinator (not `done_report=1`).
 
@@ -30,7 +30,7 @@ Source: `src/thebees/store.py` (with `src/thebees/wakeups.py` for wake modeling)
 | Area | Symbols (`src/thebees/store.py`) | Contract |
 |---|---|---|
 | Config & IDs | `default_url`, `env_room`, `resolve_room`, `sanitize_room`, `state_root`, `legacy_state_root`, `account_state_root`, `account_state_roots`, `worker_agent_env`, `room_file`, `ident`, `archive_id` | `REPO_ROOM = "."` resolves to git common dir basename; worker state is one isolated root per Redis prefix (`$XDG_STATE_HOME/thebees` for `thebees`, `$XDG_STATE_HOME/swarm` for `swarm`, `$XDG_STATE_HOME/thebees-prefixes/<lowercased-prefix>-<sha256[:12]>` otherwise) unless `$THEBEES_STATE_DIR` overrides it; `legacy_state_root` exposes the pre-migration `<xdg>/swarm` root for legacy `swarm` and pre-fix `thebees` workers; account-wide state writes to `account_state_root` and reads across `account_state_roots` |
-| Delivery | `addressed_to`, `split_cc`, `wakes`, `deliverable`, `read_cursor_batch`, `read_from_cursor`, `commit_cursor` | `cc` recipients stay in `to` for delivery but do not trigger wakes; `commit_cursor` returns `False` if room rolled |
+| Delivery | `addressed_to`, `split_cc`, `wakes`, `deliverable`, `read_cursor_batch`, `read_from_cursor`, `commit_cursor` | `cc` recipients stay in `to` for delivery but do not trigger wakes; `blind=1` withholds group/`all` chatter except stop signals (also enforced in `roll_room` carryover, `member_context`, and CLI chatter verbs); `commit_cursor` returns `False` if room rolled |
 | Verdicts | `supersede_verdicts`, `_verdict_order`, `_scan_verdicts`, `collect_verdicts`, `latest_verdict_by_verifier`, `parse_panel_states` | Bidirectional SHA prefix match (exact for `plan-*`); fail-closed quorum over all non-retired read-only verifiers + declared `panel_state:*` expected lenses (`<missing:lens>` / `<corrupt:panel_state>` `PENDING`; declared `head_sha` enforced when `sha is None`) |
 | Membership | `join_member`, `touch_presence`, `shown_state`, `roster_entry`, `list_roster`, `list_archived_roster` | `replay=True` with `backlog=SPAWN_BACKLOG` (20) sets `backlog_floor` so broadcasts are capped while direct `@agent` posts replay |
 | Archiving | `archive_room` (`_LUA_ARCHIVE`), `unarchive_room` (`_LUA_UNARCHIVE`), `delete_archive`, `clear_room` (`_LUA_CLEAR`), `sweep_idle` | Lua scripts check present members unless `force=True`; `sweep_idle` also checks `has_worker_process` (`*.pid`) |

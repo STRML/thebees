@@ -1635,6 +1635,10 @@ def build_parser():
         "--no-snapshot", action="store_true",
         help="skip git workspace snapshot on read-only prompt seats (e.g. plan review)",
     )
+    options.add_argument(
+        "--blind", action="store_true",
+        help="withhold group and `all` room chatter from this member (auto-enabled by panel spawn)",
+    )
     options.add_argument("--track", help="title of the track this member works on; the hive draws one cell per track")
     options.add_argument("--group", action="append", type=store.ident)
     options.add_argument("--workspace")
@@ -1829,6 +1833,30 @@ def _uses_room(args):
     return True
 
 
+BLIND_BLOCKED_CMDS = ("tail", "history", "search", "thread", "watch")
+
+
+def _refuse_if_blind(r, args):
+    worker_agent = getattr(args, "worker_agent", None) or store.worker_agent_env()
+    if not worker_agent:
+        return None
+    rooms = []
+    for candidate in (getattr(args, "room", None), store.env_room()):
+        if candidate and candidate not in rooms:
+            rooms.append(candidate)
+            moved = store.moved_to(r, candidate)
+            if moved and moved not in rooms:
+                rooms.append(moved)
+    if any(r.hget(store.k_member(room, worker_agent), "blind") == "1" for room in rooms):
+        print(
+            f"thebees {args.cmd}: {worker_agent} is in blind review mode and cannot read room chatter; "
+            "use `thebees poll` for posts addressed to you",
+            file=sys.stderr,
+        )
+        return 2
+    return None
+
+
 def _worker_scope_error(args):
     if args.worker_agent is None or args.cmd not in _lazy("codex_rule").VERBS:
         return None
@@ -1933,6 +1961,8 @@ def main(argv=None):
         return 3
     if _uses_room(args) and args.cmd not in ROOM_SCOPED_ADMIN:
         _follow_move(r, args)
+    if args.cmd in BLIND_BLOCKED_CMDS and (refused := _refuse_if_blind(r, args)) is not None:
+        return refused
     return DISPATCH[args.cmd](r, args)
 
 

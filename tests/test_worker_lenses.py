@@ -336,5 +336,159 @@ class AgyBudgetAndNoSnapshotTest(unittest.TestCase):
         self.assertLess(len(rendered.encode("utf-8")), worker.AGY_ARGV_LIMIT)
 
 
+class WriterRubricAndBlindVerifierTest(unittest.TestCase):
+    def test_writer_rubric_injected_only_for_writers_and_composes_with_ultra(self):
+        r = fakeredis.FakeRedis(decode_responses=True)
+        store.join_member(r, "room", "dev", role="worker", harness="claude", model="sonnet")
+        store.join_member(r, "room", "v1", role="verifier", harness="claude", model="sonnet")
+
+        w_dev = _fake_worker(r, agent="dev")
+        dev_prompt = w_dev.system_prompt()
+        self.assertIn("## Engineering Standard", dev_prompt)
+        self.assertIn("under 5 lines", dev_prompt)
+
+        w_ver = _fake_worker(r, agent="v1")
+        ver_prompt = w_ver.system_prompt()
+        self.assertNotIn("## Engineering Standard", ver_prompt)
+
+        r.hset(store.k_member("room", "dev"), "ultra", "1")
+        ultra_prompt = w_dev.system_prompt()
+        self.assertIn("## Engineering Standard", ultra_prompt)
+        self.assertIn("ULTRA COOK + MEGA SWARM Mode", ultra_prompt)
+        self.assertLess(ultra_prompt.index("## Engineering Standard"), ultra_prompt.index("ULTRA COOK + MEGA SWARM Mode"))
+
+    def _post(self, r, room, frm, to, body, **kw):
+        return store.append_post(r, room, store.make_fields(frm, to, body, **kw))
+
+    def test_blind_delivery_filters_broadcasts_keeps_direct_and_stops_and_hides_private_field(self):
+        r = fakeredis.FakeRedis(decode_responses=True)
+        self._post(r, "room", "dev", "all", "pre-join pitch", kind="msg")
+        self._post(r, "room", "dev", "all", "worker done report", kind="done", done_report=True)
+        store.join_member(r, "room", "v1", replay=True, backlog=store.SPAWN_BACKLOG, groups=["verifiers"], role="verifier")
+        r.hset(store.k_member("room", "v1"), "blind", "1")
+        self._post(r, "room", "dev", "all", "post-join all chatter", kind="msg")
+        self._post(r, "room", "dev", "@verifiers", "group chatter", kind="msg")
+        self._post(r, "room", "coord", "v1", "direct review brief", kind="msg")
+        self._post(r, "room", "v2", "coord,v1", "cc peer note", kind="msg", cc="v1")
+        self._post(r, "room", "coord", "all", "run finished", kind="done")
+
+        msgs, _ = store.read_from_cursor(r, "room", "v1")
+        bodies = [m["body"] for m in msgs]
+        self.assertEqual(bodies, ["direct review brief", "cc peer note", "run finished"])
+
+        roster = store.list_roster(r, "room")
+        v1_entry = next(m for m in roster if m["agent"] == "v1")
+        self.assertNotIn("blind", v1_entry)
+
+    def test_blind_member_context_and_roll_room_never_leak_broadcasts(self):
+        r = fakeredis.FakeRedis(decode_responses=True)
+        self._post(r, "room", "coord", "@verifiers", "group brief", topic="brief")
+        store.join_member(r, "room", "v1", replay=True, groups=["verifiers"], role="verifier")
+        r.hset(store.k_member("room", "v1"), "blind", "1")
+        brief, _ = store.member_context(r, "room", "v1", {"verifiers"}, blind=True)
+        self.assertIsNone(brief)
+
+        self._post(r, "room", "dev", "all", "noisy broadcast")
+        self._post(r, "room", "coord", "v1", "direct task")
+        store.roll_room(r, "room", "room2", 3600)
+        self.assertEqual(r.hget(store.k_member("room2", "v1"), "blind"), "1")
+        msgs, _ = store.read_from_cursor(r, "room2", "v1")
+        self.assertEqual([m["body"] for m in msgs], ["direct task"])
+
+    def test_blind_system_prompt_cold_prefix_and_failover(self):
+        r = fakeredis.FakeRedis(decode_responses=True)
+        store.join_member(r, "room", "v1", role="verifier", harness="claude", model="sonnet")
+        r.hset(store.k_member("room", "v1"), mapping={"blind": "1", "auto_seat": "1"})
+
+        for seat in ({"kind": "claude"}, {"kind": "agy", "writes": False}):
+            w = _fake_worker(r, agent="v1", seat=seat)
+            prompt = w.system_prompt()
+            self.assertIn("Blind review mode", prompt)
+            self.assertNotIn("thebees tail --room", prompt)
+            self.assertNotIn("Find earlier posts with", prompt)
+            self.assertNotIn("newest 20", prompt)
+
+        w_shell = _fake_worker(r, agent="v1")
+        cold = w_shell.cold_context_prefix("rotated")
+        self.assertNotIn("thebees history", cold)
+
+        captured = {}
+
+        def fake_failover(cfg, spawn_args, redis_conn, now, harness):
+            captured["args"] = spawn_args
+            return None, None
+
+        with mock.patch.object(spawn, "failover_pick_and_join", side_effect=fake_failover):
+            w_shell.attempt_failover([])
+        self.assertTrue(captured["args"].blind)
+
+    def test_cli_blocks_room_chatter_commands_for_blind_verifier_only(self):
+        import io
+        from thebees import cli
+
+        r = fakeredis.FakeRedis(decode_responses=True)
+        store.join_member(r, "room", "v1", role="verifier")
+        r.hset(store.k_member("room", "v1"), "blind", "1")
+        store.join_member(r, "room", "dev", role="worker")
+        self._post(r, "room", "dev", "all", "secret pitch")
+        post_id = r.xrevrange(store.k_stream("room"), count=1)[0][0]
+
+        with mock.patch.object(cli.store, "connect", return_value=r):
+            for argv in (
+                ["--room", "room", "tail"],
+                ["--room", "room", "history"],
+                ["--room", "room", "search", "pitch"],
+                ["--room", "room", "thread", post_id],
+                ["--room", "other", "tail"],
+            ):
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, {"THEBEES_AGENT": "v1", "THEBEES_ROOM": "room"}, clear=False):
+                    with mock.patch("sys.stderr", err):
+                        rc = cli.main(argv)
+                self.assertEqual(rc, 2, argv)
+                self.assertIn("blind review mode", err.getvalue())
+
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"THEBEES_AGENT": "dev", "THEBEES_ROOM": "room"}, clear=False):
+                with mock.patch("sys.stdout", out):
+                    rc = cli.main(["--room", "room", "tail"])
+            self.assertEqual(rc, 0)
+            self.assertIn("secret pitch", out.getvalue())
+
+    def test_panel_spawn_marks_blind_and_chaos_lens_mandates_probes(self):
+        from thebees import lenses, panel_cmd
+
+        brief = panel_cmd.review_brief(
+            lens="chaos",
+            head="a" * 40,
+            base="b" * 40,
+            range_from="b" * 40,
+            check={
+                "files_changed": 1,
+                "lines_added": 10,
+                "lines_removed": 0,
+                "changed_paths": ["x.py"],
+                "repo_context": [],
+                "slop_signals": [],
+                "chaos_signals": [],
+            },
+        )
+        captured = {}
+
+        def fake_spawn(args):
+            captured["args"] = args
+            return 0
+
+        ctx = types.SimpleNamespace(url="redis://x", room="r", track="", frm="coordinator")
+        with mock.patch.object(panel_cmd.spawn, "run_spawn", side_effect=fake_spawn):
+            panel_cmd._spawn_verifier(ctx, "chaos", "chaos", "b" * 40, "/tmp/wt", "a" * 40, brief)
+        self.assertTrue(captured["args"].blind)
+
+        chaos = lenses.resolve_lens("chaos")
+        self.assertIn("Fault injection", chaos.body)
+        self.assertIn("Differential / property fuzzing", chaos.body)
+        self.assertIn("Probe | Result", chaos.body)
+
+
 if __name__ == "__main__":
     unittest.main()

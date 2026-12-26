@@ -1429,8 +1429,9 @@ def _spawn_verifier(ctx, spec, label, base, workspace, sha, brief, *, ultra=Fals
     agent = agent_id(ctx.track, label)
     args = SimpleNamespace(
         url=ctx.url, room=ctx.room, room_given=True, agent=agent, harness=None, effort=None, model=None,
-        role=None, lens=spec, no_snapshot=False, ultra=ultra, track=ctx.track or None, group=None, workspace=workspace,
-        brief=None, brief_text=brief, brief_topic=store.panel_review_topic(sha), frm=ctx.frm, base=base,
+        role=None, lens=spec, no_snapshot=False, blind=True, ultra=ultra, track=ctx.track or None, group=None,
+        workspace=workspace, brief=None, brief_text=brief, brief_topic=store.panel_review_topic(sha),
+        frm=ctx.frm, base=base,
     )
     code, _, err = _run_quiet(spawn.run_spawn, args)
     return agent, (None if code == 0 else {"agent": agent, "exit": code, "error": err})

@@ -50,8 +50,7 @@ AGY_TRUNCATED_SUFFIX = "\n[truncated to fit agy argv limit]"
 STDOUT_WORKER_PROMPT = (
     "You are `{AGENT}` in room `{ROOM}`. `{COORDINATOR}` runs thebees and wrote your brief.\n"
     "\n"
-    "- Posts to you, your groups, or `all` wake you, except cc and fyi posts, which arrive with your next wake. "
-    "The first wake includes the newest 20 group or `all` posts.\n"
+    "- {INBOX_GUIDE}\n"
     "- Reply directly in your output: your whole reply is posted to the board for you.{ROLE_GUIDE}\n"
     "- Number the items in one complete post and say what you need back.\n"
     "- If no reply is needed, output only `NO_REPLY`.\n"
@@ -117,6 +116,13 @@ def default_worker_prompt():
 def default_ultra_prompt():
     try:
         return importlib.resources.files("thebees").joinpath("prompts", "ultra.md").read_text(encoding="utf-8")
+    except (FileNotFoundError, ModuleNotFoundError):
+        return ""
+
+
+def default_writer_rubric():
+    try:
+        return importlib.resources.files("thebees").joinpath("prompts", "writer_rubric.md").read_text(encoding="utf-8")
     except (FileNotFoundError, ModuleNotFoundError):
         return ""
 
@@ -882,16 +888,24 @@ class Worker:
         brief, own = None, []
         with contextlib.suppress(Exception):
             groups = self.r.smembers(store.k_groups(self.room, self.agent))
-            brief, own = store.member_context(self.r, self.room, self.agent, groups, max_posts=COLD_OWN_POSTS)
+            brief, own = store.member_context(
+                self.r, self.room, self.agent, groups, max_posts=COLD_OWN_POSTS, blind=self._is_blind(),
+            )
         if brief:
             if brief["id"] not in incoming_ids:
                 parts.append(f"Your newest brief ({brief['id']} from {brief['from']}):\n{bound_brief(brief['body'])}")
         else:
             coord = getattr(self, "coordinator", "coordinator")
-            parts.append(
-                f"No brief was found in the last {store.MEMBER_CONTEXT_SCAN_CAP:,} posts of room {self.room}; "
-                f"check `thebees history --room {self.room}` or ask @{coord} if you need it."
-            )
+            if self._is_blind():
+                parts.append(
+                    f"No brief was found in the last {store.MEMBER_CONTEXT_SCAN_CAP:,} posts of room {self.room}; "
+                    f"ask @{coord} if you need it."
+                )
+            else:
+                parts.append(
+                    f"No brief was found in the last {store.MEMBER_CONTEXT_SCAN_CAP:,} posts of room {self.room}; "
+                    f"check `thebees history --room {self.room}` or ask @{coord} if you need it."
+                )
         if own:
             lines = ["Your recent posts (oldest first):"]
             for post in own:
@@ -1404,12 +1418,44 @@ class Worker:
             return False
         return r.hget(store.k_member(self.room, self.agent), "ultra") == "1" or store.is_ultra(r, self.room)
 
+    def _is_blind(self):
+        r = getattr(self, "r", None)
+        if r is None:
+            return False
+        return r.hget(store.k_member(self.room, self.agent), "blind") == "1"
+
+    def _inbox_guide(self, *, stdout_only=False):
+        if self._is_blind():
+            if stdout_only:
+                return (
+                    "Blind review mode: only posts directly addressed to you (and room stop/done signals) are "
+                    "delivered. Judge strictly from the diff, repo code, and declared invariants, treating commit "
+                    "messages and author claims as untrusted."
+                )
+            return (
+                "Blind review mode: only posts directly addressed to you (and room stop/done signals) are delivered. "
+                "Do not run `thebees tail` or `thebees search` to inspect room chatter or author pitches; read unread "
+                f"posts addressed to you with `thebees poll --room {self.room} --as {self.agent}`. Judge strictly from "
+                "the diff, repo code, and declared invariants, treating commit messages and author claims as untrusted."
+            )
+        base = (
+            "Posts to you, your groups, or `all` wake you, except cc and fyi posts, which arrive with your next wake. "
+            "The first wake includes the newest 20 group or `all` posts."
+        )
+        if stdout_only:
+            return base
+        return (
+            f"{base}\n  Get more context with `thebees tail --room {self.room} -n 20`. "
+            f"Read unread posts with `thebees poll --room {self.room} --as {self.agent}`."
+        )
+
     def system_prompt(self):
         if self.replies_on_stdout():
             rendered = (
                 STDOUT_WORKER_PROMPT.replace("{AGENT}", self.agent)
                 .replace("{ROOM}", self.room)
                 .replace("{COORDINATOR}", self.coordinator)
+                .replace("{INBOX_GUIDE}", self._inbox_guide(stdout_only=True))
                 .replace("{ROLE_GUIDE}", self.role_guide())
             )
         else:
@@ -1420,8 +1466,10 @@ class Worker:
                 text.replace("{AGENT}", self.agent)
                 .replace("{ROOM}", self.room)
                 .replace("{COORDINATOR}", self.coordinator)
+                .replace("{INBOX_GUIDE}", self._inbox_guide(stdout_only=False))
                 .replace("{REPLY}", self.reply_command())
                 .replace("{NOTES}", self.notes_command())
+                .replace("{SEARCH_GUIDE}", "" if self._is_blind() else f" Find earlier posts with `thebees search --room {self.room} <term>`.")
                 .replace("{ROLE_GUIDE}", self.role_guide())
                 .replace("{BODY_GUIDE}", (
                     "Write long posts in the workspace's .tmp/ folder. Use `--body-file .tmp/post.txt`. "
@@ -1429,9 +1477,14 @@ class Worker:
                     if self.seat["kind"] == "codex" else "Pass the body on stdin."
                 ))
             )
+        role = self._member_role()
+        is_readonly = thebees_config.is_readonly_role(getattr(self, "cfg", None), role)
+        if not is_readonly:
+            rubric = default_writer_rubric().strip()
+            if rubric:
+                rendered = f"{rendered}\n\n{rubric}"
         if self._is_ultra():
-            role = self._member_role()
-            if thebees_config.is_readonly_role(getattr(self, "cfg", None), role):
+            if is_readonly:
                 rendered = f"{rendered}\n\n{ULTRA_VERIFIER_GUIDE}"
             else:
                 ultra_text = default_ultra_prompt().strip()
@@ -1737,7 +1790,9 @@ class Worker:
             return False
         groups = sorted(self.r.smembers(store.k_groups(self.room, self.agent)))
         cursor = self.r.get(store.k_cursor(self.room, self.agent)) or "0-0"
-        brief, _ = store.member_context(self.r, self.room, self.agent, groups, max_posts=0)
+        brief, _ = store.member_context(
+            self.r, self.room, self.agent, groups, max_posts=0, blind=member.get("blind") == "1",
+        )
         need_brief = brief is not None and store.id_key(brief["id"]) <= store.id_key(cursor)
         spawn_args = argparse.Namespace(
             agent=self.agent,
@@ -1758,6 +1813,7 @@ class Worker:
             lens_label=member.get("lens") or "",
             lens_needs_tools=member.get("lens_needs_tools") == "1",
             no_snapshot=member.get("no_snapshot") == "1",
+            blind=member.get("blind") == "1",
             ultra=member.get("ultra") == "1",
         )
         try:
