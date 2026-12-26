@@ -1,0 +1,1096 @@
+/// thebees README film. Four-act launch reel on a 120 BPM clock (16.0 s, 1920x1080 @ 60 fps).
+/// Act 1: Brand mark (>>>_) + multi-agent promise.
+/// Act 2: Zero-token idle + targeted @mention comet handoffs over Redis Streams.
+/// Act 3: Live terminal board (with Overview progress) + zero-token Headroom quota router.
+/// Act 4: Blinded 4-vendor verifier quorum PASS + quickstart CLI CTA.
+namespace bloodshot.thebees_readme
+
+// ── Clock & Editorial Cuts (120 BPM = 500 ms/beat, 32 beats = 16.0 s) ─────────────────────────
+
+priv const BPM: f64 = 120.0
+priv const TOTAL_BEATS: u64 = 32
+priv const CUT_ACT2_NS: u64 = 4_000_000_000   // Beat 8  (4.0 s)
+priv const CUT_ACT3_NS: u64 = 8_500_000_000   // Beat 17 (8.5 s)
+priv const CUT_ACT4_NS: u64 = 12_500_000_000  // Beat 25 (12.5 s)
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(BPM) }
+
+// ── Brand Palette (matching docs/assets/logo-dark.svg & social-preview.png, WCAG >= 4.5) ──────
+
+priv const BG: ui.Color = ui.Color.srgb(10u8, 13u8, 19u8, 1.0)
+priv const CARD_BG: ui.Color = ui.Color.srgb(17u8, 22u8, 32u8, 1.0)
+priv const CARD_DIM: ui.Color = ui.Color.srgb(13u8, 17u8, 25u8, 1.0)
+priv const BORDER: ui.Color = ui.Color.srgb(42u8, 52u8, 70u8, 1.0)
+priv const RAIL: ui.Color = ui.Color.srgb(38u8, 48u8, 66u8, 1.0)
+priv const INK: ui.Color = ui.Color.srgb(240u8, 246u8, 252u8, 1.0)
+priv const SUBINK: ui.Color = ui.Color.srgb(202u8, 212u8, 224u8, 1.0)
+priv const MUTED: ui.Color = ui.Color.srgb(154u8, 166u8, 184u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(96u8, 108u8, 128u8, 1.0)
+
+priv const CORAL_HI: ui.Color = ui.Color.srgb(232u8, 134u8, 100u8, 1.0)
+priv const CORAL_LO: ui.Color = ui.Color.srgb(218u8, 118u8, 86u8, 1.0)
+priv const EMERALD: ui.Color = ui.Color.srgb(24u8, 181u8, 139u8, 1.0)
+priv const EMERALD_HI: ui.Color = ui.Color.srgb(110u8, 231u8, 183u8, 1.0)
+priv const GOLD: ui.Color = ui.Color.srgb(244u8, 207u8, 109u8, 1.0)
+priv const COBALT: ui.Color = ui.Color.srgb(82u8, 114u8, 245u8, 1.0)
+priv const COBALT_TX: ui.Color = ui.Color.srgb(126u8, 156u8, 255u8, 1.0)
+priv const VIOLET: ui.Color = ui.Color.srgb(196u8, 140u8, 252u8, 1.0)
+
+priv const PI: f32 = 3.1415927
+priv const TAU: f32 = 6.2831855
+
+// ── Small Pure Helpers ────────────────────────────────────────────────────────────────────────
+
+priv fn snap_u(t_ns: u64, start_ns: u64, dur_ns: u64) -> f32 {
+    let raw = bloodshot.ramp(t_ns, start_ns, dur_ns)
+    bloodshot.ease_at(bloodshot.Ease.snap(), raw)
+}
+
+priv fn whip_u(t_ns: u64, start_ns: u64, dur_ns: u64) -> f32 {
+    let raw = bloodshot.ramp(t_ns, start_ns, dur_ns)
+    bloodshot.ease_at(bloodshot.Ease.whip(), raw)
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+priv fn draw_centered_text(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    text: str,
+    cx: f32,
+    y: f32,
+    style: bloodshot.TypeStyle,
+) {
+    if style.ink.a <= 0.005 { return }
+    let w = style.width(text)
+    stage.type_line(mut v, key, text, cx - w * 0.5, y, style)
+}
+
+priv fn draw_crossfade_text(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    old_text: str,
+    new_text: str,
+    x: f32,
+    y: f32,
+    size_pt: f32,
+    face: u8,
+    old_ink: ui.Color,
+    new_ink: ui.Color,
+    mix_u: f32,
+    alpha: f32,
+) {
+    let m = ui.clamp01(mix_u)
+    // Two-phase sequential fade (out 0..0.5, in 0.5..1.0) so old and new glyphs never overlap.
+    let a_old = ui.clamp01(1.0 - m * 2.0) * alpha
+    let a_new = ui.clamp01((m - 0.5) * 2.0) * alpha
+    if a_old > 0.005 {
+        stage.type_line(mut v, "${key}_o", old_text, x, y, bloodshot.TypeStyle.new(size_pt, face, bloodshot.with_alpha(old_ink, a_old)))
+    }
+    if a_new > 0.005 {
+        stage.type_line(mut v, "${key}_n", new_text, x, y, bloodshot.TypeStyle.new(size_pt, face, bloodshot.with_alpha(new_ink, a_new)))
+    }
+}
+
+priv fn draw_crossfade_centered(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    old_text: str,
+    new_text: str,
+    cx: f32,
+    y: f32,
+    size_pt: f32,
+    face: u8,
+    old_ink: ui.Color,
+    new_ink: ui.Color,
+    mix_u: f32,
+    alpha: f32,
+) {
+    let m = ui.clamp01(mix_u)
+    let a_old = ui.clamp01(1.0 - m * 2.0) * alpha
+    let a_new = ui.clamp01((m - 0.5) * 2.0) * alpha
+    if a_old > 0.005 {
+        draw_centered_text(mut v, mut stage, "${key}_o", old_text, cx, y, bloodshot.TypeStyle.new(size_pt, face, bloodshot.with_alpha(old_ink, a_old)))
+    }
+    if a_new > 0.005 {
+        draw_centered_text(mut v, mut stage, "${key}_n", new_text, cx, y, bloodshot.TypeStyle.new(size_pt, face, bloodshot.with_alpha(new_ink, a_new)))
+    }
+}
+
+priv fn draw_dot(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    key: str,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    col: ui.Color,
+) {
+    if col.a <= 0.005 { return }
+    let rect = ui.Rect.new(cx - r, cy - r, r * 2.0, r * 2.0)
+    let _ = bloodshot.draw_panel_spec(mut v, key, rect, bloodshot.PanelSpec { radius: r, fill: col })
+}
+
+priv fn draw_vendor_pill(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: str,
+    dot_col: ui.Color,
+    alpha: f32,
+) {
+    if alpha <= 0.005 { return }
+    let r = ui.Rect.new(x, y, w, h)
+    let bg = bloodshot.with_alpha(CARD_BG, 0.92 * alpha)
+    let rim = bloodshot.with_alpha(bloodshot.mix_color(BORDER, dot_col, 0.30), 0.9 * alpha)
+    let _ = bloodshot.draw_pill_spec(mut v, "${key}_bg", r, bloodshot.PillSpec { fill: bg, border: rim, border_w: 1.0 })
+    draw_dot(mut v, "${key}_dot", x + 15.0, y + h * 0.5, 3.6, bloodshot.with_alpha(dot_col, alpha))
+    let st = bloodshot.TypeStyle.new(12.5, ui.FACE_MEDIUM, bloodshot.with_alpha(INK, alpha))
+    stage.type_line(mut v, "${key}_tx", label, x + 26.0, y + 6.5, st)
+}
+
+/// Draws the signature `>>>_` multi-band glowing horizontal bar chevron mark from `logo-dark.svg`.
+priv fn draw_logo_mark(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    prefix: str,
+    ox: f32,
+    oy: f32,
+    scale: f32,
+    t_ns: u64,
+    animate: bool,
+    alpha: f32,
+) {
+    if alpha <= 0.005 { return }
+    let bar_w = 29.0 * scale
+    let bar_h = 3.5 * scale
+    let bar_r = bar_h * 0.5
+    let row_step = 7.4 * scale
+    let chev_gap = 52.0 * scale
+    let slant = 7.0 * scale
+    let hit_glint = if animate { bloodshot.flash_decay(t_ns, bloodshot.ms(1000), bloodshot.ms(24), bloodshot.ms(420)) } else { 0.0 }
+
+    for row in 0..13 {
+        let dist_mid = if row < 6 { 6 - row } else { row - 6 }
+        let indent = (6 - dist_mid).to_f32() * slant
+        let row_y = oy + row.to_f32() * row_step
+        let start_ms: u64 = 120u64 + dist_mid * 55u64
+        let u = if animate { snap_u(t_ns, bloodshot.ms(start_ms), bloodshot.ms(520)) } else { 1.0 }
+        let row_a = if animate { bloodshot.ramp(t_ns, bloodshot.ms(start_ms), bloodshot.ms(160)) * alpha } else { alpha }
+        if row_a <= 0.005 { continue }
+        let dx = (1.0 - u) * (-34.0 * scale)
+        let is_mid = row >= 3 && row <= 9
+
+        let c0 = if is_mid { CORAL_LO } else { CORAL_HI }
+        let c1 = if is_mid { GOLD } else { EMERALD }
+        let c2 = if is_mid { COBALT } else { VIOLET }
+
+        let k0 = bloodshot.with_alpha(bloodshot.mix_color(c0, INK, hit_glint * 0.25), row_a)
+        let k1 = bloodshot.with_alpha(bloodshot.mix_color(c1, INK, hit_glint * 0.25), row_a)
+        let k2 = bloodshot.with_alpha(bloodshot.mix_color(c2, INK, hit_glint * 0.25), row_a)
+
+        let r0 = ui.Rect.new(ox + indent + dx, row_y, bar_w, bar_h)
+        let r1 = ui.Rect.new(ox + chev_gap + indent + dx, row_y, bar_w, bar_h)
+        let r2 = ui.Rect.new(ox + chev_gap * 2.0 + indent + dx, row_y, bar_w, bar_h)
+        let _ = bloodshot.draw_panel_spec(mut v, "${prefix}_0_${row}", r0, bloodshot.PanelSpec { radius: bar_r, fill: k0 })
+        let _ = bloodshot.draw_panel_spec(mut v, "${prefix}_1_${row}", r1, bloodshot.PanelSpec { radius: bar_r, fill: k1 })
+        let _ = bloodshot.draw_panel_spec(mut v, "${prefix}_2_${row}", r2, bloodshot.PanelSpec { radius: bar_r, fill: k2 })
+    }
+
+    // Two violet underscore cursor bars (`rows 11 and 12`)
+    let cur_u = if animate { snap_u(t_ns, bloodshot.ms(620), bloodshot.ms(380)) } else { 1.0 }
+    let cur_a = if animate { bloodshot.ramp(t_ns, bloodshot.ms(620), bloodshot.ms(150)) * alpha } else { alpha }
+    if cur_a > 0.005 {
+        let cur_x = ox + chev_gap * 2.0 + 54.0 * scale + (1.0 - cur_u) * (18.0 * scale)
+        let cur_w = 50.0 * scale
+        let cur_col = bloodshot.with_alpha(bloodshot.mix_color(VIOLET, INK, hit_glint * 0.30), cur_a)
+        let u1 = ui.Rect.new(cur_x, oy + 11.0 * row_step, cur_w, bar_h)
+        let u2 = ui.Rect.new(cur_x, oy + 12.0 * row_step, cur_w, bar_h)
+        let _ = bloodshot.draw_panel_spec(mut v, "${prefix}_u1", u1, bloodshot.PanelSpec { radius: bar_r, fill: cur_col })
+        let _ = bloodshot.draw_panel_spec(mut v, "${prefix}_u2", u2, bloodshot.PanelSpec { radius: bar_r, fill: cur_col })
+    }
+}
+
+priv fn draw_act_header(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    eyebrow: str,
+    eyebrow_col: ui.Color,
+    title: str,
+    tb_title: bloodshot.TypeBox,
+    act_start_ns: u64,
+    t_ns: u64,
+) {
+    let a_eye = bloodshot.ramp(t_ns, act_start_ns + bloodshot.ms(40), bloodshot.ms(220))
+    let eye_st = bloodshot.TypeStyle.new(11.5, ui.FACE_SEMIBOLD, bloodshot.with_alpha(eyebrow_col, a_eye))
+    stage.type_line(mut v, "${key}_eye", eyebrow, 64.0, 38.0, eye_st)
+
+    let rev = bloodshot.TextReveal.RollUp {
+        at_ns: act_start_ns + bloodshot.ms(80)
+        sp: bloodshot.spring_snappy()
+        lift_em: 0.85
+    }
+    bloodshot.draw_text_reveal(
+        mut v, mut stage, "${key}_title", title,
+        bloodshot.AlignX.Left(64.0), bloodshot.AlignY.Top(58.0),
+        tb_title, INK, rev, bloodshot.RevealAccent.none(), t_ns,
+    )
+}
+
+// ── Act 1 (0.0s .. 4.0s): Brand Mark & Premise ────────────────────────────────────────────────
+
+priv fn draw_act1(
+    r: FilmRig,
+    t_ns: u64,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    // Subtle decorative hex lattice watermark
+    let sk_bg = bloodshot.Sketch.new()
+    let hex_a = 0.09 * bloodshot.ramp(t_ns, bloodshot.ms(120), bloodshot.ms(700))
+    let hex_st = ui.canvas.StrokeStyle { width: 1.0, ink: bloodshot.with_alpha(BORDER, hex_a) }
+    sk_bg.hexagon(pt(112.0, 108.0), 42.0, 0.0, hex_st)
+    sk_bg.hexagon(pt(184.0, 150.0), 42.0, 0.0, hex_st)
+    sk_bg.hexagon(pt(848.0, 118.0), 42.0, 0.0, hex_st)
+    sk_bg.hexagon(pt(776.0, 160.0), 42.0, 0.0, hex_st)
+    sk_bg.hexagon(pt(852.0, 434.0), 38.0, 0.0, hex_st)
+    sk_bg.hexagon(pt(108.0, 438.0), 38.0, 0.0, hex_st)
+    let pulse_u = bloodshot.ramp(t_ns, bloodshot.ms(1000), bloodshot.ms(900))
+    if pulse_u > 0.01 && pulse_u < 0.99 {
+        sk_bg.ripple(480.0, 206.0, 48.0, 290.0, 1.8, bloodshot.with_alpha(GOLD, 0.38), pulse_u)
+    }
+    v.canvas("act1_bg", ui.Size { w: 960.0, h: 540.0 }, { mut c, _ => let _ = bloodshot.paint_sketch(sk_bg, mut c) })
+
+    // Top eyebrow (1 single CoreText run — clean & crisp)
+    let eye_a = bloodshot.ramp(t_ns, bloodshot.ms(150), bloodshot.ms(320))
+    let eye_st = bloodshot.TypeStyle.new(12.0, ui.FACE_SEMIBOLD, bloodshot.with_alpha(MUTED, eye_a))
+    draw_centered_text(mut v, mut stage, "a1_eye", "MULTI-AGENT SWARM RUNTIME", 480.0, 96.0, eye_st)
+
+    // Centered hero lockup (`>>>_` + `thebees`)
+    draw_logo_mark(mut v, "hero", 184.0, 152.0, 1.0, t_ns, true, 1.0)
+
+    let title_rev = bloodshot.TextReveal.KerningSnap {
+        at_ns: bloodshot.ms(620)
+        dur_ns: bloodshot.ms(400)
+        spread_em: 0.14
+        hot: GOLD
+    }
+    let title_accent = bloodshot.RevealAccent.flash(bloodshot.ms(1000), GOLD, bloodshot.ms(460))
+    bloodshot.draw_text_reveal(
+        mut v, mut stage, "a1_wordmark", "thebees",
+        bloodshot.AlignX.Left(432.0), bloodshot.AlignY.Top(154.0),
+        r.tb_hero, INK, title_rev, title_accent, t_ns,
+    )
+
+    // Tagline
+    let sub1_rev = bloodshot.TextReveal.RollUp {
+        at_ns: bloodshot.ms(1350)
+        sp: bloodshot.spring_snappy()
+        lift_em: 0.9
+    }
+    bloodshot.draw_text_reveal(
+        mut v, mut stage, "a1_sub1", "Run Claude Code, Codex, Gemini, and local models",
+        bloodshot.AlignX.Center(480.0), bloodshot.AlignY.Top(294.0),
+        r.tb_sub, SUBINK, sub1_rev, bloodshot.RevealAccent.none(), t_ns,
+    )
+    let sub2_rev = bloodshot.TextReveal.RollUp {
+        at_ns: bloodshot.ms(1620)
+        sp: bloodshot.spring_snappy()
+        lift_em: 0.9
+    }
+    bloodshot.draw_text_reveal(
+        mut v, mut stage, "a1_sub2", "together in shared rooms on one live terminal board.",
+        bloodshot.AlignX.Center(480.0), bloodshot.AlignY.Top(326.0),
+        r.tb_sub, MUTED, sub2_rev, bloodshot.RevealAccent.none(), t_ns,
+    )
+
+    // Five vendor pills row
+    let pill_y = 396.0
+    let pill_h = 30.0
+    let gap = 12.0
+    let w0 = 120.0
+    let w1 = 92.0
+    let w2 = 96.0
+    let w3 = 112.0
+    let w4 = 84.0
+    let total_w = w0 + w1 + w2 + w3 + w4 + gap * 4.0
+    let x0 = 480.0 - total_w * 0.5
+    let x1 = x0 + w0 + gap
+    let x2 = x1 + w1 + gap
+    let x3 = x2 + w2 + gap
+    let x4 = x3 + w3 + gap
+
+    let p0_u = snap_u(t_ns, bloodshot.ms(2020), bloodshot.ms(340))
+    let p1_u = snap_u(t_ns, bloodshot.ms(2110), bloodshot.ms(340))
+    let p2_u = snap_u(t_ns, bloodshot.ms(2200), bloodshot.ms(340))
+    let p3_u = snap_u(t_ns, bloodshot.ms(2290), bloodshot.ms(340))
+    let p4_u = snap_u(t_ns, bloodshot.ms(2380), bloodshot.ms(340))
+
+    draw_vendor_pill(mut v, mut stage, "vp0", x0, pill_y + (1.0 - p0_u) * 14.0, w0, pill_h, "Claude Code", CORAL_HI, bloodshot.ramp(t_ns, bloodshot.ms(2020), bloodshot.ms(180)))
+    draw_vendor_pill(mut v, mut stage, "vp1", x1, pill_y + (1.0 - p1_u) * 14.0, w1, pill_h, "Codex", EMERALD, bloodshot.ramp(t_ns, bloodshot.ms(2110), bloodshot.ms(180)))
+    draw_vendor_pill(mut v, mut stage, "vp2", x2, pill_y + (1.0 - p2_u) * 14.0, w2, pill_h, "Gemini", GOLD, bloodshot.ramp(t_ns, bloodshot.ms(2200), bloodshot.ms(180)))
+    draw_vendor_pill(mut v, mut stage, "vp3", x3, pill_y + (1.0 - p3_u) * 14.0, w3, pill_h, "DeepSeek", COBALT, bloodshot.ramp(t_ns, bloodshot.ms(2290), bloodshot.ms(180)))
+    draw_vendor_pill(mut v, mut stage, "vp4", x4, pill_y + (1.0 - p4_u) * 14.0, w4, pill_h, "OMP", VIOLET, bloodshot.ramp(t_ns, bloodshot.ms(2380), bloodshot.ms(180)))
+}
+
+// ── Act 2 (4.0s .. 8.5s): Zero-Token Wakeups & Direct @mention Mesh ───────────────────────────
+
+priv fn draw_worker_node(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    name: str,
+    harness: str,
+    accent: ui.Color,
+    awake: f32,
+    spark: f32,
+    idle_cost: str,
+    active_cost: str,
+    alpha: f32,
+) {
+    if alpha <= 0.005 { return }
+    let r = ui.Rect.new(x, y, w, h)
+    let fill = bloodshot.with_alpha(bloodshot.mix_color(CARD_DIM, CARD_BG, awake), 0.96 * alpha)
+    let rim_base = bloodshot.mix_color(BORDER, accent, awake * 0.72)
+    let rim = bloodshot.with_alpha(bloodshot.mix_color(rim_base, INK, spark * 0.40), alpha)
+    let bw = 1.0 + awake * 0.8
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_box", r, bloodshot.PanelSpec {
+        radius: 12.0, fill, border: rim, border_w: bw, shadow_alpha: 0.35 * alpha
+    })
+
+    // Left accent strip
+    let strip_col = bloodshot.with_alpha(bloodshot.mix_color(DIM, accent, 0.35 + awake * 0.65), alpha)
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_bar", ui.Rect.new(x + 1.0, y + 14.0, 3.0, h - 28.0), bloodshot.PanelSpec { radius: 1.5, fill: strip_col })
+
+    // Status dot + agent name
+    let dot_col = bloodshot.with_alpha(bloodshot.mix_color(DIM, accent, 0.25 + awake * 0.75), alpha)
+    draw_dot(mut v, "${key}_dot", x + 22.0, y + 26.0, 4.2, dot_col)
+    let name_col = bloodshot.with_alpha(bloodshot.mix_color(SUBINK, INK, awake), alpha)
+    stage.type_line(mut v, "${key}_nm", name, x + 34.0, y + 16.5, bloodshot.TypeStyle.new(15.0, ui.FACE_SEMIBOLD, name_col))
+    stage.type_line(mut v, "${key}_hn", harness, x + 34.0, y + 37.0, bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, bloodshot.with_alpha(MUTED, alpha)))
+
+    // Status pill at bottom-left (smooth crossfade SLEEPING -> WORKING, high WCAG contrast)
+    let badge_r = ui.Rect.new(x + 18.0, y + 66.0, 76.0, 22.0)
+    let badge_bg = bloodshot.with_alpha(bloodshot.mix_color(ui.Color.srgb(20u8, 26u8, 38u8, 1.0), accent, awake * 0.18), alpha)
+    let badge_rim = bloodshot.with_alpha(bloodshot.mix_color(BORDER, accent, awake * 0.75), alpha)
+    let _ = bloodshot.draw_pill_spec(mut v, "${key}_st", badge_r, bloodshot.PillSpec { fill: badge_bg, border: badge_rim, border_w: 1.0 })
+    draw_crossfade_centered(
+        mut v, mut stage, "${key}_stx",
+        "SLEEPING", "WORKING",
+        badge_r.x + badge_r.w * 0.5, y + 71.0,
+        9.5, ui.FACE_BOLD, MUTED, INK, awake, alpha,
+    )
+
+    // Token / cost readout at bottom-right (sequential fade so digits never overlap)
+    let st_idle = bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, EMERALD_HI)
+    let st_act = bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, INK)
+    let w_idle = st_idle.width(idle_cost)
+    let w_act = st_act.width(active_cost)
+    let a_idle = ui.clamp01(1.0 - awake * 2.0) * alpha
+    let a_act = ui.clamp01((awake - 0.5) * 2.0) * alpha
+    if a_idle > 0.005 {
+        stage.type_line(mut v, "${key}_ci", idle_cost, x + w - w_idle - 16.0, y + 70.0, st_idle.inked(bloodshot.with_alpha(EMERALD_HI, a_idle)))
+    }
+    if a_act > 0.005 {
+        stage.type_line(mut v, "${key}_ca", active_cost, x + w - w_act - 16.0, y + 70.0, st_act.inked(bloodshot.with_alpha(INK, a_act)))
+    }
+}
+
+priv fn draw_act2(
+    r: FilmRig,
+    t_ns: u64,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    draw_act_header(
+        mut v, mut stage, "a2",
+        "REDIS STREAMS  ·  DIRECT AGENT MESH", GOLD,
+        "0 tokens while waiting. Wake on @mention.",
+        r.tb_h2, CUT_ACT2_NS, t_ns,
+    )
+
+    let enter_a = bloodshot.ramp(t_ns, CUT_ACT2_NS + bloodshot.ms(100), bloodshot.ms(260))
+    let p1_start = bloodshot.ms(4900)
+    let p1_hit = bloodshot.ms(5500)   // Beat 11
+    let p2_start = bloodshot.ms(6150)
+    let p2_hit = bloodshot.ms(6750)   // Beat 13.5
+
+    let p1_u = whip_u(t_ns, p1_start, p1_hit - p1_start)
+    let p2_u = whip_u(t_ns, p2_start, p2_hit - p2_start)
+
+    let wake1 = bloodshot.ramp(t_ns, p1_hit, bloodshot.ms(280))
+    let spark1 = bloodshot.flash_decay(t_ns, p1_hit, bloodshot.ms(22), bloodshot.ms(460))
+    let wake2 = bloodshot.ramp(t_ns, p2_hit, bloodshot.ms(280))
+    let spark2 = bloodshot.flash_decay(t_ns, p2_hit, bloodshot.ms(22), bloodshot.ms(460))
+
+    // Generous spacing between coordinator, api-claude, and ui-codex (78 pt peer gap!)
+    let lead_r = ui.Rect.new(64.0, 224.0, 210.0, 120.0)
+    let w1_x = 418.0
+    let w1_y = 148.0
+    let w2_x = 696.0
+    let w2_y = 148.0
+    let w3_x = 418.0
+    let w3_y = 304.0
+    let w4_x = 696.0
+    let w4_y = 304.0
+    let nw = 200.0
+    let nh = 104.0
+
+    // Rails + animated feathered comets + contact ripples
+    let sk = bloodshot.Sketch.new()
+    let rail_st = ui.canvas.StrokeStyle { width: 1.5, ink: bloodshot.with_alpha(RAIL, enter_a), caps: ui.CAP_ROUND }
+    let rail_dash = ui.canvas.StrokeStyle { width: 1.2, ink: bloodshot.with_alpha(RAIL, 0.7 * enter_a), dash_period: 6.0, dash_duty: 0.45 }
+
+    let lead_out = pt(lead_r.x + lead_r.w, lead_r.y + lead_r.h * 0.5)
+    let w1_in = pt(w1_x, w1_y + nh * 0.5)
+    let w1_out = pt(w1_x + nw, w1_y + nh * 0.5)
+    let w2_in = pt(w2_x, w2_y + nh * 0.5)
+    let w3_in = pt(w3_x, w3_y + nh * 0.5)
+    let w4_in = pt(w4_x, w4_y + nh * 0.5)
+
+    let c1 = pt(346.0, 200.0)
+    let c2 = pt(657.0, 186.0)
+    let c3 = pt(346.0, 356.0)
+    let c4 = pt(536.0, 442.0)
+
+    sk.bezier(lead_out, c1, w1_in, rail_st)
+    sk.bezier(w1_out, c2, w2_in, rail_st)
+    sk.bezier(lead_out, c3, w3_in, rail_dash)
+    sk.bezier(lead_out, c4, w4_in, rail_dash)
+
+    // Comet 1: coordinator -> @api-claude
+    if p1_u > 0.01 && p1_u < 0.999 {
+        let head = p1_u
+        let tail = std.num.max<f32>(0.0, head - 0.36)
+        sk.pulse(lead_out, c1, w1_in, tail, head, 26.0, ui.canvas.StrokeStyle { width: 3.4, ink: CORAL_HI, caps: ui.CAP_ROUND })
+    } else if wake1 > 0.01 {
+        sk.bezier(lead_out, c1, w1_in, ui.canvas.StrokeStyle { width: 2.0, ink: bloodshot.with_alpha(CORAL_HI, 0.58 * wake1), caps: ui.CAP_ROUND })
+    }
+
+    // Comet 2: api-claude -> @ui-codex (direct peer handoff!)
+    if p2_u > 0.01 && p2_u < 0.999 {
+        let head = p2_u
+        let tail = std.num.max<f32>(0.0, head - 0.45)
+        sk.pulse(w1_out, c2, w2_in, tail, head, 22.0, ui.canvas.StrokeStyle { width: 3.4, ink: EMERALD_HI, caps: ui.CAP_ROUND })
+    } else if wake2 > 0.01 {
+        sk.bezier(w1_out, c2, w2_in, ui.canvas.StrokeStyle { width: 2.0, ink: bloodshot.with_alpha(EMERALD, 0.68 * wake2), caps: ui.CAP_ROUND })
+    }
+
+    // Clean compact contact ripples
+    let rip1 = bloodshot.ramp(t_ns, p1_hit, bloodshot.ms(640))
+    if rip1 > 0.01 && rip1 < 0.99 { sk.ripple(w1_in.x, w1_in.y, 5.0, 36.0, 2.0, CORAL_HI, rip1) }
+    let rip2 = bloodshot.ramp(t_ns, p2_hit, bloodshot.ms(640))
+    if rip2 > 0.01 && rip2 < 0.99 { sk.ripple(w2_in.x, w2_in.y, 5.0, 34.0, 2.0, EMERALD_HI, rip2) }
+
+    v.canvas("a2_sk", ui.Size { w: 960.0, h: 540.0 }, { mut c, _ => let _ = bloodshot.paint_sketch(sk, mut c) })
+
+    // Floating @mention pills over active routes
+    let m1_a = bloodshot.ramp(t_ns, p1_start + bloodshot.ms(80), bloodshot.ms(180))
+    if m1_a > 0.01 {
+        let _ = bloodshot.draw_pill_spec(mut v, "a2_m1", ui.Rect.new(288.0, 174.0, 102.0, 24.0), bloodshot.PillSpec {
+            fill: bloodshot.with_alpha(CARD_BG, 0.96 * m1_a),
+            border: bloodshot.with_alpha(CORAL_HI, 0.85 * m1_a),
+            border_w: 1.0,
+        })
+        stage.type_line(mut v, "a2_m1t", "@api-claude", 300.0, 180.0, bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, bloodshot.with_alpha(CORAL_HI, m1_a)))
+    }
+    let m2_a = bloodshot.ramp(t_ns, p2_start + bloodshot.ms(60), bloodshot.ms(180))
+    if m2_a > 0.01 {
+        let _ = bloodshot.draw_pill_spec(mut v, "a2_m2", ui.Rect.new(609.0, 114.0, 96.0, 24.0), bloodshot.PillSpec {
+            fill: bloodshot.with_alpha(CARD_BG, 0.96 * m2_a),
+            border: bloodshot.with_alpha(EMERALD, 0.85 * m2_a),
+            border_w: 1.0,
+        })
+        stage.type_line(mut v, "a2_m2t", "@ui-codex", 622.0, 120.0, bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, bloodshot.with_alpha(EMERALD_HI, m2_a)))
+    }
+
+    // Coordinator hub card
+    let lead_s = snap_u(t_ns, CUT_ACT2_NS + bloodshot.ms(80), bloodshot.ms(340))
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: enter_a, ty: (1.0 - lead_s) * 14.0 })
+    stage.surface(lead_r, bloodshot.gpu.Surface.sculpted(14.0).lifted(0.9).rimmed(1.2), 1.0)
+    let _ = bloodshot.draw_panel_spec(mut v, "a2_ld_bar", ui.Rect.new(lead_r.x + 1.0, lead_r.y + 16.0, 3.0, lead_r.h - 32.0), bloodshot.PanelSpec { radius: 1.5, fill: GOLD })
+    draw_dot(mut v, "a2_ld_dot", lead_r.x + 22.0, lead_r.y + 28.0, 4.5, GOLD)
+    stage.type_line(mut v, "a2_ld_nm", "coordinator", lead_r.x + 34.0, lead_r.y + 18.0, bloodshot.TypeStyle.new(16.0, ui.FACE_BOLD, INK))
+    stage.type_line(mut v, "a2_ld_rl", "room: api-v2", lead_r.x + 34.0, lead_r.y + 40.0, bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, MUTED))
+    let _ = bloodshot.draw_pill_spec(mut v, "a2_ld_p", ui.Rect.new(lead_r.x + 16.0, lead_r.y + 74.0, 178.0, 26.0), bloodshot.PillSpec {
+        fill: ui.Color.srgb(24u8, 30u8, 44u8, 1.0),
+        border: bloodshot.with_alpha(GOLD, 0.45),
+        border_w: 1.0,
+    })
+    // Smooth 3-stage sequential fade (no glyph overlap, no single-frame pop-out)
+    let c_phase1 = bloodshot.ramp(t_ns, p1_start, bloodshot.ms(280))
+    let c_phase2 = bloodshot.ramp(t_ns, p2_start, bloodshot.ms(280))
+    let a_c0 = ui.clamp01(1.0 - c_phase1 * 2.0)
+    let a_c1 = ui.clamp01((c_phase1 - 0.5) * 2.0) * ui.clamp01(1.0 - c_phase2 * 2.0)
+    let a_c2 = ui.clamp01((c_phase2 - 0.5) * 2.0)
+    if a_c0 > 0.005 { stage.type_line(mut v, "a2_ld_c0", "4 workers asleep", lead_r.x + 28.0, lead_r.y + 80.5, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(GOLD, a_c0))) }
+    if a_c1 > 0.005 { stage.type_line(mut v, "a2_ld_c1", "post --to api-claude", lead_r.x + 28.0, lead_r.y + 80.5, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(GOLD, a_c1))) }
+    if a_c2 > 0.005 { stage.type_line(mut v, "a2_ld_c2", "peer handoff: direct", lead_r.x + 28.0, lead_r.y + 80.5, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(GOLD, a_c2))) }
+    stage.layer_end(v)
+
+    // 4 worker nodes
+    draw_worker_node(mut v, mut stage, "w1", w1_x, w1_y, nw, nh, "api-claude", "claude-sonnet", CORAL_HI, wake1, spark1, "0 tok", "1.4k tok", enter_a)
+    draw_worker_node(mut v, mut stage, "w2", w2_x, w2_y, nw, nh, "ui-codex", "codex-gpt", EMERALD, wake2, spark2, "0 tok", "0.9k tok", enter_a)
+    draw_worker_node(mut v, mut stage, "w3", w3_x, w3_y, nw, nh, "perf-gemini", "agy-helium", GOLD, 0.0, 0.0, "0 tok · $0", "0 tok · $0", enter_a)
+    draw_worker_node(mut v, mut stage, "w4", w4_x, w4_y, nw, nh, "test-local", "omp-deepseek", COBALT, 0.0, 0.0, "0 tok · $0", "0 tok · $0", enter_a)
+
+    // Bottom proof metric strip
+    let foot_a = bloodshot.ramp(t_ns, CUT_ACT2_NS + bloodshot.ms(320), bloodshot.ms(280))
+    let foot_r = ui.Rect.new(64.0, 456.0, 832.0, 44.0)
+    let _ = bloodshot.draw_panel_spec(mut v, "a2_foot", foot_r, bloodshot.PanelSpec {
+        radius: 10.0, fill: bloodshot.with_alpha(CARD_BG, 0.88 * foot_a),
+        border: bloodshot.with_alpha(BORDER, foot_a), border_w: 1.0,
+    })
+    draw_dot(mut v, "a2_fd1", 88.0, 478.0, 3.5, bloodshot.with_alpha(EMERALD_HI, foot_a))
+    stage.type_line(mut v, "a2_ft1", "Idle agents cost $0.00", 100.0, 470.5, bloodshot.TypeStyle.new(12.5, ui.FACE_MEDIUM, bloodshot.with_alpha(INK, foot_a)))
+    draw_dot(mut v, "a2_fd2", 316.0, 478.0, 3.5, bloodshot.with_alpha(CORAL_HI, foot_a))
+    stage.type_line(mut v, "a2_ft2", "Direct peer-to-peer handoffs", 328.0, 470.5, bloodshot.TypeStyle.new(12.5, ui.FACE_MEDIUM, bloodshot.with_alpha(INK, foot_a)))
+    draw_dot(mut v, "a2_fd3", 588.0, 478.0, 3.5, bloodshot.with_alpha(COBALT_TX, foot_a))
+    stage.type_line(mut v, "a2_ft3", "0 dropped posts (durable Streams)", 600.0, 470.5, bloodshot.TypeStyle.new(12.5, ui.FACE_MEDIUM, bloodshot.with_alpha(INK, foot_a)))
+}
+
+// ── Act 3 (8.5s .. 12.5s): Live Board (Overview + Stream) & Quota Headroom ────────────────────
+
+priv fn draw_progress_row(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    x: f32,
+    y: f32,
+    dot_col: ui.Color,
+    label: str,
+    fill_frac: f32,
+    bar_col: ui.Color,
+    old_count: str,
+    new_count: str,
+    old_status: str,
+    new_status: str,
+    old_st_col: ui.Color,
+    new_st_col: ui.Color,
+    done_mix: f32,
+) {
+    draw_dot(mut v, "${key}_d", x + 6.0, y + 7.5, 3.2, dot_col)
+    stage.type_line(mut v, "${key}_l", label, x + 18.0, y, bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, SUBINK))
+    let bx = x + 204.0
+    let bw = 112.0
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_tr", ui.Rect.new(bx, y + 3.0, bw, 8.0), bloodshot.PanelSpec {
+        radius: 3.0, fill: ui.Color.srgb(28u8, 35u8, 48u8, 1.0),
+    })
+    let fw = bw * ui.clamp01(fill_frac)
+    if fw > 1.0 {
+        let _ = bloodshot.draw_panel_spec(mut v, "${key}_fl", ui.Rect.new(bx, y + 3.0, fw, 8.0), bloodshot.PanelSpec {
+            radius: 3.0, fill: bar_col,
+        })
+    }
+    draw_crossfade_text(mut v, mut stage, "${key}_c", old_count, new_count, bx + bw + 12.0, y, 11.0, ui.FACE_MONO, MUTED, MUTED, done_mix, 1.0)
+    draw_crossfade_text(mut v, mut stage, "${key}_s", old_status, new_status, bx + bw + 48.0, y, 11.0, ui.FACE_MONO, old_st_col, new_st_col, done_mix, 1.0)
+}
+
+priv fn draw_act3(
+    r: FilmRig,
+    t_ns: u64,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    draw_act_header(
+        mut v, mut stage, "a3",
+        "LIVE TERMINAL BOARD  ·  ZERO-TOKEN HEADROOM", EMERALD_HI,
+        "One board for every room, log, and quota.",
+        r.tb_h2, CUT_ACT3_NS, t_ns,
+    )
+
+    let enter_a = bloodshot.ramp(t_ns, CUT_ACT3_NS + bloodshot.ms(60), bloodshot.ms(260))
+    let left_u = snap_u(t_ns, CUT_ACT3_NS + bloodshot.ms(60), bloodshot.ms(380))
+    let right_u = snap_u(t_ns, CUT_ACT3_NS + bloodshot.ms(160), bloodshot.ms(380))
+    let lock_t = bloodshot.ms(10500) // Beat 21
+    let locked = bloodshot.ramp(t_ns, lock_t, bloodshot.ms(280))
+    let lock_glint = bloodshot.flash_decay(t_ns, lock_t, bloodshot.ms(24), bloodshot.ms(460))
+    let mid_done = bloodshot.ramp(t_ns, CUT_ACT3_NS + bloodshot.ms(1100), bloodshot.ms(280))
+
+    // ── Left Pane: Live `thebees board` Terminal Window ──
+    let br = ui.Rect.new(64.0, 122.0, 514.0, 376.0)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: enter_a, ty: (1.0 - left_u) * 16.0 })
+    stage.surface(br, bloodshot.gpu.Surface.sculpted(12.0).lifted(1.0).rimmed(1.1), 1.0)
+
+    // Seamless macOS title bar (top rounded, bottom square flush against divider)
+    let hdr_fill = ui.Color.srgb(22u8, 27u8, 38u8, 1.0)
+    let _ = bloodshot.draw_panel_spec(mut v, "a3_hdr", ui.Rect.new(br.x + 1.0, br.y + 1.0, br.w - 2.0, 28.0), bloodshot.PanelSpec { radius: 11.0, fill: hdr_fill })
+    let _ = bloodshot.draw_panel_spec(mut v, "a3_hdr_sq", ui.Rect.new(br.x + 1.0, br.y + 18.0, br.w - 2.0, 11.0), bloodshot.PanelSpec { fill: hdr_fill })
+    let _ = bloodshot.draw_panel_spec(mut v, "a3_hdiv", ui.Rect.new(br.x + 1.0, br.y + 29.0, br.w - 2.0, 1.0), bloodshot.PanelSpec { fill: BORDER })
+    draw_dot(mut v, "a3_tl1", br.x + 16.0, br.y + 15.0, 4.2, ui.Color.srgb(255u8, 95u8, 86u8, 1.0))
+    draw_dot(mut v, "a3_tl2", br.x + 30.0, br.y + 15.0, 4.2, ui.Color.srgb(255u8, 189u8, 46u8, 1.0))
+    draw_dot(mut v, "a3_tl3", br.x + 44.0, br.y + 15.0, 4.2, ui.Color.srgb(39u8, 201u8, 63u8, 1.0))
+    stage.type_line(mut v, "a3_btitle", "thebees board · api-v2 · 110 posts · [follow: on]", br.x + 68.0, br.y + 8.5, bloodshot.TypeStyle.new(10.5, ui.FACE_MONO, MUTED))
+
+    // Overview section (smooth crossfade on counter)
+    let ov_prog = snap_u(t_ns, CUT_ACT3_NS + bloodshot.ms(500), bloodshot.ms(1450))
+    draw_crossfade_text(mut v, mut stage, "a3_ov", "Overview · 4 of 6 tasks done", "Overview · 6 of 6 tasks done", br.x + 18.0, br.y + 42.0, 12.0, ui.FACE_BOLD, INK, INK, locked, 1.0)
+    stage.type_line(mut v, "a3_ov_sub", "Ship auth v2 + cold panel verify", br.x + 18.0, br.y + 60.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, MUTED))
+
+    draw_progress_row(mut v, mut stage, "a3_p1", br.x + 18.0, br.y + 84.0, EMERALD, "Core API & tokens", 1.0, EMERALD, "3/3", "3/3", "done", "done", EMERALD_HI, EMERALD_HI, 1.0)
+    draw_progress_row(mut v, mut stage, "a3_p2", br.x + 18.0, br.y + 108.0, EMERALD, "Client hooks & UI", 0.5 + 0.5 * ov_prog, CORAL_HI, "1/2", "2/2", "working", "done", GOLD, EMERALD_HI, mid_done)
+    draw_progress_row(mut v, mut stage, "a3_p3", br.x + 18.0, br.y + 132.0, bloodshot.mix_color(COBALT, EMERALD, locked), "Blinded diff verify", 0.25 + 0.75 * ov_prog, bloodshot.mix_color(COBALT, EMERALD, locked), "0/1", "1/1", "running", "PASS", VIOLET, EMERALD_HI, locked)
+
+    // Divider between Overview and Live Traffic
+    let _ = bloodshot.draw_panel_spec(mut v, "a3_mdiv", ui.Rect.new(br.x + 16.0, br.y + 162.0, br.w - 32.0, 1.0), bloodshot.PanelSpec { fill: BORDER })
+    stage.type_line(mut v, "a3_fhd", "LIVE ROOM STREAM", br.x + 18.0, br.y + 174.0, bloodshot.TypeStyle.new(10.5, ui.FACE_SEMIBOLD, MUTED))
+
+    // Live messages (staggered)
+    let m1_a = bloodshot.ramp(t_ns, CUT_ACT3_NS + bloodshot.ms(220), bloodshot.ms(220))
+    let m2_a = bloodshot.ramp(t_ns, CUT_ACT3_NS + bloodshot.ms(620), bloodshot.ms(220))
+    let m3_a = bloodshot.ramp(t_ns, CUT_ACT3_NS + bloodshot.ms(1120), bloodshot.ms(220))
+    let m4_a = bloodshot.ramp(t_ns, lock_t + bloodshot.ms(120), bloodshot.ms(220))
+
+    let msg_x = br.x + 18.0
+    stage.type_line(mut v, "a3_m1a", "#107  api-claude -> @ui-codex", msg_x, br.y + 198.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(CORAL_HI, m1_a)))
+    stage.type_line(mut v, "a3_m1b", "   Schema & auth tokens locked (a8f12c9).", msg_x, br.y + 214.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(SUBINK, m1_a)))
+
+    stage.type_line(mut v, "a3_m2a", "#108  ui-codex   -> @coordinator", msg_x, br.y + 240.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(EMERALD_HI, m2_a)))
+    stage.type_line(mut v, "a3_m2b", "   Hooks + E2E passing (412/412 green).", msg_x, br.y + 256.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(SUBINK, m2_a)))
+
+    stage.type_line(mut v, "a3_m3a", "#109  v-chaos    -> @coordinator", msg_x, br.y + 282.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(VIOLET, m3_a)))
+    stage.type_line(mut v, "a3_m3b", "   3 fault probes clean. VERDICT: PASS.", msg_x, br.y + 298.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(SUBINK, m3_a)))
+
+    stage.type_line(mut v, "a3_m4a", "#110  coordinator -> @all", msg_x, br.y + 324.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(GOLD, m4_a)))
+    stage.type_line(mut v, "a3_m4b", "   4/4 quorum PASS — ready to merge.", msg_x, br.y + 340.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, bloodshot.with_alpha(EMERALD_HI, m4_a)))
+    stage.layer_end(v)
+
+    // ── Right Pane: `thebees headroom` Quota Router Card ──
+    let hr = ui.Rect.new(596.0, 122.0, 300.0, 376.0)
+    let gauge_u = snap_u(t_ns, CUT_ACT3_NS + bloodshot.ms(320), bloodshot.ms(1300))
+
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: enter_a, ty: (1.0 - right_u) * 16.0 })
+    stage.surface(hr, bloodshot.gpu.Surface.sculpted(14.0).lifted(1.0).rimmed(1.2), 1.0)
+
+    // Header
+    stage.type_line(mut v, "a3_ht", "Headroom", hr.x + 20.0, hr.y + 18.0, bloodshot.TypeStyle.new(17.0, ui.FACE_BOLD, INK))
+    let _ = bloodshot.draw_pill_spec(mut v, "a3_hp", ui.Rect.new(hr.x + 196.0, hr.y + 18.0, 84.0, 22.0), bloodshot.PillSpec {
+        fill: ui.Color.srgb(16u8, 38u8, 34u8, 1.0),
+        border: bloodshot.with_alpha(EMERALD, 0.55),
+        border_w: 1.0,
+    })
+    stage.type_line(mut v, "a3_hpt", "0 tok meter", hr.x + 206.0, hr.y + 23.0, bloodshot.TypeStyle.new(10.0, ui.FACE_MONO, EMERALD_HI))
+    stage.type_line(mut v, "a3_hsub", "Score 5h & 7d plans before spawn", hr.x + 20.0, hr.y + 44.0, bloodshot.TypeStyle.new(11.5, ui.FACE_REGULAR, MUTED))
+
+    // Deep high-contrast tinted winning row (`agy`) so contrast > 7.5!
+    let win_bg = bloodshot.mix_color(ui.Color.srgb(15u8, 22u8, 34u8, 1.0), ui.Color.srgb(17u8, 30u8, 42u8, 1.0), locked)
+    let win_rim = bloodshot.mix_color(COBALT, EMERALD_HI, locked * 0.6 + lock_glint * 0.4)
+    let _ = bloodshot.draw_panel_spec(mut v, "a3_r1bg", ui.Rect.new(hr.x + 14.0, hr.y + 74.0, hr.w - 28.0, 66.0), bloodshot.PanelSpec {
+        radius: 10.0, fill: win_bg, border: bloodshot.with_alpha(win_rim, 0.8), border_w: 1.0,
+    })
+    let _ = bloodshot.draw_panel_spec(mut v, "a3_r2bg", ui.Rect.new(hr.x + 14.0, hr.y + 150.0, hr.w - 28.0, 62.0), bloodshot.PanelSpec {
+        radius: 10.0, fill: CARD_DIM, border: bloodshot.with_alpha(BORDER, 0.7), border_w: 1.0,
+    })
+    let _ = bloodshot.draw_panel_spec(mut v, "a3_r3bg", ui.Rect.new(hr.x + 14.0, hr.y + 222.0, hr.w - 28.0, 62.0), bloodshot.PanelSpec {
+        radius: 10.0, fill: CARD_DIM, border: bloodshot.with_alpha(BORDER, 0.7), border_w: 1.0,
+    })
+
+    // Circular 7-day gauge rings
+    let sk_g = bloodshot.Sketch.new()
+    let tr_st = ui.canvas.StrokeStyle { width: 3.5, ink: ui.Color.srgb(34u8, 42u8, 58u8, 1.0), caps: ui.CAP_ROUND }
+    let g1_c = pt(hr.x + 44.0, hr.y + 107.0)
+    let g2_c = pt(hr.x + 44.0, hr.y + 181.0)
+    let g3_c = pt(hr.x + 44.0, hr.y + 253.0)
+    let gr = 15.0
+    let a0 = -PI * 0.5
+    sk_g.arc(g1_c, gr, 0.0, TAU, tr_st)
+    sk_g.arc(g2_c, gr, 0.0, TAU, tr_st)
+    sk_g.arc(g3_c, gr, 0.0, TAU, tr_st)
+    sk_g.arc(g1_c, gr, a0, a0 + TAU * 0.45 * gauge_u, ui.canvas.StrokeStyle { width: 3.6, ink: COBALT_TX, caps: ui.CAP_ROUND })
+    sk_g.arc(g2_c, gr, a0, a0 + TAU * 0.32 * gauge_u, ui.canvas.StrokeStyle { width: 3.6, ink: EMERALD, caps: ui.CAP_ROUND })
+    sk_g.arc(g3_c, gr, a0, a0 + TAU * 0.81 * gauge_u, ui.canvas.StrokeStyle { width: 3.6, ink: CORAL_HI, caps: ui.CAP_ROUND })
+    v.canvas("a3_gauges", ui.Size { w: 960.0, h: 540.0 }, { mut c, _ => let _ = bloodshot.paint_sketch(sk_g, mut c) })
+
+    // Gauge labels + badges
+    stage.type_line(mut v, "a3_g1n", "agy", hr.x + 72.0, hr.y + 88.0, bloodshot.TypeStyle.new(14.0, ui.FACE_BOLD, INK))
+    stage.type_line(mut v, "a3_g1s", "Gemini · 45% used", hr.x + 72.0, hr.y + 108.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, SUBINK))
+    let _ = bloodshot.draw_pill_spec(mut v, "a3_g1p", ui.Rect.new(hr.x + 206.0, hr.y + 95.0, 68.0, 22.0), bloodshot.PillSpec {
+        fill: ui.Color.srgb(16u8, 44u8, 38u8, 1.0), border: EMERALD, border_w: 1.0,
+    })
+    draw_centered_text(mut v, mut stage, "a3_g1pt", "+14% BEST", hr.x + 240.0, hr.y + 100.5, bloodshot.TypeStyle.new(9.5, ui.FACE_BOLD, EMERALD_HI))
+
+    stage.type_line(mut v, "a3_g2n", "codex", hr.x + 72.0, hr.y + 163.0, bloodshot.TypeStyle.new(14.0, ui.FACE_SEMIBOLD, SUBINK))
+    stage.type_line(mut v, "a3_g2s", "Business · 32% used", hr.x + 72.0, hr.y + 183.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, MUTED))
+    let _ = bloodshot.draw_pill_spec(mut v, "a3_g2p", ui.Rect.new(hr.x + 224.0, hr.y + 170.0, 50.0, 22.0), bloodshot.PillSpec {
+        fill: ui.Color.srgb(22u8, 32u8, 50u8, 1.0), border: bloodshot.with_alpha(COBALT_TX, 0.7), border_w: 1.0,
+    })
+    draw_centered_text(mut v, mut stage, "a3_g2pt", "+7%", hr.x + 249.0, hr.y + 175.5, bloodshot.TypeStyle.new(10.0, ui.FACE_BOLD, INK))
+
+    stage.type_line(mut v, "a3_g3n", "claude-team", hr.x + 72.0, hr.y + 235.0, bloodshot.TypeStyle.new(14.0, ui.FACE_SEMIBOLD, SUBINK))
+    stage.type_line(mut v, "a3_g3s", "80% cap · 81% used", hr.x + 72.0, hr.y + 255.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, MUTED))
+    let _ = bloodshot.draw_pill_spec(mut v, "a3_g3p", ui.Rect.new(hr.x + 212.0, hr.y + 242.0, 62.0, 22.0), bloodshot.PillSpec {
+        fill: ui.Color.srgb(44u8, 26u8, 24u8, 1.0), border: bloodshot.with_alpha(CORAL_HI, 0.7), border_w: 1.0,
+    })
+    draw_centered_text(mut v, mut stage, "a3_g3pt", "reserve", hr.x + 243.0, hr.y + 247.5, bloodshot.TypeStyle.new(10.0, ui.FACE_BOLD, CORAL_HI))
+
+    // Bottom routing verdict box (smooth crossfade)
+    let route_r = ui.Rect.new(hr.x + 14.0, hr.y + 300.0, hr.w - 28.0, 58.0)
+    let _ = bloodshot.draw_panel_spec(mut v, "a3_rt", route_r, bloodshot.PanelSpec {
+        radius: 10.0,
+        fill: bloodshot.mix_color(CARD_DIM, ui.Color.srgb(15u8, 34u8, 32u8, 1.0), locked),
+        border: bloodshot.mix_color(BORDER, EMERALD_HI, locked * 0.8 + lock_glint * 0.2),
+        border_w: 1.0,
+    })
+    stage.type_line(mut v, "a3_rtc", "$ thebees headroom --pick", route_r.x + 14.0, route_r.y + 11.0, bloodshot.TypeStyle.new(10.5, ui.FACE_MONO, MUTED))
+    draw_crossfade_text(
+        mut v, mut stage, "a3_rtv",
+        "scoring 3 plans...", "-> agy (sparing claude-team)",
+        route_r.x + 14.0, route_r.y + 31.0,
+        12.0, ui.FACE_BOLD, GOLD, EMERALD_HI, locked, 1.0,
+    )
+    stage.layer_end(v)
+}
+
+// ── Act 4 (12.5s .. 16.0s): Blinded Cross-Vendor Panel -> Install CTA ─────────────────────────
+
+priv fn draw_verifier_card(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    lens: str,
+    vendor: str,
+    focus: str,
+    accent: ui.Color,
+    text_accent: ui.Color,
+    start_ns: u64,
+    pass_ns: u64,
+    t_ns: u64,
+) {
+    let u = snap_u(t_ns, start_ns, bloodshot.ms(320))
+    let a = bloodshot.ramp(t_ns, start_ns, bloodshot.ms(180))
+    if a <= 0.005 { return }
+    let passed = bloodshot.ramp(t_ns, pass_ns, bloodshot.ms(280))
+    let glint = bloodshot.flash_decay(t_ns, pass_ns, bloodshot.ms(20), bloodshot.ms(380))
+    let r = ui.Rect.new(x, y, w, h)
+
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: a, ty: (1.0 - u) * 16.0 })
+    stage.surface(r, bloodshot.gpu.Surface.sculpted(12.0).lifted(0.8).rimmed(1.1), 1.0)
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_top", ui.Rect.new(x + 14.0, y + 1.0, w - 28.0, 2.5), bloodshot.PanelSpec { radius: 1.25, fill: accent })
+    stage.type_line(mut v, "${key}_l", lens, x + 16.0, y + 16.0, bloodshot.TypeStyle.new(15.0, ui.FACE_BOLD, INK))
+    stage.type_line(mut v, "${key}_v", vendor, x + 16.0, y + 37.0, bloodshot.TypeStyle.new(11.5, ui.FACE_MONO, text_accent))
+    stage.type_line(mut v, "${key}_f", focus, x + 16.0, y + 56.0, bloodshot.TypeStyle.new(11.0, ui.FACE_REGULAR, MUTED))
+
+    // Centered PASS / AUDIT pill with smooth crossfade
+    let pr = ui.Rect.new(x + 16.0, y + 82.0, 74.0, 22.0)
+    let p_bg = bloodshot.mix_color(ui.Color.srgb(22u8, 28u8, 40u8, 1.0), ui.Color.srgb(16u8, 48u8, 38u8, 1.0), passed)
+    let p_rim = bloodshot.mix_color(BORDER, bloodshot.mix_color(EMERALD, INK, glint * 0.45), passed)
+    let _ = bloodshot.draw_pill_spec(mut v, "${key}_p", pr, bloodshot.PillSpec { fill: p_bg, border: p_rim, border_w: 1.0 })
+    draw_crossfade_centered(
+        mut v, mut stage, "${key}_pt",
+        "AUDIT", "PASS",
+        pr.x + pr.w * 0.5, y + 87.5,
+        10.0, ui.FACE_BOLD, MUTED, EMERALD_HI, passed, 1.0,
+    )
+    stage.layer_end(v)
+}
+
+priv fn draw_act4(
+    r: FilmRig,
+    t_ns: u64,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    draw_act_header(
+        mut v, mut stage, "a4",
+        "BLINDED CROSS-VENDOR VERIFIER PANEL", VIOLET,
+        "Fresh eyes across every model family before merge.",
+        r.tb_h2, CUT_ACT4_NS, t_ns,
+    )
+
+    // 4 cross-vendor verifier cards
+    let cw = 196.0
+    let ch = 116.0
+    let cgap = 16.0
+    let cy = 118.0
+    let cx0 = 64.0
+    let cx1 = cx0 + cw + cgap
+    let cx2 = cx1 + cw + cgap
+    let cx3 = cx2 + cw + cgap
+
+    draw_verifier_card(mut v, mut stage, "vc0", cx0, cy, cw, ch, "v-chaos", "Claude Opus", "Fault probes & races", CORAL_HI, CORAL_HI, bloodshot.ms(12580), bloodshot.ms(13020), t_ns)
+    draw_verifier_card(mut v, mut stage, "vc1", cx1, cy, cw, ch, "v-deslop", "Gemini Helium", "Complexity & diff audit", GOLD, GOLD, bloodshot.ms(12680), bloodshot.ms(13140), t_ns)
+    draw_verifier_card(mut v, mut stage, "vc2", cx2, cy, cw, ch, "v-executor", "Codex", "Tests & invariants", EMERALD, EMERALD_HI, bloodshot.ms(12780), bloodshot.ms(13260), t_ns)
+    draw_verifier_card(mut v, mut stage, "vc3", cx3, cy, cw, ch, "v-pentester", "DeepSeek", "Boundaries & injection", COBALT, COBALT_TX, bloodshot.ms(12880), bloodshot.ms(13380), t_ns)
+
+    // Quorum stamp pill (Beat 27 = 13.50s — single CoreText run, zero glide overflow!)
+    let q_t = bloodshot.ms(13500)
+    let q_u = snap_u(t_ns, q_t, bloodshot.ms(320))
+    let q_a = bloodshot.ramp(t_ns, q_t, bloodshot.ms(180))
+    let q_glint = bloodshot.flash_decay(t_ns, q_t, bloodshot.ms(24), bloodshot.ms(460))
+    if q_a > 0.005 {
+        let qr = ui.Rect.new(236.0, 252.0 + (1.0 - q_u) * 8.0, 488.0, 34.0)
+        let q_fill = bloodshot.with_alpha(ui.Color.srgb(15u8, 42u8, 36u8, 1.0), 0.96 * q_a)
+        let q_rim = bloodshot.with_alpha(bloodshot.mix_color(EMERALD, INK, q_glint * 0.48), q_a)
+        let _ = bloodshot.draw_pill_spec(mut v, "a4_q", qr, bloodshot.PillSpec { fill: q_fill, border: q_rim, border_w: 1.2 })
+        draw_dot(mut v, "a4_qd", qr.x + 28.0, qr.y + 17.0, 4.0, bloodshot.with_alpha(EMERALD_HI, q_a))
+        let q_st = bloodshot.TypeStyle.new(12.5, ui.FACE_BOLD, bloodshot.with_alpha(EMERALD_HI, q_a))
+        draw_centered_text(mut v, mut stage, "a4_qt", "4 / 4 QUORUM PASS  ·  BLINDED REVIEW  ·  FAIL-CLOSED GATE", qr.x + qr.w * 0.5 + 10.0, qr.y + 9.0, q_st)
+    }
+
+    // Install CLI Terminal CTA (inside its own layer so slide never causes text_loose_pop!)
+    let term_a = bloodshot.ramp(t_ns, bloodshot.ms(13050), bloodshot.ms(260))
+    let term_u = snap_u(t_ns, bloodshot.ms(13050), bloodshot.ms(380))
+    let type_p = bloodshot.ramp(t_ns, bloodshot.ms(13450), bloodshot.ms(900))
+    let ok_a = bloodshot.ramp(t_ns, bloodshot.ms(14450), bloodshot.ms(200))
+    let term_r = ui.Rect.new(136.0, 310.0, 688.0, 122.0)
+
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: term_a, ty: (1.0 - term_u) * 14.0 })
+    let lines: Vec<bloodshot.TerminalLine> = [
+        bloodshot.TerminalLine.out("$ uv tool install thebees && thebees init --link-skills", INK),
+    ]
+    // Clean custom terminal pane with typed command + fading green ready line
+    let _ = bloodshot.draw_panel_spec(mut v, "a4_tb", term_r, bloodshot.PanelSpec {
+        radius: 10.0, fill: ui.Color.srgb(13u8, 15u8, 20u8, 1.0),
+        border: ui.Color.srgb(54u8, 60u8, 76u8, 1.0), border_w: 1.0, shadow_alpha: 0.36,
+    })
+    let th_fill = ui.Color.srgb(23u8, 26u8, 34u8, 1.0)
+    let _ = bloodshot.draw_panel_spec(mut v, "a4_th", ui.Rect.new(term_r.x + 1.0, term_r.y + 1.0, term_r.w - 2.0, 28.0), bloodshot.PanelSpec { radius: 9.0, fill: th_fill })
+    let _ = bloodshot.draw_panel_spec(mut v, "a4_thsq", ui.Rect.new(term_r.x + 1.0, term_r.y + 18.0, term_r.w - 2.0, 11.0), bloodshot.PanelSpec { fill: th_fill })
+    let _ = bloodshot.draw_panel_spec(mut v, "a4_thdv", ui.Rect.new(term_r.x + 1.0, term_r.y + 29.0, term_r.w - 2.0, 1.0), bloodshot.PanelSpec { fill: BORDER })
+    draw_dot(mut v, "a4_td1", term_r.x + 16.0, term_r.y + 15.0, 4.2, ui.Color.srgb(255u8, 95u8, 86u8, 1.0))
+    draw_dot(mut v, "a4_td2", term_r.x + 30.0, term_r.y + 15.0, 4.2, ui.Color.srgb(255u8, 189u8, 46u8, 1.0))
+    draw_dot(mut v, "a4_td3", term_r.x + 44.0, term_r.y + 15.0, 4.2, ui.Color.srgb(39u8, 201u8, 63u8, 1.0))
+    draw_centered_text(mut v, mut stage, "a4_tht", "quickstart — zsh", term_r.x + term_r.w * 0.5, term_r.y + 8.0, bloodshot.TypeStyle.new(11.0, ui.FACE_MONO, MUTED))
+
+    let cmd_str = "uv tool install thebees && thebees init --link-skills"
+    let cu = bloodshot.typing_cadence_u(cmd_str, type_p)
+    let shown_cmd = bloodshot.typed_prefix(cmd_str, cu)
+    let full_cmd = "$ ${shown_cmd}"
+    let cmd_st = bloodshot.TypeStyle.new(13.5, ui.FACE_MONO, INK)
+    stage.type_line(mut v, "a4_cmd", full_cmd, term_r.x + 20.0, term_r.y + 46.0, cmd_st)
+    let cur_a = 1.0 - bloodshot.ramp(t_ns, bloodshot.ms(14350), bloodshot.ms(180))
+    if cur_a > 0.005 {
+        let cur_x = term_r.x + 20.0 + cmd_st.width(full_cmd) + 2.0
+        let _ = bloodshot.draw_panel_spec(mut v, "a4_cur", ui.Rect.new(cur_x, term_r.y + 47.0, 8.0, 16.0), bloodshot.PanelSpec { radius: 1.5, fill: bloodshot.with_alpha(EMERALD_HI, cur_a) })
+    }
+    if ok_a > 0.005 {
+        stage.type_line(mut v, "a4_ok", "✓ Ready: claude, codex, agy, omp linked — run 'thebees' to open board", term_r.x + 20.0, term_r.y + 78.0, bloodshot.TypeStyle.new(13.0, ui.FACE_MONO, bloodshot.with_alpha(EMERALD_HI, ok_a)))
+    }
+    let _ = lines
+    stage.layer_end(v)
+
+    // Footer brand lockup (single CoreText runs, crisp spacing)
+    let ft_a = bloodshot.ramp(t_ns, bloodshot.ms(13550), bloodshot.ms(320))
+    if ft_a > 0.005 {
+        draw_logo_mark(mut v, "mini", 268.0, 464.0, 0.34, t_ns, false, ft_a)
+        stage.type_line(mut v, "a4_fn", "thebees", 356.0, 467.0, bloodshot.TypeStyle.new(21.0, ui.FACE_BOLD, bloodshot.with_alpha(INK, ft_a)))
+        stage.type_line(mut v, "a4_fu", "· github.com/STRML/thebees · MIT", 446.0, 472.5, bloodshot.TypeStyle.new(13.5, ui.FACE_MONO, bloodshot.with_alpha(MUTED, ft_a)))
+    }
+}
+
+// ── Rig & Painter ─────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct FilmRig {
+    pub tb_hero: bloodshot.TypeBox
+    pub tb_sub: bloodshot.TypeBox
+    pub tb_h2: bloodshot.TypeBox
+}
+
+impl bloodshot.Painter for FilmRig {
+    fn draw(r: FilmRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t_ns = sample.t_ns
+        let now_s = bloodshot.secs(t_ns)
+
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let field = bloodshot.gpu.InkWater.new()
+                .with_ground(BG)
+                .with_drop(480.0, 260.0)
+                .with_pulse(0, bloodshot.gpu.InkPulse.fired(480.0, 206.0, 1.0, now_s, 0.65))
+                .with_pulse(1, bloodshot.gpu.InkPulse.fired(418.0, 200.0, 5.5, now_s, 0.60))
+                .with_pulse(2, bloodshot.gpu.InkPulse.fired(696.0, 200.0, 6.75, now_s, 0.60))
+                .with_pulse(3, bloodshot.gpu.InkPulse.fired(746.0, 260.0, 10.5, now_s, 0.60))
+                .with_pulse(4, bloodshot.gpu.InkPulse.fired(480.0, 268.0, 13.5, now_s, 0.72))
+            stage.ink_water(stage.canvas, bloodshot.gpu.InkWater { wine_boost: 0.42, pulse_boost: 0.50, ..field }, now_s)
+
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                bloom_threshold: 0.62
+                bloom_radius_px: 20.0
+                bloom_intensity: 0.14
+                halation_intensity: 0.03
+                vignette: 0.15
+                grain: 0.011
+                grain_seed: 42u32
+                ambient_rgb: ui.Color.srgb(24u8, 32u8, 48u8, 1.0)
+                ambient_strength: 0.25
+            })
+
+            if t_ns < CUT_ACT2_NS {
+                draw_act1(r, t_ns, mut stage, mut v)
+            } else if t_ns < CUT_ACT3_NS {
+                draw_act2(r, t_ns, mut stage, mut v)
+            } else if t_ns < CUT_ACT4_NS {
+                draw_act3(r, t_ns, mut stage, mut v)
+            } else {
+                draw_act4(r, t_ns, mut stage, mut v)
+            }
+        }
+    }
+}
+
+// ── Soundtrack (120 BPM · D minor · Score + Foley -> MixGraph Master + Clean Tail) ────────────
+
+priv fn apply_clean_edges(mut buf: audio.Buffer, fade_in_s: f64, fade_out_start_s: f64, silence_tail_s: f64) {
+    let sr = buf.sample_rate.to_f64()
+    let frames = buf.frames()
+    let fi = (fade_in_s * sr).to_u64()
+    let fo_start = (fade_out_start_s * sr).to_u64()
+    let sil_frames = (silence_tail_s * sr).to_u64()
+    let fo_end = if frames > sil_frames { frames - sil_frames } else { 0u64 }
+    for f in 0..frames {
+        let g: f32 = 1.0
+        if f < fi && fi > 0u64 {
+            let u = f.to_f32() / fi.to_f32()
+            g = 0.5 - 0.5 * std.f32.cos(PI * u)
+        }
+        if f >= fo_end {
+            g = 0.0
+        } else if f > fo_start && fo_end > fo_start {
+            let u = (f - fo_start).to_f32() / (fo_end - fo_start).to_f32()
+            let fade = 0.5 + 0.5 * std.f32.cos(PI * u)
+            g = g * fade
+        }
+        let idx = f * 2u64
+        buf.samples[idx] = buf.samples[idx] * g
+        buf.samples[idx + 1u64] = buf.samples[idx + 1u64] * g
+    }
+}
+
+priv fn build_soundtrack(duration_ns: u64) -> audio.Buffer {
+    let key = audio.Key.d_minor()
+    let score = audio.Score.new(audio.Groove.straight(BPM), key, duration_ns)
+    score.space(0.95, 16.0, 0.52, 0.58)
+    score.sidechain_pump_db(-3.5)
+
+    let kit = audio.Rack.braun_kit().tight(0.75).punch(0.65)
+    let sub = audio.Rack.warm_analog_sub().warm(0.84).tight(0.55)
+    let glass = audio.Rack.glass_fm_pluck().bright(0.58).room(0.45)
+
+    // Warm sub-bass pulse across Acts 1..4
+    score.bass(sub, 1u32, 2u32, "....1~~~....1~~~", "....7.......6...", 2, 24.0)
+    score.bass(sub, 3u32, 4u32, "1~~~..1~3~~~5~~~", "8.....6.7...7...", 2, 22.0)
+    score.bass(sub, 5u32, 6u32, "1~~~..1~4~~~5~~~", "8.....6.7...8...", 2, 22.0)
+    score.bass(sub, 7u32, 7u32, "1~~~....5~~~....", "8.......7.......", 2, 24.0)
+
+    // Steady soft rhythmic texture across bars 1..7 (avoids abrupt HF floor jumps)
+    score.drums(kit, .Kick, 2u32, 7u32, "x.......x.......", "8.......7.......")
+    score.drums(kit, .ClosedHat, 1u32, 7u32, "..x...x...x...x.", "2...2...3...2...")
+    score.drums(kit, .Rim, 3u32, 7u32, "....x.......x...", "5...........6...")
+
+    // Glassy FM arpeggios
+    score.pluck(glass, 2u32, 4u32, "1..3..5...3.1...", "5..4..5...4.3...", 4)
+    score.pluck(glass, 5u32, 6u32, "1..5..3..6..5.3.", "6..5..5..6..5.4.", 4)
+
+    // Chord blooms on landmarks (1.0s logo lock, 8.5s board cut, 13.50s 4/4 quorum PASS)
+    score.glass_chord_ns(glass, bloodshot.ms(1000), audio.Chord.open_studio(key, 1, 4), 0.70, 18.0, 1.8, 7.0, 24.0)
+    score.glass_chord_ns(glass, CUT_ACT3_NS, audio.Chord.open_studio(key, 3, 4), 0.62, 16.0, 1.5, 6.0, 20.0)
+    score.glass_chord_ns(glass, bloodshot.ms(13500), audio.Chord.open_studio(key, 5, 4), 0.76, 14.0, 1.6, 8.0, 22.0)
+
+    score.tail_fade(bloodshot.ms(14400))
+    let music = score.bounce_raw(audio.KitBank.empty())
+
+    let mix = bloodshot.MixGraph.new(duration_ns, 48000u32)
+    mix.target_lufs = -16.5
+    mix.max_dbtp = -1.6
+    mix.add_music(music, 0, 0, duration_ns, -5.0)
+
+    // Precision foley pinned to exact picture contacts
+    mix.foley.add_anticipation_riser(1.0, 0.34, -22.0)
+    mix.foley.add_cinema_impact(1.0, 58.0, -11.5)
+    mix.foley.add_harmonic_tick(1.0, 587.3, 0.0, -14.0)
+
+    // Act 2 @mention packet arrivals
+    mix.foley.add_harmonic_tick(4.90, 440.0, -0.42, -19.0)
+    mix.foley.add_harmonic_tick(5.50, 659.2, 0.08, -11.5)
+    mix.foley.add_harmonic_tick(6.15, 587.3, 0.08, -19.0)
+    mix.foley.add_harmonic_tick(6.75, 880.0, 0.48, -11.5)
+
+    // Act 3 Headroom lock
+    mix.foley.add_harmonic_tick(10.50, 740.0, 0.36, -12.0)
+
+    // Act 4 verifier cards + 4/4 quorum PASS resolution (13.50s)
+    mix.foley.add_harmonic_tick(13.02, 523.2, -0.45, -18.5)
+    mix.foley.add_harmonic_tick(13.14, 587.3, -0.15, -18.5)
+    mix.foley.add_harmonic_tick(13.26, 659.2, 0.15, -18.5)
+    mix.foley.add_harmonic_tick(13.38, 784.0, 0.45, -18.5)
+    mix.foley.add_anticipation_riser(13.50, 0.28, -22.0)
+    mix.foley.add_cinema_impact(13.50, 65.0, -12.5)
+    mix.foley.add_harmonic_tick(13.50, 1174.6, 0.0, -13.5)
+
+    let out = mix.bounce_report().buffer
+    apply_clean_edges(mut out, 0.04, 15.10, 0.08)
+    out
+}
+
+// ── Scene Assembly & CLI Entrypoint ───────────────────────────────────────────────────────────
+
+priv fn build_scene(wav_path: str) -> bloodshot.Scene<FilmRig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let g = clock()
+    let dur_ns = g.beat_ns(TOTAL_BEATS)
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Logo")
+    seq.seek(bloodshot.ms(1000))
+    let _ = seq.beat("Lock")
+    seq.seek(CUT_ACT2_NS)
+    let _ = seq.beat("Mesh")
+    seq.seek(bloodshot.ms(5500))
+    let _ = seq.beat("Wake1")
+    seq.seek(bloodshot.ms(6750))
+    let _ = seq.beat("Wake2")
+    seq.seek(CUT_ACT3_NS)
+    let _ = seq.beat("Board")
+    seq.seek(bloodshot.ms(10500))
+    let _ = seq.beat("HeadroomLock")
+    seq.seek(CUT_ACT4_NS)
+    let _ = seq.beat("Panel")
+    seq.seek(bloodshot.ms(13500))
+    let _ = seq.beat("QuorumPass")
+    seq.seek(dur_ns)
+
+    let wav = build_soundtrack(dur_ns)
+    bloodshot.write_wav_i16(wav_path, wav)?
+
+    bloodshot.Scene<FilmRig> {
+        title: "thebees README"
+        duration_ns: dur_ns
+        tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec {
+            shutter_samples: bloodshot.SubSamples(8u8)
+            ..bloodshot.CanvasSpec.hd1080p60()
+        }
+        rig: FilmRig {
+            tb_hero: bloodshot.TypeBox.measure(76.0, ui.FACE_BOLD)
+            tb_sub: bloodshot.TypeBox.measure(20.0, ui.FACE_MEDIUM)
+            tb_h2: bloodshot.TypeBox.measure(28.0, ui.FACE_BOLD)
+        }
+        auto_glide: true
+        audio: [bloodshot.AudioClip.single(wav_path)]
+        cuts: [CUT_ACT2_NS, CUT_ACT3_NS, CUT_ACT4_NS]
+    }
+}
+
+pub fn thebees_readme_scene() -> bloodshot.Scene<FilmRig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    build_scene("target/thebees_readme.wav")?
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(thebees_readme_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("thebees_readme: ${e.detail}"); 1u8 }
+        }
+    }
+}
