@@ -752,7 +752,7 @@ def deliverable(
         return False
     if replay_floor and is_stop(msg) and id_key(msg["id"]) <= id_key(replay_floor):
         return False
-    if blind and not names_agent(msg["to"], agent) and not is_stop(msg):
+    if blind and not is_stop(msg) and (not names_agent(msg["to"], agent) or "all" in msg["to"].split(",")):
         return False
     if backlog_floor and id_key(msg["id"]) <= id_key(backlog_floor) and not names_agent(msg["to"], agent):
         return False

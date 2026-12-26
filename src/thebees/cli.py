@@ -889,6 +889,8 @@ def cmd_stats(r, args):
     roster = store.list_roster(r, args.room)
     seats = wakeups.seats_from_roster(roster)
     seats += [wakeups.Seat(a) for a in sorted({p["from"] for p in posts} - {s.agent for s in seats})]
+    for seat in seats:
+        seat.blind = r.hget(store.k_member(args.room, seat.agent), "blind") == "1"
     counts = wakeups.count_room(posts, seats)
     rows = {
         agent: {"posts": c.posts, "bytes": c.bytes, "acks": c.acks, "deliveries": c.deliveries, "wakes": c.wakes,
@@ -1833,21 +1835,27 @@ def _uses_room(args):
     return True
 
 
-BLIND_BLOCKED_CMDS = ("tail", "history", "search", "thread", "watch")
+BLIND_BLOCKED_CMDS = ("tail", "history", "search", "thread", "watch", "logs", "log", "board", "view")
 
 
-def _refuse_if_blind(r, args):
-    worker_agent = getattr(args, "worker_agent", None) or store.worker_agent_env()
-    if not worker_agent:
-        return None
+def _blind_candidate_rooms(r, args):
     rooms = []
-    for candidate in (getattr(args, "room", None), store.env_room()):
+    archive = getattr(args, "archive", None)
+    archive_room = archive.rsplit(":", 1)[0] if isinstance(archive, str) and ":" in archive else None
+    for candidate in (getattr(args, "room", None), archive_room, store.env_room()):
         if candidate and candidate not in rooms:
             rooms.append(candidate)
             moved = store.moved_to(r, candidate)
             if moved and moved not in rooms:
                 rooms.append(moved)
-    if any(r.hget(store.k_member(room, worker_agent), "blind") == "1" for room in rooms):
+    return rooms
+
+
+def _refuse_if_blind(r, args):
+    worker_agent = args.worker_agent
+    if not worker_agent:
+        return None
+    if any(r.hget(store.k_member(room, worker_agent), "blind") == "1" for room in _blind_candidate_rooms(r, args)):
         print(
             f"thebees {args.cmd}: {worker_agent} is in blind review mode and cannot read room chatter; "
             "use `thebees poll` for posts addressed to you",
@@ -1857,8 +1865,23 @@ def _refuse_if_blind(r, args):
     return None
 
 
+def _refuse_pre_connect_if_blind(args):
+    if not args.worker_agent or args.cmd not in BLIND_BLOCKED_CMDS:
+        return None
+    try:
+        r = store.connect(args.url)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"thebees {args.cmd}: cannot reach Redis at {args.url}: {exc}",
+            file=sys.stderr,
+        )
+        return 3
+    return _refuse_if_blind(r, args)
+
+
 def _worker_scope_error(args):
-    if args.worker_agent is None or args.cmd not in _lazy("codex_rule").VERBS:
+    scoped = (*_lazy("codex_rule").VERBS, "inbox")
+    if args.worker_agent is None or args.cmd not in scoped:
         return None
     if not args.room_given and not os.environ.get("THEBEES_ROOM"):
         return "workers need --room or THEBEES_ROOM"
@@ -1927,6 +1950,8 @@ def main(argv=None):
     if args.cmd == "unblock":
         return cmd_unblock(args)
     if args.cmd in ("logs", "log"):
+        if (refused := _refuse_pre_connect_if_blind(args)) is not None:
+            return refused
         return cmd_logs(args)
     if args.cmd == "init":
         from thebees import setup
@@ -1950,6 +1975,8 @@ def main(argv=None):
         from thebees import worker
         return worker.run_worker(args)
     if args.cmd in ("board", "view"):
+        if (refused := _refuse_pre_connect_if_blind(args)) is not None:
+            return refused
         from thebees import board
         return board.run_board(args)
 

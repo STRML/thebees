@@ -337,6 +337,9 @@ class AgyBudgetAndNoSnapshotTest(unittest.TestCase):
 
 
 class WriterRubricAndBlindVerifierTest(unittest.TestCase):
+    def _post(self, r, room, frm, to, body, **kw):
+        return store.append_post(r, room, store.make_fields(frm, to, body, **kw))
+
     def test_writer_rubric_injected_only_for_writers_and_composes_with_ultra(self):
         r = fakeredis.FakeRedis(decode_responses=True)
         store.join_member(r, "room", "dev", role="worker", harness="claude", model="sonnet")
@@ -345,7 +348,7 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
         w_dev = _fake_worker(r, agent="dev")
         dev_prompt = w_dev.system_prompt()
         self.assertIn("## Engineering Standard", dev_prompt)
-        self.assertIn("under 5 lines", dev_prompt)
+        self.assertIn("Terse proof in `--kind done`", dev_prompt)
 
         w_ver = _fake_worker(r, agent="v1")
         ver_prompt = w_ver.system_prompt()
@@ -357,10 +360,9 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
         self.assertIn("ULTRA COOK + MEGA SWARM Mode", ultra_prompt)
         self.assertLess(ultra_prompt.index("## Engineering Standard"), ultra_prompt.index("ULTRA COOK + MEGA SWARM Mode"))
 
-    def _post(self, r, room, frm, to, body, **kw):
-        return store.append_post(r, room, store.make_fields(frm, to, body, **kw))
+    def test_blind_delivery_filters_broadcasts_and_all_cc_keeps_direct_and_stops(self):
+        from thebees import wakeups
 
-    def test_blind_delivery_filters_broadcasts_keeps_direct_and_stops_and_hides_private_field(self):
         r = fakeredis.FakeRedis(decode_responses=True)
         self._post(r, "room", "dev", "all", "pre-join pitch", kind="msg")
         self._post(r, "room", "dev", "all", "worker done report", kind="done", done_report=True)
@@ -368,6 +370,7 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
         r.hset(store.k_member("room", "v1"), "blind", "1")
         self._post(r, "room", "dev", "all", "post-join all chatter", kind="msg")
         self._post(r, "room", "dev", "@verifiers", "group chatter", kind="msg")
+        self._post(r, "room", "dev", "all,v1", "all cc pitch", kind="msg", cc="v1")
         self._post(r, "room", "coord", "v1", "direct review brief", kind="msg")
         self._post(r, "room", "v2", "coord,v1", "cc peer note", kind="msg", cc="v1")
         self._post(r, "room", "coord", "all", "run finished", kind="done")
@@ -380,13 +383,36 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
         v1_entry = next(m for m in roster if m["agent"] == "v1")
         self.assertNotIn("blind", v1_entry)
 
-    def test_blind_member_context_and_roll_room_never_leak_broadcasts(self):
+        all_posts = [store.fields_to_msg(*e) for e in r.xrange(store.k_stream("room"))]
+        seat = wakeups.Seat("v1", groups=("verifiers",), blind=True)
+        self.assertEqual(wakeups.count_seat(all_posts, seat).deliveries, 3)
+
+        import contextlib, io, json
+        from thebees import cli
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.cmd_stats(r, types.SimpleNamespace(room="room", hours=24, json=True))
+        self.assertEqual(rc, 0)
+        stats = json.loads(buf.getvalue())
+        self.assertEqual(stats["seats"]["v1"]["deliveries"], 3)
+
+    def test_blind_member_context_wake_collector_and_roll_room_never_leak_broadcasts(self):
         r = fakeredis.FakeRedis(decode_responses=True)
+        self._post(r, "room", "coord", "all", "broadcast fake brief", topic="brief")
         self._post(r, "room", "coord", "@verifiers", "group brief", topic="brief")
         store.join_member(r, "room", "v1", replay=True, groups=["verifiers"], role="verifier")
         r.hset(store.k_member("room", "v1"), "blind", "1")
         brief, _ = store.member_context(r, "room", "v1", {"verifiers"}, blind=True)
         self.assertIsNone(brief)
+
+        w = _fake_worker(r, agent="v1")
+        collector = worker.WakeCollector(w, max_posts=2, max_bytes=1024)
+        collector.add_many([
+            {"id": f"{10 + i}-0", "from": "coord", "to": "v1", "kind": "msg", "topic": "", "body": f"dm-{i}"}
+            for i in range(4)
+        ])
+        kept, _ = collector.finish()
+        self.assertFalse(any("brief" in m["body"] for m in kept), kept)
 
         self._post(r, "room", "dev", "all", "noisy broadcast")
         self._post(r, "room", "coord", "v1", "direct task")
@@ -395,13 +421,33 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
         msgs, _ = store.read_from_cursor(r, "room2", "v1")
         self.assertEqual([m["body"] for m in msgs], ["direct task"])
 
-    def test_blind_system_prompt_cold_prefix_and_failover(self):
+    def test_blind_prompts_notes_truncation_and_lifecycle_preserve_flag(self):
         r = fakeredis.FakeRedis(decode_responses=True)
-        store.join_member(r, "room", "v1", role="verifier", harness="claude", model="sonnet")
-        r.hset(store.k_member("room", "v1"), mapping={"blind": "1", "auto_seat": "1"})
+        cfg = {"roles": {"verifier": {"writes": False}, "worker": {"writes": True}}}
+        seat = {"harness": "claude", "model": "sonnet", "effort": ""}
+        args = types.SimpleNamespace(
+            room="room", agent="v1", role="verifier", track="", group=None,
+            workspace="/tmp/ws", lens=None, no_snapshot=False, blind=True, ultra=False,
+            harness="claude", model="sonnet", base="", frm="coordinator",
+        )
+        self.assertIsNone(spawn._resolve_spawn_options(cfg, args, r))
+        self.assertTrue(args.blind)
+        spawn.join_or_rejoin(r, args, seat)
+        self.assertEqual(r.hget(store.k_member("room", "v1"), "blind"), "1")
 
-        for seat in ({"kind": "claude"}, {"kind": "agy", "writes": False}):
-            w = _fake_worker(r, agent="v1", seat=seat)
+        rejoin_args = types.SimpleNamespace(
+            room="room", agent="v1", role=None, track="", group=None,
+            workspace="/tmp/ws", lens=None, no_snapshot=False, blind=False, ultra=False,
+            harness="claude", model="sonnet", base="", frm="coordinator",
+        )
+        self.assertIsNone(spawn._resolve_spawn_options(cfg, rejoin_args, r))
+        self.assertTrue(rejoin_args.blind)
+        spawn.join_or_rejoin(r, rejoin_args, seat)
+        self.assertEqual(r.hget(store.k_member("room", "v1"), "blind"), "1")
+
+        r.hset(store.k_member("room", "v1"), "auto_seat", "1")
+        for seat_cfg in ({"kind": "claude"}, {"kind": "agy", "writes": False}):
+            w = _fake_worker(r, agent="v1", seat=seat_cfg)
             prompt = w.system_prompt()
             self.assertIn("Blind review mode", prompt)
             self.assertNotIn("thebees tail --room", prompt)
@@ -409,12 +455,19 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
             self.assertNotIn("newest 20", prompt)
 
         w_shell = _fake_worker(r, agent="v1")
+        self.assertNotIn("thebees tail", w_shell.catch_up_note("restarted"))
+        self.assertNotIn("thebees search", w_shell.memory_note())
+        self.assertNotIn("thebees thread", w_shell.memory_note())
         cold = w_shell.cold_context_prefix("rotated")
         self.assertNotIn("thebees history", cold)
+        self.assertNotIn("thebees tail", cold)
+        w_shell.wake_omitted = (5, "1-0")
+        rendered = w_shell.render([{"id": "2-0", "from": "coord", "to": "v1", "kind": "msg", "topic": "", "body": "check"}])
+        self.assertNotIn("thebees tail", rendered)
 
         captured = {}
 
-        def fake_failover(cfg, spawn_args, redis_conn, now, harness):
+        def fake_failover(cfg_arg, spawn_args, redis_conn, now, harness):
             captured["args"] = spawn_args
             return None, None
 
@@ -422,7 +475,32 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
             w_shell.attempt_failover([])
         self.assertTrue(captured["args"].blind)
 
-    def test_cli_blocks_room_chatter_commands_for_blind_verifier_only(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        restart_args = types.SimpleNamespace(
+            url="redis://127.0.0.1:6379/0", room="room", agent="v1", force=False,
+            timeout=1.0, confirm_timeout=1.0, json=True,
+        )
+        r.hset(store.k_member("room", "v1"), mapping={"state": "waiting", "harness": "claude", "model": "sonnet", "blind": "1"})
+        import contextlib, io
+        with mock.patch.object(spawn, "refuse_if_worker", return_value=None), \
+                mock.patch.object(spawn, "refuse_if_sandboxed"), \
+                mock.patch.object(store, "connect", return_value=r), \
+                mock.patch.object(spawn, "_read_pid_file", return_value=(4242, os.path.join(tmp, "v1.pid"), None)), \
+                mock.patch.object(spawn, "_verify_worker_pid", return_value=(True, {}, None)), \
+                mock.patch.object(spawn.thebees_config, "load", return_value={}), \
+                mock.patch.object(spawn.thebees_config, "seat", return_value={"harness": "claude", "kind": "claude"}), \
+                mock.patch.object(spawn.local, "get_mode", return_value="off"), \
+                mock.patch.object(spawn, "launch_worker", return_value=(mock.Mock(pid=4243), "log")), \
+                mock.patch.object(spawn, "_wait_for_restart_confirm", return_value=(True, "waiting", None)), \
+                mock.patch.object(spawn, "state_dir", return_value=tmp), \
+                mock.patch.object(spawn.os, "kill"), \
+                mock.patch.object(spawn, "_wait_for_exit", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(spawn.run_restart(restart_args), 0)
+        self.assertEqual(r.hget(store.k_member("room", "v1"), "blind"), "1")
+
+    def test_cli_blocks_chatter_logs_board_archive_and_cross_agent_inbox_for_blind_verifier(self):
         import io
         from thebees import cli
 
@@ -432,6 +510,7 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
         store.join_member(r, "room", "dev", role="worker")
         self._post(r, "room", "dev", "all", "secret pitch")
         post_id = r.xrevrange(store.k_stream("room"), count=1)[0][0]
+        r.set(store.k_moved("oldroom"), "room")
 
         with mock.patch.object(cli.store, "connect", return_value=r):
             for argv in (
@@ -439,14 +518,28 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
                 ["--room", "room", "history"],
                 ["--room", "room", "search", "pitch"],
                 ["--room", "room", "thread", post_id],
+                ["--room", "room", "watch"],
+                ["--room", "room", "logs", "dev"],
+                ["--room", "room", "board"],
+                ["--room", "room", "view", "hive"],
                 ["--room", "other", "tail"],
+                ["--room", "oldroom", "tail"],
+                ["--room", "other", "tail", "--archive", "room:12345"],
             ):
                 err = io.StringIO()
-                with mock.patch.dict(os.environ, {"THEBEES_AGENT": "v1", "THEBEES_ROOM": "room"}, clear=False):
+                env = {"THEBEES_AGENT": "v1", "THEBEES_ROOM": "other" if "--archive" in argv else "room"}
+                with mock.patch.dict(os.environ, env, clear=False):
                     with mock.patch("sys.stderr", err):
                         rc = cli.main(argv)
                 self.assertEqual(rc, 2, argv)
-                self.assertIn("blind review mode", err.getvalue())
+                self.assertIn("blind review mode", err.getvalue(), argv)
+
+            err_inbox = io.StringIO()
+            with mock.patch.dict(os.environ, {"THEBEES_AGENT": "v1", "THEBEES_ROOM": "room"}, clear=False):
+                with mock.patch("sys.stderr", err_inbox):
+                    rc = cli.main(["--room", "room", "inbox", "--as", "dev"])
+            self.assertEqual(rc, 2)
+            self.assertIn("THEBEES_AGENT", err_inbox.getvalue())
 
             out = io.StringIO()
             with mock.patch.dict(os.environ, {"THEBEES_AGENT": "dev", "THEBEES_ROOM": "room"}, clear=False):
@@ -455,24 +548,16 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("secret pitch", out.getvalue())
 
+        with mock.patch.object(cli.store, "connect", side_effect=RuntimeError("down")):
+            err_down = io.StringIO()
+            with mock.patch.dict(os.environ, {"THEBEES_AGENT": "v1", "THEBEES_ROOM": "room"}, clear=False):
+                with mock.patch("sys.stderr", err_down):
+                    rc = cli.main(["--room", "room", "logs", "dev"])
+            self.assertEqual(rc, 3)
+
     def test_panel_spawn_marks_blind_and_chaos_lens_mandates_probes(self):
         from thebees import lenses, panel_cmd
 
-        brief = panel_cmd.review_brief(
-            lens="chaos",
-            head="a" * 40,
-            base="b" * 40,
-            range_from="b" * 40,
-            check={
-                "files_changed": 1,
-                "lines_added": 10,
-                "lines_removed": 0,
-                "changed_paths": ["x.py"],
-                "repo_context": [],
-                "slop_signals": [],
-                "chaos_signals": [],
-            },
-        )
         captured = {}
 
         def fake_spawn(args):
@@ -481,7 +566,7 @@ class WriterRubricAndBlindVerifierTest(unittest.TestCase):
 
         ctx = types.SimpleNamespace(url="redis://x", room="r", track="", frm="coordinator")
         with mock.patch.object(panel_cmd.spawn, "run_spawn", side_effect=fake_spawn):
-            panel_cmd._spawn_verifier(ctx, "chaos", "chaos", "b" * 40, "/tmp/wt", "a" * 40, brief)
+            panel_cmd._spawn_verifier(ctx, "chaos", "chaos", "b" * 40, "/tmp/wt", "a" * 40, "brief")
         self.assertTrue(captured["args"].blind)
 
         chaos = lenses.resolve_lens("chaos")

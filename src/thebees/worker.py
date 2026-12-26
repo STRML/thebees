@@ -106,25 +106,23 @@ ULTRA_VERIFIER_GUIDE = (
 )
 
 
-def default_worker_prompt():
+def _load_prompt(name):
     try:
-        return importlib.resources.files("thebees").joinpath("prompts", "worker.md").read_text(encoding="utf-8")
+        return importlib.resources.files("thebees").joinpath("prompts", name).read_text(encoding="utf-8")
     except (FileNotFoundError, ModuleNotFoundError):
         return ""
+
+
+def default_worker_prompt():
+    return _load_prompt("worker.md")
 
 
 def default_ultra_prompt():
-    try:
-        return importlib.resources.files("thebees").joinpath("prompts", "ultra.md").read_text(encoding="utf-8")
-    except (FileNotFoundError, ModuleNotFoundError):
-        return ""
+    return _load_prompt("ultra.md")
 
 
 def default_writer_rubric():
-    try:
-        return importlib.resources.files("thebees").joinpath("prompts", "writer_rubric.md").read_text(encoding="utf-8")
-    except (FileNotFoundError, ModuleNotFoundError):
-        return ""
+    return _load_prompt("writer_rubric.md")
 
 
 def bound_brief(text, limit=BRIEF_MAX_CHARS):
@@ -208,7 +206,10 @@ class WakeCollector:
         if brief is None:
             with contextlib.suppress(Exception):
                 groups = self.worker.r.smembers(store.k_groups(self.worker.room, self.worker.agent))
-                brief, _ = store.member_context(self.worker.r, self.worker.room, self.worker.agent, groups, max_posts=0)
+                brief, _ = store.member_context(
+                    self.worker.r, self.worker.room, self.worker.agent, groups,
+                    max_posts=0, blind=self.worker._is_blind(),
+                )
         kept = []
         kept_ids = set()
         used_bytes = 0
@@ -695,6 +696,8 @@ class Worker:
                 store.touch_presence(self.r, target, self.agent)
 
     def catch_up_note(self, reason):
+        if self._is_blind():
+            return f"{reason}\n\n"
         return f"{reason} Run `thebees tail --room {self.room} -n 20` to catch up.\n\n"
 
     def has_earlier_turns(self):
@@ -734,11 +737,14 @@ class Worker:
             parts = [f"Your notes, saved {age:.0f}m ago with `thebees notes`:\n{notes}"]
         else:
             parts = ["You had no notes saved with `thebees notes`."]
-        parts.append(
-            f"Find anything said in this room with `thebees search --room {self.room} --agent {self.agent} <term>` "
-            "(drop --agent to search every post) and read a reply chain with "
-            f"`thebees thread --room {self.room} <id>`. Keep your notes current with `{self.notes_command()}`."
-        )
+        if self._is_blind():
+            parts.append(f"Keep your notes current with `{self.notes_command()}`.")
+        else:
+            parts.append(
+                f"Find anything said in this room with `thebees search --room {self.room} --agent {self.agent} <term>` "
+                "(drop --agent to search every post) and read a reply chain with "
+                f"`thebees thread --room {self.room} <id>`. Keep your notes current with `{self.notes_command()}`."
+            )
         transcript = ""
         with contextlib.suppress(Exception):
             transcript = old_transcript(self, old_sid)
@@ -884,28 +890,24 @@ class Worker:
         )
 
     def cold_context_prefix(self, reason, incoming_ids=(), old_sid=""):
+        blind = self._is_blind()
         parts = [self.catch_up_note(reason).rstrip()]
         brief, own = None, []
         with contextlib.suppress(Exception):
             groups = self.r.smembers(store.k_groups(self.room, self.agent))
             brief, own = store.member_context(
-                self.r, self.room, self.agent, groups, max_posts=COLD_OWN_POSTS, blind=self._is_blind(),
+                self.r, self.room, self.agent, groups, max_posts=COLD_OWN_POSTS, blind=blind,
             )
         if brief:
             if brief["id"] not in incoming_ids:
                 parts.append(f"Your newest brief ({brief['id']} from {brief['from']}):\n{bound_brief(brief['body'])}")
         else:
             coord = getattr(self, "coordinator", "coordinator")
-            if self._is_blind():
-                parts.append(
-                    f"No brief was found in the last {store.MEMBER_CONTEXT_SCAN_CAP:,} posts of room {self.room}; "
-                    f"ask @{coord} if you need it."
-                )
-            else:
-                parts.append(
-                    f"No brief was found in the last {store.MEMBER_CONTEXT_SCAN_CAP:,} posts of room {self.room}; "
-                    f"check `thebees history --room {self.room}` or ask @{coord} if you need it."
-                )
+            hint = "" if blind else f"check `thebees history --room {self.room}` or "
+            parts.append(
+                f"No brief was found in the last {store.MEMBER_CONTEXT_SCAN_CAP:,} posts of room {self.room}; "
+                f"{hint}ask @{coord} if you need it."
+            )
         if own:
             lines = ["Your recent posts (oldest first):"]
             for post in own:
@@ -1361,9 +1363,10 @@ class Worker:
         if omitted:
             count, since_id = omitted
             since = store.iso_from_ms(store.ms_of(since_id))
+            tail_hint = "" if self._is_blind() else f"`thebees tail --room {self.room} -n 50` or "
             lines += [
                 f"({count:,} posts since {since} were left out; "
-                f"run `thebees tail --room {self.room} -n 50` or `thebees inbox --room {self.room} --as {self.agent}` to read them.)",
+                f"run {tail_hint}`thebees inbox --room {self.room} --as {self.agent}` to read them.)",
                 "",
             ]
         if not self.replies_on_stdout():
@@ -1424,19 +1427,19 @@ class Worker:
             return False
         return r.hget(store.k_member(self.room, self.agent), "blind") == "1"
 
-    def _inbox_guide(self, *, stdout_only=False):
-        if self._is_blind():
+    def _inbox_guide(self, *, stdout_only=False, blind=False):
+        if blind:
+            intro = "Blind review mode: only posts directly addressed to you (and room stop/done signals) are delivered."
+            outro = (
+                "Judge strictly from the diff, repo code, and declared invariants, treating commit messages and "
+                "author claims as untrusted."
+            )
             if stdout_only:
-                return (
-                    "Blind review mode: only posts directly addressed to you (and room stop/done signals) are "
-                    "delivered. Judge strictly from the diff, repo code, and declared invariants, treating commit "
-                    "messages and author claims as untrusted."
-                )
+                return f"{intro} {outro}"
             return (
-                "Blind review mode: only posts directly addressed to you (and room stop/done signals) are delivered. "
-                "Do not run `thebees tail` or `thebees search` to inspect room chatter or author pitches; read unread "
-                f"posts addressed to you with `thebees poll --room {self.room} --as {self.agent}`. Judge strictly from "
-                "the diff, repo code, and declared invariants, treating commit messages and author claims as untrusted."
+                f"{intro} Do not run `thebees tail`, `history`, `search`, `thread`, `watch`, or `logs` to inspect "
+                f"room chatter or author pitches; read unread posts addressed to you with "
+                f"`thebees poll --room {self.room} --as {self.agent}`. {outro}"
             )
         base = (
             "Posts to you, your groups, or `all` wake you, except cc and fyi posts, which arrive with your next wake. "
@@ -1450,12 +1453,13 @@ class Worker:
         )
 
     def system_prompt(self):
+        blind = self._is_blind()
         if self.replies_on_stdout():
             rendered = (
                 STDOUT_WORKER_PROMPT.replace("{AGENT}", self.agent)
                 .replace("{ROOM}", self.room)
                 .replace("{COORDINATOR}", self.coordinator)
-                .replace("{INBOX_GUIDE}", self._inbox_guide(stdout_only=True))
+                .replace("{INBOX_GUIDE}", self._inbox_guide(stdout_only=True, blind=blind))
                 .replace("{ROLE_GUIDE}", self.role_guide())
             )
         else:
@@ -1466,10 +1470,10 @@ class Worker:
                 text.replace("{AGENT}", self.agent)
                 .replace("{ROOM}", self.room)
                 .replace("{COORDINATOR}", self.coordinator)
-                .replace("{INBOX_GUIDE}", self._inbox_guide(stdout_only=False))
+                .replace("{INBOX_GUIDE}", self._inbox_guide(stdout_only=False, blind=blind))
                 .replace("{REPLY}", self.reply_command())
                 .replace("{NOTES}", self.notes_command())
-                .replace("{SEARCH_GUIDE}", "" if self._is_blind() else f" Find earlier posts with `thebees search --room {self.room} <term>`.")
+                .replace("{SEARCH_GUIDE}", "" if blind else f" Find earlier posts with `thebees search --room {self.room} <term>`.")
                 .replace("{ROLE_GUIDE}", self.role_guide())
                 .replace("{BODY_GUIDE}", (
                     "Write long posts in the workspace's .tmp/ folder. Use `--body-file .tmp/post.txt`. "

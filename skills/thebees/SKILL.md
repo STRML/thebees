@@ -184,7 +184,7 @@ signals + size (with a default `--min-lenses 2` floor on code diffs):
 2. **Launch the cold cross-vendor gauntlet in one command (`thebees panel spawn`)** — creates an immutable per-SHA detached
    worktree under the room state dir, persists `panel_state:<track>` (roll-safe fail-closed expected-lens quorum),
    generates injection-safe briefs with exact `file:line` signal/mutant hotspots, and spawns blinded (`--blind`) verifiers
-   across distinct vendors (withholding room chatter and blocking `tail`/`history`/`search`/`thread`/`watch` so verifiers
+   across distinct vendors (withholding room chatter and blocking `tail`/`history`/`search`/`thread`/`watch`/`logs`/`board`/`view` so verifiers
    judge strictly from the diff, code, and executable probes):
 
 ```bash

@@ -21,6 +21,7 @@ class Seat:
     groups: tuple = ()
     joined_ms: int = 0
     retired_ms: int | None = None
+    blind: bool = False
 
 
 @dataclass
@@ -77,7 +78,7 @@ def count_seat(posts, seat, wake_kinds=()):
             continue
         if t < seat.joined_ms or (seat.retired_ms is not None and t > seat.retired_ms):
             continue
-        if not store.deliverable(post, seat.agent, groups=seat.groups):
+        if not store.deliverable(post, seat.agent, groups=seat.groups, blind=seat.blind):
             continue
         count.deliveries += 1
         if not store.wakes(post, seat.agent, seat.groups, wake_kinds):
