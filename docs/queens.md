@@ -85,7 +85,7 @@ QUEENS_AUTH_VERIFY_URL=http://auth-verify.internal:8001/verify \
 
 | Server env var | Default | Meaning |
 |---|---|---|
-| `QUEENS_TRUST_XFCC` | `0` (`false`) | Trust `X-Forwarded-Client-Cert` (`Subject="CN=user@domain"`). Enable **only** behind an mTLS gateway that strips client-supplied XFCC headers; workload-only `Subject=""` falls through to Bearer verification |
+| `QUEENS_TRUST_XFCC` | `0` (`false`) | Trust `X-Forwarded-Client-Cert` (`Subject="CN=user@domain"`, optionally `CN=user@domain <device-id>`). Enable **only** behind an mTLS gateway that strips client-supplied XFCC headers; workload-only `Subject=""` falls through to Bearer verification |
 | `QUEENS_AUTH_VERIFY_URL` | `""` | Upstream `GET` endpoint receiving `Authorization: Bearer <token>` and returning `200 {"email": "user@domain"}` |
 | `QUEENS_ALLOWED_DOMAINS` | `""` | Comma-separated email domains allowed to authenticate (empty allows any valid email) |
 | `QUEENS_QUEEN_TTL` | `300` | Coordinator presence TTL in seconds (also refreshed when a coordinator posts a message) |
