@@ -436,6 +436,20 @@ class TestQueensHub(unittest.TestCase):
         self.assertIsNone(queens_hub.parse_xfcc_email('Subject="CN=alice@example.com,CN=bob@example.com"'))
         # Multi-valued RDN (+) rejected
         self.assertIsNone(queens_hub.parse_xfcc_email('Subject="CN=alice@example.com+OU=eng"'))
+        # A device id after the email is accepted; anything else after it is not
+        device_cn = 'Subject="CN=Alice@example.com 0f3c-11aa-22bb,O=Example"'
+        self.assertEqual(queens_hub.parse_xfcc_email(device_cn), "alice@example.com")
+        self.assertEqual(c.get("/v1/queens", headers={"X-Forwarded-Client-Cert": device_cn}).status_code, 200)
+        for cn in (
+            "alice@example.com bob@example.com",
+            "alice@example.com one two",
+            "alice@example.com  two-spaces",
+            "alice@example.com\tdev",
+            "alice@example.com\u00a0dev",
+            "dev alice@example.com",
+            "alice@example.com " + "d" * 65,
+        ):
+            self.assertIsNone(queens_hub.parse_xfcc_email(f'Subject="CN={cn}"'), cn)
         # Duplicate X-Forwarded-Client-Cert headers fail closed
         r = c.get(
             "/v1/queens",

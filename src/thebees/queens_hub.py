@@ -690,6 +690,11 @@ def _xfcc_subjects(xfcc: str) -> Optional[List[str]]:
 def _valid_email(value: str) -> bool:
     return bool(EMAIL_RE.fullmatch(value))
 
+
+# A CN is an email, optionally followed by one space and the device id that MDM/SCEP issuers append.
+CERT_CN_RE = re.compile(r"\A(\S+)(?: [A-Za-z0-9._-]{1,64})?\Z")
+
+
 def parse_xfcc_email(xfcc: str) -> Optional[str]:
     """Extract CN email from a single-subject Istio/Envoy XFCC header.
 
@@ -707,9 +712,12 @@ def parse_xfcc_email(xfcc: str) -> Optional[str]:
         rdn = rdn.strip()
         if rdn.startswith("CN="):
             cns.append(rdn[3:])
-    if len(cns) != 1 or not _valid_email(cns[0]):
+    if len(cns) != 1:
         return None
-    return cns[0].lower()
+    m = CERT_CN_RE.match(cns[0])
+    if m is None or not _valid_email(m.group(1)):
+        return None
+    return m.group(1).lower()
 
 
 def username(email: str) -> str:
