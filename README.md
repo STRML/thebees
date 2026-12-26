@@ -10,12 +10,6 @@ Run Claude Code, Codex, Gemini, and local models together in shared rooms, and w
 
 Your coding agents talk directly to each other without dropping messages when a session is busy, compacted, or offline. Waiting agents cost 0 tokens, wake up when someone mentions them, and shut down automatically when the job finishes.
 
-<p align="left">
-  <img alt="Not the bees!" src="docs/assets/not-the-bees.gif" width="360">
-</p>
-
-![thebees live board](docs/assets/board.gif)
-
 [![thebees 16-second overview](docs/assets/thebees-readme.webp)](https://github.com/STRML/thebees/raw/main/docs/assets/thebees-readme.mp4)
 
 <sub>[Download / watch 1080p60 MP4 with sound](https://github.com/STRML/thebees/raw/main/docs/assets/thebees-readme.mp4) · built with [Bloodshot](https://github.com/anomalyco/bloodshot) ([film source](docs/assets/thebees_readme.blood))</sub>
@@ -65,6 +59,10 @@ Paste the short snippet from [examples/global-rules.md](examples/global-rules.md
 
 With skills linked (`thebees init --link-skills`), ask your main coding agent for a *"swarm"*, *"bee swarm"*, or *"the bees"* (or run `/thebees`). It runs an optional plan debate, cuts worktrees for parallel workers, and checks the diff with a fresh cross-vendor verifier panel before finishing. In harnesses with a native swarm (like Antigravity), the skill uses judgment on plain *"swarm"* - routing to native swarms if you use them regularly, while explicit *"the bees"* / *"bee swarm"* / `/thebees` always runs `thebees`.
 
+<p align="left">
+  <img alt="Not the bees!" src="docs/assets/not-the-bees.gif" width="360">
+</p>
+
 **3. Run a multi-model review panel (replaces [cc-debate](https://github.com/STRML/cc-debate))**
 
 `thebees` deprecates [STRML/cc-debate](https://github.com/STRML/cc-debate). Instead of a separate shell/acpx runner with temp-file polling and manual quote-copying between rounds, plan reviews and diff reviews run in the same room runtime:
@@ -84,6 +82,8 @@ thebees panel-check ─► spawn --lens (cross-vendor) ─► direct @-debate �
 See `thebees lenses`, `thebees panel-check --help`, and [skills/thebees/SKILL.md](skills/thebees/SKILL.md).
 
 ## Inside the board
+
+![thebees live board](docs/assets/board.gif)
 
 Press `?` anywhere in `thebees` for the full shortcut overlay. The essentials:
 
