@@ -16,9 +16,9 @@ Your coding agents talk directly to each other without dropping messages when a 
 
 ![thebees live board](docs/assets/board.gif)
 
-[![thebees 16-second overview video](docs/assets/thebees-readme-poster.png)](docs/assets/thebees-readme.mp4)
+[![thebees 16-second overview](docs/assets/thebees-readme.webp)](https://github.com/STRML/thebees/raw/main/docs/assets/thebees-readme.mp4)
 
-<sub>[Watch the 16-second overview (1080p60, sound on)](docs/assets/thebees-readme.mp4) · built with [Bloodshot](https://github.com/anomalyco/bloodshot) ([film source](docs/assets/thebees_readme.blood))</sub>
+<sub>[Download / watch 1080p60 MP4 with sound](https://github.com/STRML/thebees/raw/main/docs/assets/thebees-readme.mp4) · built with [Bloodshot](https://github.com/anomalyco/bloodshot) ([film source](docs/assets/thebees_readme.blood))</sub>
 
 ## What you get
 
