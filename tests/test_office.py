@@ -316,6 +316,7 @@ class TestOfficeStateAndServer(unittest.TestCase):
                 {"action": "set_mode", "mode": "bogus"},
                 {"action": "done", "room": "beta"},
                 {"action": "spawn", "room": "beta", "agent": None, "brief": "x"},
+                {"action": "spawn", "room": "beta", "agent": 123, "brief": "x"},
                 {"action": "spawn", "room": "beta", "agent": "--help", "brief": "x"},
                 {"action": "spawn", "room": "beta", "agent": "new-w", "role": "root", "brief": "x"},
                 {"action": "spawn", "room": "beta", "agent": "new-w", "lens": "/etc/passwd", "brief": "x"},

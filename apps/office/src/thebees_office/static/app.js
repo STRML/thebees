@@ -776,12 +776,14 @@ function updateHud(snap) {
     el.btnAttention.textContent = `! ${attQueue.length} Blocked [N]`;
   }
 
-  const baySig = (snap.rooms || []).map((r) => `${r.room}:${r.title || ""}`).join("|");
+  scene.syncSnapshot(snap);
+
+  const baySig = scene.bayTeleports.map((tp) => `${tp.room}:${tp.label}`).join("|");
   if (baySig !== lastBaySig) {
     lastBaySig = baySig;
     const curVal = el.bayJump.value;
     el.bayJump.innerHTML = `<option value="">Jump to bay…</option>` +
-      (snap.rooms || []).map((r, i) => `<option value="${i}">${String(i + 1).padStart(2, "0")} · ${escapeHtml(r.title || r.room)}</option>`).join("") +
+      scene.bayTeleports.map((tp) => `<option value="${escapeHtml(tp.room)}">${escapeHtml(tp.label)}</option>`).join("") +
       `<option value="kitchen">00 · Break Room (Headroom)</option>`;
     el.bayJump.value = curVal;
   }
@@ -794,7 +796,6 @@ function updateHud(snap) {
       : `Cannot reach Redis (${snap.redis_error || "connection refused"}). Start Redis or jump into the interactive Demo Floor!`;
   }
 
-  scene.syncSnapshot(snap);
   if (inspectedRef) {
     renderInspect();
     if (inspectedRef) {
@@ -1059,7 +1060,7 @@ el.bayJump.addEventListener("change", () => {
   if (val === "kitchen") {
     scene.teleportToKitchenette();
   } else if (val !== "") {
-    scene.teleportToBay(Number(val));
+    scene.teleportToRoom(val);
   }
   el.bayJump.blur();
 });

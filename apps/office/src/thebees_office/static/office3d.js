@@ -285,6 +285,11 @@ export class OfficeScene {
     return true;
   }
 
+  teleportToRoom(roomName) {
+    const idx = this.bayTeleports.findIndex((t) => t.room === roomName);
+    return idx >= 0 ? this.teleportToBay(idx) : false;
+  }
+
   teleportToKitchenette() {
     this._glide = null;
     this.playerPos.set(0, EYE_Y, 4.4);
@@ -342,7 +347,7 @@ export class OfficeScene {
     const sharedMats = new Set([...Object.values(this.mats), ...this.stickyMats]);
     const sharedTex = new Set([this.carpetTex, this.wallTex, this.headroomTv.texture]);
     this.worldGroup.traverse((obj) => {
-      if (obj.geometry && obj.geometry !== this.stickyGeo) {
+      if (obj.geometry && !obj.isSprite && obj.geometry !== this.stickyGeo) {
         obj.geometry.dispose();
       }
       if (obj.material) {
