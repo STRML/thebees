@@ -1,11 +1,8 @@
-// Sculpted Severance-style articulated 3D office humans with shared geometry/material pools,
-// merged static sub-trees, global instanced chairs/banker-boxes, blinking layered eyes,
-// breathing motion, distance-tiered animation LOD, and zero per-frame allocations.
+// Articulated office worker rigs with shared geometry pools, merged static sub-trees, and instanced chairs.
 
 import * as THREE from "./vendor/three.module.min.js";
 import { mergeColoredGeometries } from "./pbr.js";
 
-// Reusable scratch objects (zero GC churn per frame!)
 const _tmpLocal = new THREE.Vector3();
 const _tmpMat = new THREE.Matrix4();
 const _tmpPos = new THREE.Vector3();
@@ -14,7 +11,6 @@ const _tmpEuler = new THREE.Euler(0, 0, 0, "YXZ");
 const _tmpScale = new THREE.Vector3(1, 1, 1);
 const _zeroScale = new THREE.Vector3(0, 0, 0);
 
-// Module-level shared geometry & material caches (allocated once per session!)
 const _MAT_CACHE = new Map();
 let _SHARED_GEO = null;
 
@@ -28,8 +24,10 @@ function getMat(color, roughness = 0.72, metalness = 0.06, emissive = null, emis
       opts.emissiveIntensity = emissiveIntensity;
     }
     m = new THREE.MeshStandardMaterial(opts);
-    m.userData.shared = true;
-    _MAT_CACHE.set(key, m);
+    if (_MAT_CACHE.size < 256) {
+      m.userData.shared = true;
+      _MAT_CACHE.set(key, m);
+    }
   }
   return m;
 }
@@ -50,8 +48,8 @@ function getVertexMat(roughness = 0.74, metalness = 0.06, envMapIntensity = 0.85
   return m;
 }
 
-function getEmissiveVertexMat(intensity = 1.15) {
-  const key = `vcol-em|${intensity}`;
+function getEmissiveVertexMat() {
+  const key = "vcol-em";
   let m = _MAT_CACHE.get(key);
   if (!m) {
     m = new THREE.MeshBasicMaterial({ vertexColors: true });
@@ -68,14 +66,9 @@ function mat4(x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 
   return m;
 }
 
-/**
- * Shared sculpted primitives built ONCE at module load.
- * Never disposed by per-floor _clearWorld() — marked with userData.shared = true.
- */
 export function getSharedCharacterAssets() {
   if (_SHARED_GEO) return _SHARED_GEO;
 
-  // 1. Ergonomic 5-star chair base + dual-wheel casters + chrome hydraulic stem (for 1 global InstancedMesh!)
   const baseParts = [];
   const legGeo = new THREE.BoxGeometry(0.036, 0.026, 0.29);
   const wheelGeo = new THREE.CylinderGeometry(0.024, 0.024, 0.028, 10);
@@ -99,7 +92,6 @@ export function getSharedCharacterAssets() {
   const chairBaseGeo = mergeColoredGeometries(baseParts);
   [legGeo, wheelGeo, hubGeo, stemGeo].forEach((g) => g.dispose());
 
-  // 2. Contoured ergonomic swivel top (beveled seat cushion + curved lumbar backrest + swept armrests)
   const swivelParts = [];
   const seatCoreGeo = new THREE.BoxGeometry(0.46, 0.065, 0.44);
   const seatFrontRollGeo = new THREE.CylinderGeometry(0.033, 0.033, 0.46, 10);
@@ -124,7 +116,6 @@ export function getSharedCharacterAssets() {
   const chairSwivelGeo = mergeColoredGeometries(swivelParts);
   [seatCoreGeo, seatFrontRollGeo, seatPanGeo, spineGeo, lumbarGeo, bolsterGeo, armPostGeo, armPadGeo].forEach((g) => g.dispose());
 
-  // 3. Banker box (for retired/gone desks — 1 global InstancedMesh!)
   const boxA = new THREE.BoxGeometry(0.38, 0.25, 0.30);
   const boxLid = new THREE.BoxGeometry(0.40, 0.048, 0.32);
   const boxSlot = new THREE.BoxGeometry(0.10, 0.028, 0.305);
@@ -135,7 +126,6 @@ export function getSharedCharacterAssets() {
   ]);
   [boxA, boxLid, boxSlot].forEach((g) => g.dispose());
 
-  // 3.5. Shared seated lower body (pelvis + belt + buckle + thighs + shins + sculpted dress shoes -> 1 global InstancedMesh!)
   const pelvisGeo = new THREE.BoxGeometry(0.34, 0.13, 0.25);
   const beltGeo = new THREE.BoxGeometry(0.352, 0.032, 0.262);
   const buckleGeo = new THREE.BoxGeometry(0.048, 0.036, 0.016);
@@ -161,7 +151,6 @@ export function getSharedCharacterAssets() {
   const lowerBodyGeo = mergeColoredGeometries(lowerEntries);
   [pelvisGeo, beltGeo, buckleGeo, thighGeo, shinGeo, shoeRearGeo, shoeToeGeo, soleGeo].forEach((g) => g.dispose());
 
-  // 4. Sculpted layered eye (sclera + iris + pupil + crisp corneal catchlight = 1 draw call!)
   const sclera = new THREE.SphereGeometry(0.021, 12, 10);
   const iris = new THREE.CylinderGeometry(0.0115, 0.0115, 0.004, 12);
   const pupil = new THREE.CylinderGeometry(0.0068, 0.0068, 0.004, 10);
@@ -176,7 +165,6 @@ export function getSharedCharacterAssets() {
   ]);
   [sclera, iris, pupil, catchlight, lid].forEach((g) => g.dispose());
 
-  // 5. Shared sculpted brow, mouth, upper arm, forearm+cuff+mitten hand, phone
   const browGeo = new THREE.CapsuleGeometry(0.0055, 0.032, 3, 6);
   browGeo.rotateZ(Math.PI / 2);
 
@@ -239,7 +227,7 @@ export function getSharedCharacterAssets() {
     bankerMat: getVertexMat(0.88, 0.02, 0.4),
     bodyMat: getVertexMat(0.76, 0.05, 0.72),
     eyeMat: getVertexMat(0.18, 0.08, 1.3),
-    emissiveMat: getEmissiveVertexMat(1.15),
+    emissiveMat: getEmissiveVertexMat(),
     mouthMat: getMat("#7a3c3c", 0.65, 0.02),
     phoneMat: getMat("#0f172a", 0.18, 0.45, "#38bdf8", 0.65),
   };
@@ -269,11 +257,7 @@ function darkenHex(hex, factor = 0.82) {
 }
 
 export class OfficeWorkerRig {
-  /**
-   * @param {object} member
-   * @param {object|null} chairHook Optional `{ swivelMesh, bankerMesh, index, deskX, deskZ, rotY }` for global instancing.
-   */
-  constructor(member, chairHook = null) {
+  constructor(member, chairHook) {
     this.member = member;
     this.chairHook = chairHook;
     this.assets = getSharedCharacterAssets();
@@ -292,21 +276,6 @@ export class OfficeWorkerRig {
     this._blinkTimer = 1.5 + ((member.appearance?.seed || 1) % 7) * 0.45;
     this._blinkDur = 0;
 
-    // Fallback per-rig chair/box ONLY if constructed standalone without global instancing
-    if (!chairHook) {
-      const baseMesh = new THREE.Mesh(this.assets.chairBaseGeo, this.assets.chairMat);
-      this.root.add(baseMesh);
-      const swivelMesh = new THREE.Mesh(this.assets.chairSwivelGeo, this.assets.chairMat);
-      swivelMesh.castShadow = true;
-      this.chairPivot.add(swivelMesh);
-      this.bankerBox = new THREE.Mesh(this.assets.bankerBoxGeo, this.assets.bankerMat);
-      this.bankerBox.position.set(-0.22, 0.76, -0.68);
-      this.bankerBox.visible = false;
-      this.root.add(this.bankerBox);
-    } else {
-      this.bankerBox = null;
-    }
-
     this._buildHuman(member.appearance || {});
     this.applyMemberState(member);
   }
@@ -317,23 +286,11 @@ export class OfficeWorkerRig {
     const tie = app.tie || "#1e3a5f";
     const hair = app.hair || "#2a201b";
     const accent = app.accent || "#38bdf8";
-    const pants = "#222a38";
-    const shoe = "#141821";
-    const belt = "#1a1412";
     const cuffCol = darkenHex(shirt, 0.94);
 
     this.bodyGroup = new THREE.Group();
     this.chairPivot.add(this.bodyGroup);
 
-    // 1. LOWER BODY: instanced globally via chairHook.lowerMesh (fallback mesh only if standalone)
-    if (!this.chairHook?.lowerMesh) {
-      const lowerMesh = new THREE.Mesh(this.assets.lowerBodyGeo, this.assets.bodyMat);
-      lowerMesh.matrixAutoUpdate = false;
-      lowerMesh.updateMatrix();
-      this.bodyGroup.add(lowerMesh);
-    }
-
-    // 2. MERGED UPPER TORSO (contoured lathe torso + V-collar + knotted tapered tie + lanyard + ID badge + model vest/scarf = 1 draw call!)
     this.torsoPivot = new THREE.Group();
     this.torsoPivot.position.set(0, 0.60, 0.02);
     this.bodyGroup.add(this.torsoPivot);
@@ -450,7 +407,7 @@ export class OfficeWorkerRig {
       this.headGroup.add(hEm);
     }
 
-    // 4. ANIMATED FACE GROUP (LOD-culled beyond 14m — saves 5 draw calls on distant workers!)
+    // Facial detail culled beyond 10m (see update() distSq < 100)
     this.faceGroup = new THREE.Group();
     this.headGroup.add(this.faceGroup);
     const browMat = getMat(hair, 0.82, 0.04);
@@ -471,7 +428,7 @@ export class OfficeWorkerRig {
     this.mouth.position.set(0, -0.056, -0.114);
     this.faceGroup.add(this.mouth);
 
-    // 5. ARTICULATED ARMS (4 draw calls total for both arms using pooled upperArmGeo + merged forearm/cuff/mitten!)
+    // Articulated arms
     const shirtMat = getMat(shirt, 0.78, 0.04);
     this.leftArm = this._buildArm(-1, shirtMat, shirt, skin, cuffCol);
     this.rightArm = this._buildArm(1, shirtMat, shirt, skin, cuffCol);
@@ -640,7 +597,6 @@ export class OfficeWorkerRig {
   }
 
   _syncInstancedChair(angle, empty) {
-    if (!this.chairHook) return;
     const angleChanged = Math.abs(angle - this._lastChairAngle) > 0.0008;
     const emptyChanged = empty !== this._lastEmpty;
     if (angleChanged || emptyChanged) {
@@ -653,11 +609,9 @@ export class OfficeWorkerRig {
         this.chairHook.swivelMesh.setMatrixAt(this.chairHook.index, _tmpMat);
         this.chairHook.swivelDirty();
       }
-      if (this.chairHook.lowerMesh) {
-        _tmpMat.compose(_tmpPos, _tmpQuat, empty ? _zeroScale : _tmpScale);
-        this.chairHook.lowerMesh.setMatrixAt(this.chairHook.index, _tmpMat);
-        this.chairHook.lowerDirty();
-      }
+      _tmpMat.compose(_tmpPos, _tmpQuat, empty ? _zeroScale : _tmpScale);
+      this.chairHook.lowerMesh.setMatrixAt(this.chairHook.index, _tmpMat);
+      this.chairHook.lowerDirty();
     }
     if (emptyChanged) {
       this._lastEmpty = empty;
@@ -674,7 +628,6 @@ export class OfficeWorkerRig {
     this.member = member;
     const empty = member.state === "retired" || member.state === "gone";
     this.bodyGroup.visible = !empty;
-    if (this.bankerBox) this.bankerBox.visible = empty;
     this._syncInstancedChair(this.spinAngle, empty);
   }
 

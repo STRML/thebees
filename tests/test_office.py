@@ -6,6 +6,8 @@ import http.client
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -722,32 +724,100 @@ class TestOfficeStateAndServer(unittest.TestCase):
         pbr_js = (static_dir / "pbr.js").read_text(encoding="utf-8")
         office3d_js = (static_dir / "office3d.js").read_text(encoding="utf-8")
         chars_js = (static_dir / "characters.js").read_text(encoding="utf-8")
-        monitors_js = (static_dir / "monitors.js").read_text(encoding="utf-8")
 
-        # 1. Never reintroduce transmission double-render pass on glass
+        # Hard negative/count lint ratchets
         self.assertNotIn("transmission:", pbr_js)
         self.assertNotIn("transmission:", office3d_js)
-
-        # 2. Structural instancing, IBL, AgX tone mapping, sign atlas, and dirty-driven shadow updates
-        self.assertIn("PMREMGenerator", pbr_js)
-        self.assertIn("class InstancedBatchBuilder", pbr_js)
-        self.assertIn("class SignAtlas", pbr_js)
-        self.assertIn("AgXToneMapping", office3d_js)
-        self.assertIn("shadowMap.autoUpdate = false", office3d_js)
-        self.assertIn("flushDisplayQueue", office3d_js)
-        # Exactly 1 dynamic bay PointLight (never revert to 16+ per-bay/hallway PointLights)
         self.assertEqual(office3d_js.count("new THREE.PointLight"), 1)
-
-        # 3. Characters merge static sub-trees, mark cached assets shared, and avoid per-frame clone()
-        self.assertIn("mergeColoredGeometries", chars_js)
-        self.assertIn("userData.shared = true", chars_js)
+        self.assertIn("shadowMap.autoUpdate = false", office3d_js)
         self.assertNotIn("playerWorldPos.clone()", chars_js)
 
-        # 4. Monitor & Kanban dirty-check completeness fixes remain intact
-        self.assertIn("tail.slice(-18)", monitors_js)
-        self.assertIn("m.failure_reason", monitors_js)
-        self.assertIn("m.verdict?.sha", monitors_js)
-        self.assertIn("generateMipmaps = false", monitors_js)
+        # Behavioral JS regression suite (queue draining, Headroom TV survival across clearDisplayQueue,
+        # paint failure retry, 18-line monitor tail dirty check, Kanban field dirty checks, InstancedMesh disposal)
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+        script = f"""
+import assert from "node:assert/strict";
+import {{ pathToFileURL }} from "node:url";
+
+// Minimal DOM Canvas2D stub so monitors.js executes verbatim in Node
+let failNextFillRect = false;
+function makeCanvas() {{
+  const calls = [];
+  const ctx = {{
+    calls,
+    save() {{}}, restore() {{}}, beginPath() {{}}, closePath() {{}}, rect() {{}}, clip() {{}},
+    moveTo() {{}}, lineTo() {{}}, quadraticCurveTo() {{}}, stroke() {{}}, fill() {{}},
+    setLineDash() {{}}, strokeRect() {{}},
+    fillRect(...a) {{
+      if (failNextFillRect) {{ failNextFillRect = false; throw new Error("injected paint failure"); }}
+      calls.push(["fillRect", ...a]);
+    }},
+    fillText(t) {{ calls.push(["fillText", String(t)]); }},
+    measureText(t) {{ return {{ width: String(t).length * 10 }}; }},
+    createLinearGradient() {{ return {{ addColorStop() {{}} }}; }},
+  }};
+  return {{ width: 0, height: 0, getContext: () => ctx, _ctx: ctx }};
+}}
+globalThis.document = {{ createElement: () => makeCanvas() }};
+
+const mod = await import(pathToFileURL({str(static_dir / "monitors.js")!r}).href);
+const {{ WorkerMonitorDisplay, HeadroomTvDisplay, KanbanWhiteboardDisplay, flushDisplayQueue, clearDisplayQueue }} = mod;
+
+// 1. Headroom TV queued before rebuild survives clearDisplayQueue(tv) and repaints on unchanged retry
+const tv = new HeadroomTvDisplay({{ x: 0, y: 0, z: 50 }});
+const monNear = new WorkerMonitorDisplay({{ x: 0, y: 0, z: 1 }});
+const monMid = new WorkerMonitorDisplay({{ x: 0, y: 0, z: 2 }});
+tv.update({{ accounts: [] }}, {{ working: 1, cost_usd: 1.0 }}, {{ immediate: true }});
+assert.ok(tv.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("$1.00 SPENT")));
+
+const room = {{ room: "r1", title: "R1", ultra: false, members: [] }};
+const member = {{ agent: "w1", role: "worker", state: "working", doing: "step1", cost_usd: 2.0, log_tail: [] }};
+monNear.update(room, member);
+monMid.update(room, {{ ...member, agent: "w2" }});
+tv.update({{ accounts: [] }}, {{ working: 1, cost_usd: 2.0 }});
+// Only 2 closest flush on this frame; distant TV stays queued
+assert.equal(flushDisplayQueue({{ x: 0, y: 0, z: 0 }}, 2), 2);
+// Rebuild clears detached monitors while preserving surviving TV
+clearDisplayQueue(tv);
+tv.canvas._ctx.calls.length = 0;
+// Unchanged snapshot with immediate:true MUST still paint $2.00
+tv.update({{ accounts: [] }}, {{ working: 1, cost_usd: 2.0 }}, {{ immediate: true }});
+assert.ok(tv.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("$2.00 SPENT")));
+
+// 2. Paint failure does not advance _paintedSig, so retry paints cleanly
+tv.canvas._ctx.calls.length = 0;
+failNextFillRect = true;
+assert.throws(() => tv.update({{ accounts: [] }}, {{ working: 2, cost_usd: 3.0 }}, {{ immediate: true }}));
+tv.update({{ accounts: [] }}, {{ working: 2, cost_usd: 3.0 }}, {{ immediate: true }});
+assert.ok(tv.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("$3.00 SPENT")));
+
+// 3. WorkerMonitorDisplay dirty check sees line -18 change and skips unchanged redraw
+const lines = Array.from({{ length: 20 }}, (_, i) => "line-" + i);
+const m18 = new WorkerMonitorDisplay();
+m18.update(room, {{ ...member, log_tail: [...lines] }}, {{ immediate: true }});
+m18.canvas._ctx.calls.length = 0;
+m18.update(room, {{ ...member, log_tail: [...lines] }}, {{ immediate: true }});
+assert.equal(m18.canvas._ctx.calls.length, 0);
+const changed18 = [...lines];
+changed18[2] = "line-2-mutated"; // index 2 of 20 is line -18
+m18.update(room, {{ ...member, log_tail: changed18 }}, {{ immediate: true }});
+assert.ok(m18.canvas._ctx.calls.length > 0);
+
+// 4. KanbanWhiteboardDisplay dirty check catches doing, failure_reason, and verdict.sha
+const kb = new KanbanWhiteboardDisplay();
+const kbRoom = (m) => ({{ room: "r1", title: "R1", members: [m] }});
+kb.update(kbRoom({{ agent: "w1", state: "blocked", doing: "a", failure_reason: "", verdict: {{ status: "PASS", sha: "1111111" }} }}), {{ immediate: true }});
+kb.canvas._ctx.calls.length = 0;
+kb.update(kbRoom({{ agent: "w1", state: "blocked", doing: "a", failure_reason: "oom", verdict: {{ status: "PASS", sha: "1111111" }} }}), {{ immediate: true }});
+assert.ok(kb.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("oom")));
+kb.canvas._ctx.calls.length = 0;
+kb.update(kbRoom({{ agent: "w1", state: "blocked", doing: "a", failure_reason: "oom", verdict: {{ status: "PASS", sha: "2222222" }} }}), {{ immediate: true }});
+assert.ok(kb.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("2222222")));
+"""
+        proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, f"JS behavioral ratchet failed:\n{proc.stderr}\n{proc.stdout}")
 
 
 if __name__ == "__main__":

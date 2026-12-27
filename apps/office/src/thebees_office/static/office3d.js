@@ -1,7 +1,4 @@
-// High-FPS, Severance-grade Three.js 3D Office floor:
-// Procedural PBR + PMREM Studio IBL, InstancedMesh architecture/cubicles/chairs/props,
-// baked contact AO, volumetric glow halos, player-tracking 2048px soft shadows,
-// frame-budgeted display uploads, and zero per-frame allocations.
+// Walkable Three.js office floor with instanced architecture/chairs, PMREM studio IBL, and pooled particles.
 
 import * as THREE from "./vendor/three.module.min.js";
 import { OfficeWorkerRig, getSharedCharacterAssets } from "./characters.js";
@@ -58,7 +55,7 @@ function buildSharedPrimitives() {
   const pillarGeo = new THREE.CylinderGeometry(0.06, 0.18, 1.7, 10, 1, true);
   const diamondGeo = new THREE.OctahedronGeometry(0.16, 0);
 
-  // Sculpted 6-frond potted desk plant (replaces single icosahedron!)
+  // Sculpted 6-frond potted desk plant
   const leaf = new THREE.SphereGeometry(0.055, 7, 6);
   const entries = [];
   for (let i = 0; i < 6; i++) {
@@ -108,7 +105,7 @@ function buildSharedPrimitives() {
   const floorTreeGeo = mergeColoredGeometries(treeEntries);
   [planterPot, soil, trunk, figLeaf].forEach((g) => g.dispose());
 
-  // Sleek architect desk lamp (base + brass neck + angled shade = 1 instanced draw call for all 32 desks!)
+  // Architect desk lamp
   const lBase = new THREE.CylinderGeometry(0.068, 0.072, 0.016, 12);
   const lStem = new THREE.CylinderGeometry(0.008, 0.009, 0.34, 8);
   const lArm = new THREE.CylinderGeometry(0.007, 0.007, 0.18, 8);
@@ -212,7 +209,7 @@ export class OfficeScene {
       this.charAssets.phoneMat,
     ]);
 
-    // Balanced 3-light studio rig (richer Severance shadow contrast; replaces 16 forward PointLights!)
+    // Studio 3-light rig (hemisphere + player-tracking shadow sun + 1 active bay PointLight)
     this.hemiLight = new THREE.HemisphereLight("#e8f1ff", "#2e406e", 0.54);
     this.scene.add(this.hemiLight);
 
@@ -234,7 +231,6 @@ export class OfficeScene {
     this._lastShadowSnapX = 9999;
     this._lastShadowSnapZ = 9999;
 
-    // 1 single dynamic local accent light that tracks the player's current bay (replaces 16 PointLights!)
     this.bayAccentLight = new THREE.PointLight("#eef6ff", 0.72, 16, 1.45);
     this.bayAccentLight.position.set(0, CEILING_Y - 0.35, 0);
     this.scene.add(this.bayAccentLight);
@@ -567,8 +563,13 @@ export class OfficeScene {
   }
 
   _clearWorld() {
-    clearDisplayQueue();
+    // Keep persistent headroomTv queued across floor rebuilds so pending updates are never dropped.
+    clearDisplayQueue(this.headroomTv);
     this.worldGroup.traverse((obj) => {
+      // Release per-instance GPU matrix/color buffers without touching shared geometry or materials.
+      if (obj.isInstancedMesh) {
+        obj.dispose();
+      }
       if (obj.geometry && !obj.isSprite && !obj.geometry.userData?.shared) {
         obj.geometry.dispose();
       }
@@ -786,27 +787,24 @@ export class OfficeScene {
     this._lowerBodyMesh = instanced.get("lowerBody") || null;
     this._bankerBoxMesh = instanced.get("bankerBox") || null;
 
-    // Bind instanced chair + lower-body hooks onto each OfficeWorkerRig
     const swivelDirty = () => { this._chairSwivelNeedsUpload = true; };
     const lowerDirty = () => { this._lowerBodyNeedsUpload = true; };
     const bankerDirty = () => { this._bankerBoxNeedsUpload = true; };
     for (const entry of pendingRigs) {
-      const hook = (this._chairSwivelMesh && this._bankerBoxMesh)
-        ? {
-            swivelMesh: this._chairSwivelMesh,
-            lowerMesh: this._lowerBodyMesh,
-            bankerMesh: this._bankerBoxMesh,
-            index: entry.chairIdx,
-            worldX: entry.chairWorldX,
-            worldZ: entry.chairWorldZ,
-            boxWorldX: entry.boxWorldX,
-            boxWorldZ: entry.boxWorldZ,
-            rotY: entry.rotY,
-            swivelDirty,
-            lowerDirty,
-            bankerDirty,
-          }
-        : null;
+      const hook = {
+        swivelMesh: this._chairSwivelMesh,
+        lowerMesh: this._lowerBodyMesh,
+        bankerMesh: this._bankerBoxMesh,
+        index: entry.chairIdx,
+        worldX: entry.chairWorldX,
+        worldZ: entry.chairWorldZ,
+        boxWorldX: entry.boxWorldX,
+        boxWorldZ: entry.boxWorldZ,
+        rotY: entry.rotY,
+        swivelDirty,
+        lowerDirty,
+        bankerDirty,
+      };
       const rig = new OfficeWorkerRig(entry.member, hook);
       rig.root.position.set(-0.08, 0, 0.52);
       entry.group.add(rig.root);
@@ -1175,10 +1173,8 @@ export class OfficeScene {
     const cos = Math.cos(rotY);
     const sin = Math.sin(rotY);
 
-    // 1. Batched cubicle shell (dividers, trim, oak desktop, steel legs, nameplate housing & posts, contact shadow)
     this._addCubicleShell(batch, x, z, rotY);
 
-    // 2. Atlas-packed front/back worker nameplate (0 extra draw calls!)
     const modelTag = member.appearance?.model_label || "";
     const subLabel = [modelTag, member.track || member.lens || member.role].filter(Boolean).join(" · ");
     const plateOpts = {
@@ -1192,7 +1188,6 @@ export class OfficeScene {
     this._addSign(signAtlas, member.agent, plateOpts, 0.82, 0.19, x + (-0.504) * sin, partH + 0.20, z + (-0.504) * cos, rotY);
     this._addSign(signAtlas, member.agent, plateOpts, 0.82, 0.19, x + (-0.536) * sin, partH + 0.20, z + (-0.536) * cos, rotY + Math.PI);
 
-    // 3. Batched desk peripherals & props (100% instanced across all 32 workers!)
     this._addLocalBox(batch, "deskMat", x, z, rotY, -0.08, 0.771, 0.05, 0.84, 0.008, 0.36, this.mats.deskMat);
     this._addLocalBox(batch, "keyboard", x, z, rotY, -0.14, 0.783, 0.08, 0.42, 0.016, 0.14, this.mats.keyboard);
     this._addLocalBox(batch, "keyboard", x, z, rotY, 0.20, 0.783, 0.09, 0.058, 0.018, 0.095, this.mats.keyboard);
@@ -1229,14 +1224,12 @@ export class OfficeScene {
       );
     }
 
-    // 4. Live Monitor Display (glass-lit emissive StandardMaterial)
     const monWorldX = x + (-0.08) * cos + (-0.262) * sin;
     const monWorldZ = z - (-0.08) * sin + (-0.262) * cos;
     const monitor = new WorkerMonitorDisplay(new THREE.Vector3(monWorldX, 1.10, monWorldZ));
     monitor.update(room, member, { immediate: true });
     this._addStaticPlane(0.85, 0.52, monWorldX, 1.10, monWorldZ, rotY, makeScreenMaterial(monitor.texture));
 
-    // 5. Instanced ergonomic office chair base + swivel top + lower body + banker box (4 global InstancedMeshes total!)
     const chairWorldX = x + (-0.08) * cos + 0.52 * sin;
     const chairWorldZ = z - (-0.08) * sin + 0.52 * cos;
     const boxWorldX = x + (-0.30) * cos + (-0.16) * sin;
@@ -1247,7 +1240,6 @@ export class OfficeScene {
     batch.addTRS("lowerBody", this.charAssets.lowerBodyGeo, this.charAssets.bodyMat, chairWorldX, 0, chairWorldZ, 0, rotY, 0, isRetired ? 0 : 1, isRetired ? 0 : 1, isRetired ? 0 : 1);
     batch.addTRS("bankerBox", this.charAssets.bankerBoxGeo, this.charAssets.bankerMat, boxWorldX, 0.76, boxWorldZ, 0, rotY, 0, isRetired ? 1 : 0, isRetired ? 1 : 0, isRetired ? 1 : 0);
 
-    // 6. Lightweight per-desk dynamic group (worker rig + blocked beacon/attention beam when visible)
     const group = new THREE.Group();
     group.position.set(x, 0, z);
     group.rotation.y = rotY;
@@ -1322,23 +1314,29 @@ export class OfficeScene {
   }
 
   _spawnStickyBurst(origin) {
+    const initParticle = (p) => {
+      if (!p.active) this._activeParticleCount++;
+      p.active = true;
+      p.pos.set(
+        origin.x + (Math.random() - 0.5) * 0.4,
+        origin.y + 0.2 + Math.random() * 0.2,
+        origin.z + (Math.random() - 0.5) * 0.4,
+      );
+      p.vel.set((Math.random() - 0.5) * 3.4, 1.8 + Math.random() * 2.2, (Math.random() - 0.5) * 3.4);
+      p.rot.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+      p.rotVel.set((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12);
+      p.life = 1.6 + Math.random() * 0.7;
+    };
     let spawned = 0;
     for (let i = 0; i < MAX_STICKY_PARTICLES && spawned < 14; i++) {
-      const p = this.particleState[i];
-      if (!p.active || spawned < 14) {
-        if (!p.active) this._activeParticleCount++;
-        p.active = true;
-        p.pos.set(
-          origin.x + (Math.random() - 0.5) * 0.4,
-          origin.y + 0.2 + Math.random() * 0.2,
-          origin.z + (Math.random() - 0.5) * 0.4,
-        );
-        p.vel.set((Math.random() - 0.5) * 3.4, 1.8 + Math.random() * 2.2, (Math.random() - 0.5) * 3.4);
-        p.rot.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
-        p.rotVel.set((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12);
-        p.life = 1.6 + Math.random() * 0.7;
+      if (!this.particleState[i].active) {
+        initParticle(this.particleState[i]);
         spawned++;
       }
+    }
+    for (let i = 0; i < MAX_STICKY_PARTICLES && spawned < 14; i++) {
+      initParticle(this.particleState[i]);
+      spawned++;
     }
     this.particlePool.visible = true;
   }
@@ -1651,6 +1649,8 @@ export class OfficeScene {
       if (this._bankerBoxNeedsUpload && this._bankerBoxMesh) {
         this._bankerBoxMesh.instanceMatrix.needsUpdate = true;
         this._bankerBoxNeedsUpload = false;
+        // Occupancy transition (active <-> retired) adds/removes worker shadow casters.
+        this.renderer.shadowMap.needsUpdate = true;
       }
 
       this.renderer.render(this.scene, this.camera);

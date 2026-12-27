@@ -1176,7 +1176,13 @@ function scheduleHudUpdate(snap) {
     _snapRafScheduled = false;
     const next = _pendingSnap;
     _pendingSnap = null;
-    if (next) updateHud(next);
+    if (next) {
+      try {
+        updateHud(next);
+      } catch {
+        // ignore malformed snapshot
+      }
+    }
   });
 }
 

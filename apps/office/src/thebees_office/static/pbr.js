@@ -1,7 +1,17 @@
-// Procedural PBR textures, Severance Studio IBL environment map, static BufferGeometry merging,
-// and InstancedMesh batching — zero external assets, crisp 120+ FPS WebGL2 rendering.
+// Procedural PBR textures, studio PMREM environment map, sign atlas, and instanced batching.
 
 import * as THREE from "./vendor/three.module.min.js";
+import { drawSign } from "./monitors.js";
+
+function makeCanvasTexture(canvas, { srgb = false, wrapS = THREE.RepeatWrapping, wrapT = THREE.RepeatWrapping, repeat = null, anisotropy = 1 } = {}) {
+  const tex = new THREE.CanvasTexture(canvas);
+  if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = wrapS;
+  tex.wrapT = wrapT;
+  if (repeat) tex.repeat.set(repeat[0], repeat[1]);
+  if (anisotropy > 1) tex.anisotropy = anisotropy;
+  return tex;
+}
 
 /**
  * Deterministic PRNG (Mulberry32) so procedural wood/carpet/fabric maps never shimmer across reloads.
@@ -75,7 +85,6 @@ export function createOfficeEnvironment(renderer) {
   envScene.add(warmBounce);
 
   const rt = pmrem.fromScene(envScene, 0.04);
-  // Dispose temporary envScene geometries & materials immediately
   envScene.traverse((o) => {
     if (o.geometry) o.geometry.dispose();
     if (o.material) o.material.dispose();
@@ -157,18 +166,10 @@ function buildCarpetMaps(maxAniso) {
     }
   }
 
-  const makeTex = (canvas, srgb) => {
-    const t = new THREE.CanvasTexture(canvas);
-    if (srgb) t.colorSpace = THREE.SRGBColorSpace;
-    t.wrapS = THREE.RepeatWrapping;
-    t.wrapT = THREE.RepeatWrapping;
-    t.anisotropy = maxAniso;
-    return t;
-  };
   return {
-    map: makeTex(colC, true),
-    bumpMap: makeTex(bumpC, false),
-    roughnessMap: makeTex(roughC, false),
+    map: makeCanvasTexture(colC, { srgb: true, anisotropy: maxAniso }),
+    bumpMap: makeCanvasTexture(bumpC, { anisotropy: maxAniso }),
+    roughnessMap: makeCanvasTexture(roughC, { anisotropy: maxAniso }),
   };
 }
 
@@ -232,18 +233,10 @@ function buildWallMaps(maxAniso) {
   bumpCtx.fillStyle = "#d0d0d0";
   bumpCtx.fillRect(0, S - 26, S, 26);
 
-  const map = new THREE.CanvasTexture(colC);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.wrapS = THREE.RepeatWrapping;
-  map.wrapT = THREE.ClampToEdgeWrapping;
-  map.anisotropy = maxAniso;
-
-  const bumpMap = new THREE.CanvasTexture(bumpC);
-  bumpMap.wrapS = THREE.RepeatWrapping;
-  bumpMap.wrapT = THREE.ClampToEdgeWrapping;
-  bumpMap.anisotropy = maxAniso;
-
-  return { map, bumpMap };
+  return {
+    map: makeCanvasTexture(colC, { srgb: true, wrapT: THREE.ClampToEdgeWrapping, anisotropy: maxAniso }),
+    bumpMap: makeCanvasTexture(bumpC, { wrapT: THREE.ClampToEdgeWrapping, anisotropy: maxAniso }),
+  };
 }
 
 /**
@@ -290,23 +283,12 @@ function buildCeilingMaps(maxAniso) {
     drawBar(x, 0, 5, S);
   }
 
-  const map = new THREE.CanvasTexture(colC);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.wrapS = THREE.RepeatWrapping;
-  map.wrapT = THREE.RepeatWrapping;
-  map.anisotropy = maxAniso;
-
-  const bumpMap = new THREE.CanvasTexture(bumpC);
-  bumpMap.wrapS = THREE.RepeatWrapping;
-  bumpMap.wrapT = THREE.RepeatWrapping;
-  bumpMap.anisotropy = maxAniso;
-
-  return { map, bumpMap };
+  return {
+    map: makeCanvasTexture(colC, { srgb: true, anisotropy: maxAniso }),
+    bumpMap: makeCanvasTexture(bumpC, { anisotropy: maxAniso }),
+  };
 }
 
-/**
- * Scandinavian white-oak desktop woodgrain (albedo + pore bump + satin roughness).
- */
 function buildOakMaps(maxAniso) {
   const S = 512;
   const colC = document.createElement("canvas");
@@ -353,23 +335,12 @@ function buildOakMaps(maxAniso) {
     bumpCtx.stroke();
   }
 
-  const map = new THREE.CanvasTexture(colC);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.wrapS = THREE.RepeatWrapping;
-  map.wrapT = THREE.RepeatWrapping;
-  map.anisotropy = maxAniso;
-
-  const bumpMap = new THREE.CanvasTexture(bumpC);
-  bumpMap.wrapS = THREE.RepeatWrapping;
-  bumpMap.wrapT = THREE.RepeatWrapping;
-  bumpMap.anisotropy = maxAniso;
-
-  return { map, bumpMap };
+  return {
+    map: makeCanvasTexture(colC, { srgb: true, anisotropy: maxAniso }),
+    bumpMap: makeCanvasTexture(bumpC, { anisotropy: maxAniso }),
+  };
 }
 
-/**
- * Acoustic heather-felt cubicle partition fabric texture (subtle woven textile depth).
- */
 function buildFeltMaps(maxAniso) {
   const S = 256;
   const colC = document.createElement("canvas");
@@ -402,20 +373,10 @@ function buildFeltMaps(maxAniso) {
     bumpCtx.fillRect(x, y, 2, 1);
   }
 
-  const map = new THREE.CanvasTexture(colC);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.wrapS = THREE.RepeatWrapping;
-  map.wrapT = THREE.RepeatWrapping;
-  map.repeat.set(3, 2);
-  map.anisotropy = maxAniso;
-
-  const bumpMap = new THREE.CanvasTexture(bumpC);
-  bumpMap.wrapS = THREE.RepeatWrapping;
-  bumpMap.wrapT = THREE.RepeatWrapping;
-  bumpMap.repeat.set(3, 2);
-  bumpMap.anisotropy = maxAniso;
-
-  return { map, bumpMap };
+  return {
+    map: makeCanvasTexture(colC, { srgb: true, repeat: [3, 2], anisotropy: maxAniso }),
+    bumpMap: makeCanvasTexture(bumpC, { repeat: [3, 2], anisotropy: maxAniso }),
+  };
 }
 
 /**
@@ -453,17 +414,10 @@ function buildGlassAlphaMap() {
   ctx.fillRect(0, 0, W, 6);
   ctx.fillRect(0, H - 6, W, 6);
 
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  return tex;
+  return makeCanvasTexture(c, { wrapT: THREE.ClampToEdgeWrapping });
 }
 
-/**
- * Soft baked contact-shadow AO decal texture (dark center, smooth falloff to transparent).
- * Grounds every cubicle, chair, desk, and cabinet with zero extra shadow casters!
- */
-export function createContactShadowTexture() {
+function createContactShadowTexture() {
   const S = 128;
   const c = document.createElement("canvas");
   c.width = c.height = S;
@@ -481,11 +435,7 @@ export function createContactShadowTexture() {
   return tex;
 }
 
-/**
- * Soft volumetric additive glow halo texture for recessed troffers, monitor bounce, and beacons.
- * Delivers lush bloom-like atmospheric lighting with native MSAA intact and zero post-pass cost.
- */
-export function createGlowTexture() {
+function createGlowTexture() {
   const S = 128;
   const c = document.createElement("canvas");
   c.width = c.height = S;
@@ -581,7 +531,7 @@ export function createPBRMaterials(renderer) {
       metalness: 0.72,
       envMapIntensity: 1.45,
     }),
-    // High-craft reflective architectural glass WITHOUT transmission double-render!
+    // Reflective glass without `transmission` (avoids Three.js's extra full-scene transmission render pass)
     glass: new THREE.MeshPhysicalMaterial({
       color: "#d4ecff",
       transparent: true,
@@ -665,15 +615,7 @@ export function createPBRMaterials(renderer) {
       metalness: 0.02,
       envMapIntensity: 0.5,
     }),
-    foliage: new THREE.MeshStandardMaterial({
-      color: "#2b7a52",
-      roughness: 0.56,
-      metalness: 0.02,
-      envMapIntensity: 0.75,
-    }),
-    // Instanced vertex/instance-colored emissive LED strip (1 draw call for all 32 PC towers!)
     pcLed: new THREE.MeshBasicMaterial({ color: "#ffffff" }),
-    // Instanced colored sticky notes on cubicle dividers (1 draw call for all 96 sticky notes!)
     stickyNote: new THREE.MeshStandardMaterial({
       color: "#ffffff",
       roughness: 0.82,
@@ -704,28 +646,11 @@ export function createPBRMaterials(renderer) {
       polygonOffset: true,
       polygonOffsetFactor: -1,
     }),
-    lampShade: new THREE.MeshStandardMaterial({
-      color: "#1e2736",
-      roughness: 0.30,
-      metalness: 0.72,
-      envMapIntensity: 1.4,
-    }),
-    lampBrass: new THREE.MeshStandardMaterial({
-      color: "#d4a853",
-      roughness: 0.26,
-      metalness: 0.86,
-      envMapIntensity: 1.6,
-    }),
   };
 
   return { mats, textures, carpetMaps, ceilMaps, maxAniso };
 }
 
-/**
- * Dynamic shelf-packed 2048x1024 SignAtlas: draws ALL static hallway banners, bay numbers,
- * worker nameplates, open-seat plates, and archive plaques into ONE CanvasTexture and builds
- * ONE merged BufferGeometry mesh — collapsing ~90 draw calls & ~50 textures into 1 draw call!
- */
 export class SignAtlas {
   constructor(maxAniso = 8) {
     this.width = 2048;
@@ -776,45 +701,7 @@ export class SignAtlas {
     const rect = this._alloc(width, height);
     if (!rect) return null;
     const { x, y, w, h } = rect;
-    const ctx = this.ctx;
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(x, y, w, h);
-    ctx.clip();
-
-    ctx.fillStyle = bg;
-    ctx.fillRect(x, y, w, h);
-
-    if (accent) {
-      ctx.fillStyle = accent;
-      ctx.fillRect(x, y, Math.max(8, Math.round(w * 0.025)), h);
-    }
-
-    ctx.strokeStyle = "rgba(255,255,255,0.16)";
-    ctx.lineWidth = 2;
-    ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
-
-    const label = text && text.length > 34 ? `${text.slice(0, 33)}…` : (text || "");
-    ctx.fillStyle = fg;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    let mainSize = subtext ? Math.round(h * 0.37) : Math.round(h * 0.45);
-    ctx.font = `700 ${mainSize}px "SF Pro Display", "Inter", system-ui, sans-serif`;
-    const maxTextW = w - 28;
-    while (mainSize > 12 && ctx.measureText(label).width > maxTextW) {
-      mainSize -= 1;
-      ctx.font = `700 ${mainSize}px "SF Pro Display", "Inter", system-ui, sans-serif`;
-    }
-    ctx.fillText(label, x + w / 2, y + (subtext ? h * 0.39 : h * 0.52));
-
-    if (subtext) {
-      const sub = subtext.length > 40 ? `${subtext.slice(0, 39)}…` : subtext;
-      ctx.fillStyle = "rgba(210, 224, 245, 0.80)";
-      ctx.font = `500 ${Math.max(10, Math.round(h * 0.21))}px "SF Mono", ui-monospace, monospace`;
-      ctx.fillText(sub, x + w / 2, y + h * 0.74);
-    }
-    ctx.restore();
+    drawSign(this.ctx, x, y, w, h, text, { bg, fg, accent, subtext });
 
     const uv = {
       u0: x / this.width,
@@ -984,12 +871,7 @@ export class InstancedBatchBuilder {
   }
 
   addBox(key, unitBoxGeo, material, w, h, d, x, y, z, rotY = 0, opts = {}) {
-    this._pos.set(x, y, z);
-    this._euler.set(opts.rotX || 0, rotY, opts.rotZ || 0, "YXZ");
-    this._quat.setFromEuler(this._euler);
-    this._scale.set(w, h, d);
-    this._mat.compose(this._pos, this._quat, this._scale);
-    return this.add(key, unitBoxGeo, material, this._mat, opts);
+    return this.addTRS(key, unitBoxGeo, material, x, y, z, opts.rotX || 0, rotY, opts.rotZ || 0, w, h, d, opts);
   }
 
   addTRS(key, geometry, material, x, y, z, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1, opts = {}) {
