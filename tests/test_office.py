@@ -815,6 +815,70 @@ assert.ok(kb.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes(
 kb.canvas._ctx.calls.length = 0;
 kb.update(kbRoom({{ agent: "w1", state: "blocked", doing: "a", failure_reason: "oom", verdict: {{ status: "PASS", sha: "2222222" }} }}), {{ immediate: true }});
 assert.ok(kb.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("2222222")));
+
+// 5. Real OfficeScene.prototype.start() frame loop drains queued displays, and _clearWorld() disposes InstancedMesh buffers
+const THREE = await import(pathToFileURL({str(static_dir / "vendor" / "three.module.min.js")!r}).href);
+const {{ OfficeScene }} = await import(pathToFileURL({str(static_dir / "office3d.js")!r}).href);
+
+// 5a. Exercise real OfficeScene.prototype._clearWorld() with a real THREE.InstancedMesh + shared geometry/material
+const sharedGeo = new THREE.BoxGeometry(1, 1, 1);
+sharedGeo.userData.shared = true;
+const sharedMat = new THREE.MeshBasicMaterial();
+sharedMat.userData.shared = true;
+const im = new THREE.InstancedMesh(sharedGeo, sharedMat, 2);
+let imDisposed = 0, geoDisposed = 0, matDisposed = 0;
+im.addEventListener("dispose", () => {{ imDisposed++; }});
+sharedGeo.addEventListener("dispose", () => {{ geoDisposed++; }});
+sharedMat.addEventListener("dispose", () => {{ matDisposed++; }});
+const wg = new THREE.Group();
+wg.add(im);
+const fakeClearScene = {{
+  worldGroup: wg,
+  headroomTv: tv,
+  _pbrTextures: new Set(),
+  sharedMats: new Set([sharedMat]),
+  colliders: [], desks: new Map(), bays: new Map(), interactables: [], bayTeleports: [],
+}};
+OfficeScene.prototype._clearWorld.call(fakeClearScene);
+assert.equal(imDisposed, 1, "_clearWorld must call dispose() on removed InstancedMesh");
+assert.equal(geoDisposed, 0, "_clearWorld must not dispose shared geometry");
+assert.equal(matDisposed, 0, "_clearWorld must not dispose shared material");
+
+// 5b. Exercise real OfficeScene.prototype.start() tick callback to prove the frame loop drains queued displays
+let scheduledTick = null;
+globalThis.requestAnimationFrame = (fn) => {{ scheduledTick = fn; return 1; }};
+const tvLoop = new HeadroomTvDisplay({{ x: 0, y: 0, z: 4 }});
+tvLoop.update({{ accounts: [] }}, {{ working: 1, cost_usd: 1.0 }}, {{ immediate: true }});
+tvLoop.canvas._ctx.calls.length = 0;
+tvLoop.update({{ accounts: [] }}, {{ working: 1, cost_usd: 2.0 }}); // queued (not immediate)
+assert.equal(tvLoop.canvas._ctx.calls.length, 0);
+
+const fakeLoopScene = {{
+  _running: true,
+  _clock: {{ getDelta: () => 0.016, elapsedTime: 1.0 }},
+  playerPos: new THREE.Vector3(0, 1.62, 0),
+  desks: new Map(),
+  _beaconMat: {{ emissiveIntensity: 1 }},
+  _attentionBeamMat: {{ opacity: 0.3 }},
+  _chairSwivelNeedsUpload: false,
+  _lowerBodyNeedsUpload: false,
+  _bankerBoxNeedsUpload: false,
+  scene: {{}},
+  camera: {{}},
+  renderer: {{ render() {{}}, shadowMap: {{ needsUpdate: false }} }},
+  _updateMovement() {{}},
+  _updateFirstPersonHands() {{}},
+  _updateTargetPrompt() {{}},
+  _updateParticles() {{}},
+  _updateBayAccentLight() {{}},
+}};
+OfficeScene.prototype.start.call(fakeLoopScene);
+assert.ok(typeof scheduledTick === "function");
+fakeLoopScene._running = false;
+assert.ok(
+  tvLoop.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("$2.00 SPENT")),
+  "OfficeScene.start() frame loop must drain queued HeadroomTvDisplay updates",
+);
 """
         proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=20)
         self.assertEqual(proc.returncode, 0, f"JS behavioral ratchet failed:\n{proc.stderr}\n{proc.stdout}")
