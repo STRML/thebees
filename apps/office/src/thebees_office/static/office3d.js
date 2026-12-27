@@ -124,17 +124,17 @@ function buildSharedPrimitives() {
 }
 
 function makeScreenMaterial(map) {
-  // Nano-texture anti-glare OLED display glass: dark glass body prevents ambient gray washout,
-  // emissiveMap drives crisp screen contrast, and satin roughness diffuses glare softly.
+  // Anti-glare OLED display glass: dark glass body prevents ambient gray washout,
+  // emissiveMap drives pure screen contrast, and matte roughness prevents PointLight hotspots.
   return new THREE.MeshStandardMaterial({
     color: "#060910",
     map,
     emissiveMap: map,
     emissive: new THREE.Color("#ffffff"),
     emissiveIntensity: 1.06,
-    roughness: 0.24,
-    metalness: 0.06,
-    envMapIntensity: 0.55,
+    roughness: 0.36,
+    metalness: 0.02,
+    envMapIntensity: 0.32,
   });
 }
 
@@ -154,8 +154,8 @@ export class OfficeScene {
     this.callbacks = callbacks;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color("#cfd9e8");
-    this.scene.fog = new THREE.Fog("#cfd9e8", 34, 88);
+    this.scene.background = new THREE.Color("#b8c5d9");
+    this.scene.fog = new THREE.Fog("#b8c5d9", 36, 92);
 
     this.camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.08, 100);
     this.camera.rotation.order = "YXZ";
@@ -169,7 +169,7 @@ export class OfficeScene {
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
     this.renderer.toneMapping = THREE.AgXToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.05;
 
     // Studio Severance HDRI environment map (gives glass, mullions, chrome & monitors physical reflections!)
     this.envRT = createOfficeEnvironment(this.renderer);
@@ -209,12 +209,13 @@ export class OfficeScene {
       this.charAssets.phoneMat,
     ]);
 
-    // Studio 3-light rig (hemisphere + player-tracking shadow sun + 1 active bay PointLight)
-    this.hemiLight = new THREE.HemisphereLight("#e8f1ff", "#2e406e", 0.54);
+    // Physical multi-shadow architectural lighting rig:
+    // low ambient bounce + directional skylight + 2 shadowed overhead troffer SpotLights + 1 GI bounce PointLight
+    this.hemiLight = new THREE.HemisphereLight("#d8e6ff", "#14203d", 0.24);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight("#fffaf0", 1.42);
-    this.sunLight.position.set(9, 14, 7);
+    this.sunLight = new THREE.DirectionalLight("#f7faff", 1.12);
+    this.sunLight.position.set(11, 13, 9);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
     this.sunLight.shadow.camera.left = -15;
@@ -223,17 +224,48 @@ export class OfficeScene {
     this.sunLight.shadow.camera.bottom = -15;
     this.sunLight.shadow.camera.near = 1;
     this.sunLight.shadow.camera.far = 42;
-    this.sunLight.shadow.bias = -0.0005;
-    this.sunLight.shadow.normalBias = 0.025;
-    this.sunLight.shadow.radius = 2.4;
+    this.sunLight.shadow.bias = -0.0003;
+    this.sunLight.shadow.normalBias = 0.022;
+    this.sunLight.shadow.radius = 3.0;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
     this._lastShadowSnapX = 9999;
     this._lastShadowSnapZ = 9999;
 
-    this.bayAccentLight = new THREE.PointLight("#eef6ff", 0.72, 16, 1.45);
-    this.bayAccentLight.position.set(0, CEILING_Y - 0.35, 0);
+    // Overhead shadow-casting SpotLight snapped to nearest hallway ceiling troffer
+    this.hallSpot = new THREE.SpotLight("#edf5ff", 28, 18, 1.04, 0.72, 1.72);
+    this.hallSpot.position.set(0, CEILING_Y - 0.14, 0);
+    this.hallSpot.castShadow = true;
+    this.hallSpot.shadow.mapSize.set(1024, 1024);
+    this.hallSpot.shadow.camera.near = 0.25;
+    this.hallSpot.shadow.camera.far = 16;
+    this.hallSpot.shadow.bias = -0.0004;
+    this.hallSpot.shadow.normalBias = 0.02;
+    this.hallSpot.shadow.radius = 3.2;
+    this.scene.add(this.hallSpot);
+    this.scene.add(this.hallSpot.target);
+
+    // Overhead shadow-casting SpotLight snapped to nearest bay / lounge ceiling troffer
+    this.baySpot = new THREE.SpotLight("#f2f7ff", 28, 19, 1.08, 0.72, 1.68);
+    this.baySpot.position.set(-5, CEILING_Y - 0.14, -5);
+    this.baySpot.castShadow = true;
+    this.baySpot.shadow.mapSize.set(1024, 1024);
+    this.baySpot.shadow.camera.near = 0.25;
+    this.baySpot.shadow.camera.far = 17;
+    this.baySpot.shadow.bias = -0.0004;
+    this.baySpot.shadow.normalBias = 0.02;
+    this.baySpot.shadow.radius = 3.2;
+    this.scene.add(this.baySpot);
+    this.scene.add(this.baySpot.target);
+
+    this.bayAccentLight = new THREE.PointLight("#dcebff", 2.2, 15, 1.75);
+    this.bayAccentLight.position.set(0, 2.7, 0);
     this.scene.add(this.bayAccentLight);
+
+    this._hallTroffers = [];
+    this._bayTroffers = [];
+    this._activeHallTrofferIdx = -1;
+    this._activeBayTrofferIdx = -1;
 
     this.worldGroup = new THREE.Group();
     this.scene.add(this.worldGroup);
@@ -519,13 +551,18 @@ export class OfficeScene {
     });
   }
 
-  _addStaticBox(batch, key, w, h, d, x, y, z, material, { collide = false, shadow = false, rotY = 0, color = null } = {}) {
+  _addStaticBox(batch, key, w, h, d, x, y, z, material, { collide = false, shadow = true, rotY = 0, color = null } = {}) {
     batch.addBox(key, this.geos.unitBox, material, w, h, d, x, y, z, rotY, {
       color,
       castShadow: shadow,
-      receiveShadow: shadow,
+      receiveShadow: true,
     });
     if (collide) this._addCollider(x, z, w, d);
+  }
+
+  _addCreviceAO(batch, x, z, length, width, rotY) {
+    // Strip lies flat on floor at y=0.007; local -Z edge touches wall (dark), +Z fades into carpet
+    batch.addTRS("creviceAO", this.geos.unitPlane, this.mats.creviceAO, x, 0.007, z, -Math.PI / 2, rotY, 0, length, width, 1);
   }
 
   _addLocalBox(batch, key, cx, cz, rotY, lx, ly, lz, w, h, d, material, opts = {}) {
@@ -596,6 +633,10 @@ export class OfficeScene {
     this._chairSwivelMesh = null;
     this._lowerBodyMesh = null;
     this._bankerBoxMesh = null;
+    this._hallTroffers = [];
+    this._bayTroffers = [];
+    this._activeHallTrofferIdx = -1;
+    this._activeBayTrofferIdx = -1;
     this._minimapWorkers = [];
     this._minimapBays = [];
   }
@@ -709,10 +750,10 @@ export class OfficeScene {
     const repX = floorW / 1.6;
     const repZ = (totalLen + 2) / 1.6;
     this._carpetMaps.map.repeat.set(repX, repZ);
-    this._carpetMaps.bumpMap.repeat.set(repX, repZ);
+    this._carpetMaps.normalMap.repeat.set(repX, repZ);
     this._carpetMaps.roughnessMap.repeat.set(repX, repZ);
     this._ceilMaps.map.repeat.set(floorW / 2.4, (totalLen + 2) / 2.4);
-    this._ceilMaps.bumpMap.repeat.set(floorW / 2.4, (totalLen + 2) / 2.4);
+    this._ceilMaps.normalMap.repeat.set(floorW / 2.4, (totalLen + 2) / 2.4);
 
     // Continuous refined carpet floor
     const floor = new THREE.Mesh(this.geos.unitPlane, this.mats.carpet);
@@ -733,9 +774,9 @@ export class OfficeScene {
     ceiling.updateMatrix();
     this.worldGroup.add(ceiling);
 
-    // Recessed architectural hallway light troffers (frame + diffuser + soft volumetric glow halo!)
+    // Recessed architectural hallway light troffers (frame + diffuser + glow halo + subtle volumetric shaft)
     for (let z = southZ - 2; z > northZ + 1.5; z -= 4.2) {
-      this._addTroffer(batch, 0, z, 2.55, 1.22, false);
+      this._addTroffer(batch, 0, z, 2.55, 1.22, false, "hall");
     }
 
     // Build South Kitchenette & Headroom Lounge
@@ -770,10 +811,12 @@ export class OfficeScene {
       }
     }
 
-    // Short corridor walls connecting bays to kitchenette/archive ends
+    // Short corridor walls connecting bays to kitchenette/archive ends + floor baseboard crevice AO
     for (const side of [-1, 1]) {
       this._addStaticBox(batch, "wall", 0.24, CEILING_Y, 3.0, side * HALL_HALF_W, CEILING_Y / 2, 0.4, this.mats.wall, { collide: true });
       this._addStaticBox(batch, "wall", 0.24, CEILING_Y, 3.4, side * HALL_HALF_W, CEILING_Y / 2, northZ + 1.7, this.mats.wall, { collide: true });
+      this._addCreviceAO(batch, side * (HALL_HALF_W - 0.36), 0.4, 3.0, 0.48, side === -1 ? Math.PI / 2 : -Math.PI / 2);
+      this._addCreviceAO(batch, side * (HALL_HALF_W - 0.36), northZ + 1.7, 3.4, 0.48, side === -1 ? Math.PI / 2 : -Math.PI / 2);
     }
 
     // Flush ALL batched static architecture, cubicles, desks, props, chairs, lower bodies, LEDs, and AO decals!
@@ -838,7 +881,12 @@ export class OfficeScene {
     }
   }
 
-  _addTroffer(batch, x, z, w, d, ultra) {
+  _addTroffer(batch, x, z, w, d, ultra, zone = "bay") {
+    if (zone === "hall") {
+      this._hallTroffers.push({ x, z, ultra: false, warm: false });
+    } else {
+      this._bayTroffers.push({ x, z, ultra: Boolean(ultra), warm: zone === "lounge" });
+    }
     // Brushed aluminum recessed bezel frame
     batch.addBox("trofferFrame", this.geos.unitBox, this.mats.trofferFrame, w + 0.14, 0.045, d + 0.14, x, CEILING_Y - 0.012, z, 0);
     // Luminous diffuser panel
@@ -850,7 +898,7 @@ export class OfficeScene {
       Math.PI / 2, 0, 0,
       w, d, 1,
     );
-    // Soft additive volumetric ceiling glow halo (bloom feel with native MSAA!)
+    // Soft additive volumetric ceiling glow halo
     batch.addTRS(
       "trofferGlow",
       this.geos.unitPlane,
@@ -858,18 +906,23 @@ export class OfficeScene {
       x, CEILING_Y - 0.05, z,
       Math.PI / 2, 0, 0,
       w * 2.1, d * 2.1, 1,
-      { color: ultra ? "#fb923c" : "#dceeff" },
+      { color: ultra ? "#fb923c" : zone === "lounge" ? "#ffebd2" : "#dceeff" },
     );
-    // Soft architectural floor light pool directly below each troffer (creates Severance corridor rhythm!)
+    // Soft architectural floor light pool directly below each troffer
     batch.addTRS(
       "floorLightPool",
       this.geos.unitPlane,
       this.mats.floorLightPool,
       x, 0.009, z,
       -Math.PI / 2, 0, 0,
-      w * 2.2, d * 2.4, 1,
-      { color: ultra ? "#fdba74" : "#cfe4ff" },
+      w * 2.3, d * 2.5, 1,
+      { color: ultra ? "#fdba74" : zone === "lounge" ? "#ffe9c8" : "#cfe4ff" },
     );
+    // Whisper-soft crossed volumetric air-scatter light cones beneath recessed troffers
+    const shaftColor = ultra ? "#fb923c" : zone === "lounge" ? "#ffe4be" : "#cfe5ff";
+    const shaftH = 2.65;
+    batch.addTRS("lightShaft", this.geos.unitPlane, this.mats.lightShaft, x, CEILING_Y - shaftH / 2 - 0.04, z, 0, 0, 0, w * 1.45, shaftH, 1, { color: shaftColor });
+    batch.addTRS("lightShaft", this.geos.unitPlane, this.mats.lightShaft, x, CEILING_Y - shaftH / 2 - 0.04, z, 0, Math.PI / 2, 0, d * 1.65, shaftH, 1, { color: shaftColor });
   }
 
   _buildKitchenette(batch, signAtlas, southZ) {
@@ -893,6 +946,8 @@ export class OfficeScene {
     this.headroomTv.worldPos = new THREE.Vector3(-1.2, 1.85, southZ - 0.28);
     this._addStaticPlane(4.18, 2.08, -1.2, 1.85, southZ - 0.28, Math.PI, makeScreenMaterial(this.headroomTv.texture));
     this._addStaticBox(batch, "blackMetal", 4.4, 2.25, 0.14, -1.2, 1.85, southZ - 0.2, this.mats.blackMetal);
+    // Wall-mount architectural drop shadow behind the Break Room Headroom TV
+    batch.addTRS("contactShadow", this.geos.unitPlane, this.mats.contactShadow, -1.2, 1.80, southZ - 0.135, 0, Math.PI, 0, 5.1, 2.75, 1);
 
     this.interactables.push({
       type: "headroom",
@@ -907,6 +962,9 @@ export class OfficeScene {
     this._addStaticBox(batch, "cabinet", 3.0, 0.92, 0.85, 3.6, 0.46, southZ - 0.65, this.mats.cabinet, { collide: true, shadow: true });
     this._addStaticBox(batch, "counter", 3.08, 0.06, 0.92, 3.6, 0.95, southZ - 0.65, this.mats.counter);
     this._addStaticBox(batch, "cabinet", 2.9, 0.8, 0.42, 3.6, 2.45, southZ - 0.35, this.mats.cabinet);
+    // Under-cabinet backsplash AO shadow strip + warm under-cabinet counter wash
+    batch.addTRS("creviceAO", this.geos.unitPlane, this.mats.creviceAO, 3.6, 1.82, southZ - 0.135, 0, Math.PI, 0, 3.05, 0.46, 1);
+    batch.addTRS("lampPool", this.geos.unitPlane, this.mats.lampPool, 3.6, 0.985, southZ - 0.60, -Math.PI / 2, 0, 0, 2.8, 0.85, 1, { color: "#ffe7c2" });
     for (const hx of [2.6, 3.3, 4.0, 4.7]) {
       this._addStaticBox(batch, "brushedSteel", 0.22, 0.02, 0.03, hx, 0.78, southZ - 1.09, this.mats.brushedSteel);
       this._addStaticBox(batch, "brushedSteel", 0.02, 0.18, 0.03, hx, 2.18, southZ - 0.58, this.mats.brushedSteel);
@@ -941,8 +999,12 @@ export class OfficeScene {
       data: {},
     });
 
+    this._addCreviceAO(batch, 0, southZ - 0.36, loungeHalfW * 2, 0.50, Math.PI);
+    this._addCreviceAO(batch, -loungeHalfW + 0.36, (southZ + 1.9) / 2, southZ - 1.9, 0.50, Math.PI / 2);
+    this._addCreviceAO(batch, loungeHalfW - 0.36, (southZ + 1.9) / 2, southZ - 1.9, 0.50, -Math.PI / 2);
+
     for (const lx of [-2.4, 2.4]) {
-      this._addTroffer(batch, lx, southZ - 2.6, 2.15, 1.22, false);
+      this._addTroffer(batch, lx, southZ - 2.6, 2.15, 1.22, false, "lounge");
     }
   }
 
@@ -989,16 +1051,20 @@ export class OfficeScene {
       yaw: side === -1 ? Math.PI / 2 : -Math.PI / 2,
     });
 
-    // Bay perimeter walls
+    // Bay perimeter walls + baseboard crevice AO strips
     this._addStaticBox(batch, "wall", 0.26, CEILING_Y, BAY_SPAN + 0.25, outerX, CEILING_Y / 2, centerZ, this.mats.wall, { collide: true });
     this._addStaticBox(batch, "wall", BAY_DEPTH, CEILING_Y, 0.24, midX, CEILING_Y / 2, minZ, this.mats.wall, { collide: true });
     this._addStaticBox(batch, "wall", BAY_DEPTH, CEILING_Y, 0.24, midX, CEILING_Y / 2, maxZ, this.mats.wall, { collide: true });
+    this._addCreviceAO(batch, outerX - side * 0.38, centerZ, BAY_SPAN, 0.52, side === -1 ? Math.PI / 2 : -Math.PI / 2);
+    this._addCreviceAO(batch, midX, minZ + 0.36, BAY_DEPTH, 0.48, 0);
+    this._addCreviceAO(batch, midX, maxZ - 0.36, BAY_DEPTH, 0.48, Math.PI);
 
     // Front glass partition wall facing hallway with etched privacy stripe & dark anodized mullions
     const glassSideLen = (BAY_SPAN / 2) - DOOR_HALF_W;
     for (const zDir of [-1, 1]) {
       const segZ = centerZ + zDir * (DOOR_HALF_W + glassSideLen / 2);
       this._addStaticBox(batch, "wall", 0.18, 0.96, glassSideLen, innerX, 0.48, segZ, this.mats.wall, { collide: true });
+      this._addCreviceAO(batch, innerX - side * 0.34, segZ, glassSideLen, 0.46, side === -1 ? -Math.PI / 2 : Math.PI / 2);
       batch.addBox("glass", this.geos.unitBox, this.mats.glass, 0.032, 1.54, glassSideLen - 0.1, innerX, 1.75, segZ, 0);
       this._addStaticBox(batch, "mullion", 0.12, 0.075, glassSideLen, innerX, 0.98, segZ, this.mats.mullion);
       this._addStaticBox(batch, "mullion", 0.12, 0.075, glassSideLen, innerX, 2.52, segZ, this.mats.mullion);
@@ -1033,7 +1099,7 @@ export class OfficeScene {
     // Recessed architectural ceiling light troffers (molten orange in ultra mode!)
     for (const dx of [3.0, 7.0]) {
       for (const dz of [-2.2, 2.2]) {
-        this._addTroffer(batch, innerX + side * dx, centerZ + dz, 2.05, 1.20, Boolean(room.ultra));
+        this._addTroffer(batch, innerX + side * dx, centerZ + dz, 2.05, 1.20, Boolean(room.ultra), "bay");
       }
     }
 
@@ -1042,6 +1108,7 @@ export class OfficeScene {
     const showcase = new BayShowcaseDisplay(new THREE.Vector3(screenX, 1.72, centerZ));
     showcase.update(room, { immediate: true });
     this._addStaticBox(batch, "blackMetal", 0.14, 2.45, 4.9, screenX, 1.72, centerZ, this.mats.blackMetal);
+    batch.addTRS("contactShadow", this.geos.unitPlane, this.mats.contactShadow, outerX - side * 0.14, 1.68, centerZ, 0, side === -1 ? Math.PI / 2 : -Math.PI / 2, 0, 5.6, 2.95, 1);
     this._addStaticPlane(4.65, 2.26, screenX - side * 0.08, 1.72, centerZ, side === -1 ? Math.PI / 2 : -Math.PI / 2, makeScreenMaterial(showcase.texture));
 
     // Glossy Dry-Erase Kanban Whiteboard mounted on inner glass-side wall
@@ -1106,31 +1173,31 @@ export class OfficeScene {
     const partH = 1.38;
     const partW = 1.76;
     const partD = 1.05;
-    // Heather acoustic felt dividers + brushed aluminum top trim caps
-    this._addLocalBox(batch, "divider", x, z, rotY, 0, partH / 2, -0.52, partW, partH, 0.07, this.mats.divider);
-    this._addLocalBox(batch, "dividerTrim", x, z, rotY, 0, partH + 0.01, -0.52, partW + 0.02, 0.04, 0.085, this.mats.dividerTrim);
+    // Heather acoustic felt dividers + brushed aluminum top trim caps (cast & receive real shadows!)
+    this._addLocalBox(batch, "divider", x, z, rotY, 0, partH / 2, -0.52, partW, partH, 0.07, this.mats.divider, { castShadow: true, receiveShadow: true });
+    this._addLocalBox(batch, "dividerTrim", x, z, rotY, 0, partH + 0.01, -0.52, partW + 0.02, 0.04, 0.085, this.mats.dividerTrim, { castShadow: true, receiveShadow: true });
     for (const s of [-1, 1]) {
-      this._addLocalBox(batch, "divider", x, z, rotY, s * (partW / 2 - 0.03), partH / 2, -0.52 + partD / 2, 0.07, partH, partD, this.mats.divider);
-      this._addLocalBox(batch, "dividerTrim", x, z, rotY, s * (partW / 2 - 0.03), partH + 0.01, -0.52 + partD / 2, 0.085, 0.04, partD + 0.02, this.mats.dividerTrim);
+      this._addLocalBox(batch, "divider", x, z, rotY, s * (partW / 2 - 0.03), partH / 2, -0.52 + partD / 2, 0.07, partH, partD, this.mats.divider, { castShadow: true, receiveShadow: true });
+      this._addLocalBox(batch, "dividerTrim", x, z, rotY, s * (partW / 2 - 0.03), partH + 0.01, -0.52 + partD / 2, 0.085, 0.04, partD + 0.02, this.mats.dividerTrim, { castShadow: true, receiveShadow: true });
     }
 
-    // Warm Scandinavian white-oak desktop + REAL cantilevered brushed-steel legs & foot rails!
+    // Warm Scandinavian white-oak desktop + cantilevered brushed-steel legs & foot rails
     this._addLocalBox(batch, "deskTop", x, z, rotY, 0, 0.74, -0.09, 1.64, 0.052, 0.80, this.mats.deskTop, { castShadow: true, receiveShadow: true });
     for (const lx of [-0.74, 0.74]) {
-      this._addLocalBox(batch, "brushedSteel", x, z, rotY, lx, 0.36, -0.10, 0.045, 0.71, 0.055, this.mats.brushedSteel);
-      this._addLocalBox(batch, "brushedSteel", x, z, rotY, lx, 0.02, -0.10, 0.055, 0.035, 0.68, this.mats.brushedSteel);
+      this._addLocalBox(batch, "brushedSteel", x, z, rotY, lx, 0.36, -0.10, 0.045, 0.71, 0.055, this.mats.brushedSteel, { castShadow: true, receiveShadow: true });
+      this._addLocalBox(batch, "brushedSteel", x, z, rotY, lx, 0.02, -0.10, 0.055, 0.035, 0.68, this.mats.brushedSteel, { receiveShadow: true });
     }
-    // Under-desk cable modesty tray
-    this._addLocalBox(batch, "blackMetal", x, z, rotY, 0, 0.65, -0.36, 1.38, 0.09, 0.06, this.mats.blackMetal);
+    this._addLocalBox(batch, "blackMetal", x, z, rotY, 0, 0.65, -0.36, 1.38, 0.09, 0.06, this.mats.blackMetal, { castShadow: true, receiveShadow: true });
 
     // Nameplate backing housing + brushed steel support posts
-    this._addLocalBox(batch, "blackMetal", x, z, rotY, 0, partH + 0.20, -0.52, 0.84, 0.20, 0.03, this.mats.blackMetal);
+    this._addLocalBox(batch, "blackMetal", x, z, rotY, 0, partH + 0.20, -0.52, 0.84, 0.20, 0.03, this.mats.blackMetal, { castShadow: true, receiveShadow: true });
     for (const px of [-0.28, 0.28]) {
-      this._addLocalTRS(batch, "dividerTrimCyl", this.geos.cyl10, x, z, rotY, px, partH + 0.07, -0.52, 0, 0, 0, 0.024, 0.14, 0.024, this.mats.dividerTrim);
+      this._addLocalTRS(batch, "dividerTrimCyl", this.geos.cyl10, x, z, rotY, px, partH + 0.07, -0.52, 0, 0, 0, 0.024, 0.14, 0.024, this.mats.dividerTrim, { castShadow: true });
     }
 
-    // Baked floor Contact Shadow AO decal grounding the entire cubicle & chair!
-    this._addLocalTRS(batch, "contactShadow", this.geos.unitPlane, x, z, rotY, 0, 0.008, 0.06, -Math.PI / 2, 0, 0, 2.05, 1.65, 1, this.mats.contactShadow);
+    // Baked floor Contact Shadow AO + deeper under-desk shadow cave grounding the cubicle & chair
+    this._addLocalTRS(batch, "contactShadow", this.geos.unitPlane, x, z, rotY, 0, 0.008, 0.06, -Math.PI / 2, 0, 0, 2.15, 1.75, 1, this.mats.contactShadow);
+    this._addLocalTRS(batch, "contactShadow", this.geos.unitPlane, x, z, rotY, 0, 0.009, -0.12, -Math.PI / 2, 0, 0, 1.72, 0.95, 1, this.mats.contactShadow);
   }
 
   _buildOpenSeatCubicle(batch, signAtlas, room, x, z, rotY) {
@@ -1188,31 +1255,38 @@ export class OfficeScene {
     this._addSign(signAtlas, member.agent, plateOpts, 0.82, 0.19, x + (-0.504) * sin, partH + 0.20, z + (-0.504) * cos, rotY);
     this._addSign(signAtlas, member.agent, plateOpts, 0.82, 0.19, x + (-0.536) * sin, partH + 0.20, z + (-0.536) * cos, rotY + Math.PI);
 
-    this._addLocalBox(batch, "deskMat", x, z, rotY, -0.08, 0.771, 0.05, 0.84, 0.008, 0.36, this.mats.deskMat);
-    this._addLocalBox(batch, "keyboard", x, z, rotY, -0.14, 0.783, 0.08, 0.42, 0.016, 0.14, this.mats.keyboard);
-    this._addLocalBox(batch, "keyboard", x, z, rotY, 0.20, 0.783, 0.09, 0.058, 0.018, 0.095, this.mats.keyboard);
-    this._addLocalBox(batch, "blackMetal", x, z, rotY, -0.08, 0.778, -0.28, 0.24, 0.018, 0.16, this.mats.blackMetal);
-    this._addLocalBox(batch, "blackMetal", x, z, rotY, -0.08, 0.89, -0.32, 0.055, 0.22, 0.04, this.mats.blackMetal);
-    this._addLocalBox(batch, "blackMetal", x, z, rotY, -0.08, 1.10, -0.28, 0.90, 0.56, 0.032, this.mats.blackMetal);
+    this._addLocalBox(batch, "deskMat", x, z, rotY, -0.08, 0.771, 0.05, 0.84, 0.008, 0.36, this.mats.deskMat, { receiveShadow: true });
+    this._addLocalBox(batch, "keyboard", x, z, rotY, -0.14, 0.783, 0.08, 0.42, 0.016, 0.14, this.mats.keyboard, { castShadow: true, receiveShadow: true });
+    this._addLocalBox(batch, "keyboard", x, z, rotY, 0.20, 0.783, 0.09, 0.058, 0.018, 0.095, this.mats.keyboard, { castShadow: true, receiveShadow: true });
+    this._addLocalBox(batch, "blackMetal", x, z, rotY, -0.08, 0.778, -0.28, 0.24, 0.018, 0.16, this.mats.blackMetal, { castShadow: true, receiveShadow: true });
+    this._addLocalBox(batch, "blackMetal", x, z, rotY, -0.08, 0.89, -0.32, 0.055, 0.22, 0.04, this.mats.blackMetal, { castShadow: true, receiveShadow: true });
+    this._addLocalBox(batch, "blackMetal", x, z, rotY, -0.08, 1.10, -0.28, 0.90, 0.56, 0.032, this.mats.blackMetal, { castShadow: true, receiveShadow: true });
     for (const sx of [-0.59, 0.43]) {
-      this._addLocalBox(batch, "blackMetal", x, z, rotY, sx, 0.85, -0.26, 0.09, 0.15, 0.10, this.mats.blackMetal);
+      this._addLocalBox(batch, "blackMetal", x, z, rotY, sx, 0.85, -0.26, 0.09, 0.15, 0.10, this.mats.blackMetal, { castShadow: true, receiveShadow: true });
     }
-    // PC tower + instance-colored status LED strip
-    this._addLocalBox(batch, "blackMetal", x, z, rotY, 0.62, 0.99, -0.15, 0.22, 0.46, 0.44, this.mats.blackMetal);
+    this._addLocalBox(batch, "blackMetal", x, z, rotY, 0.62, 0.99, -0.15, 0.22, 0.46, 0.44, this.mats.blackMetal, { castShadow: true, receiveShadow: true });
     const ledRef = this._addLocalBox(batch, "pcLed", x, z, rotY, 0.62, 0.99, 0.075, 0.018, 0.34, 0.015, this.mats.pcLed, { color: "#22c55e" });
 
-    // Soft additive screen-bounce light glow on desk surface (instance-colored by state!)
+    // Soft additive screen-bounce light glow on desk surface (instance-colored by state)
     const glowRef = this._addLocalTRS(
       batch, "screenGlow", this.geos.unitPlane, x, z, rotY,
       -0.08, 0.778, -0.02, -Math.PI / 2, 0, 0, 1.15, 0.72, 1,
       this.mats.glowHalo, { color: "#38bdf8" },
     );
 
-    // Sculpted potted plant + sleek architect brass desk lamp + ceramic mug + 3 instanced sticky notes
-    this._addLocalTRS(batch, "terracottaPot", this.geos.potGeo, x, z, rotY, -0.68, 0.82, -0.22, 0, 0, 0, 1, 1, 1, this.mats.terracotta);
-    this._addLocalTRS(batch, "plantFoliage", this.geos.plantFoliage, x, z, rotY, -0.68, 0.87, -0.22, 0, (member.appearance?.seed || 0) * 1.1, 0, 1, 1, 1, this.foliageMat);
-    this._addLocalTRS(batch, "deskLamp", this.geos.deskLampGeo, x, z, rotY, 0.44, 0.768, -0.34, 0, -0.55, 0, 1, 1, 1, this.lampMat);
-    this._addLocalTRS(batch, "ceramicMug", this.geos.mugGeo, x, z, rotY, -0.62, 0.81, 0.06, 0, 0, 0, 1, 1, 1, this.mats.ceramic, { color: "#f8fafc" });
+    // Sculpted potted plant + architect brass desk lamp (with warm tungsten bulb & desktop light pool) + mug + desktop contact AO
+    this._addLocalTRS(batch, "terracottaPot", this.geos.potGeo, x, z, rotY, -0.68, 0.82, -0.22, 0, 0, 0, 1, 1, 1, this.mats.terracotta, { castShadow: true, receiveShadow: true });
+    this._addLocalTRS(batch, "plantFoliage", this.geos.plantFoliage, x, z, rotY, -0.68, 0.87, -0.22, 0, (member.appearance?.seed || 0) * 1.1, 0, 1, 1, 1, this.foliageMat, { castShadow: true, receiveShadow: true });
+    this._addLocalTRS(batch, "deskLamp", this.geos.deskLampGeo, x, z, rotY, 0.44, 0.768, -0.34, 0, -0.55, 0, 1, 1, 1, this.lampMat, { castShadow: true, receiveShadow: true });
+    this._addLocalBox(batch, "pcLed", x, z, rotY, 0.38, 1.07, -0.24, 0.055, 0.012, 0.055, this.mats.pcLed, { color: "#ffe1a6" });
+    this._addLocalTRS(batch, "lampPool", this.geos.unitPlane, x, z, rotY, 0.32, 0.770, -0.18, -Math.PI / 2, 0, 0, 0.68, 0.68, 1, this.mats.lampPool, { color: "#ffcf85" });
+    this._addLocalTRS(batch, "ceramicMug", this.geos.mugGeo, x, z, rotY, -0.62, 0.81, 0.06, 0, 0, 0, 1, 1, 1, this.mats.ceramic, { color: "#f8fafc", castShadow: true, receiveShadow: true });
+
+    // Subtle desktop contact-shadow AO pads grounding monitor stand, PC tower, plant, and mug onto the oak wood
+    this._addLocalTRS(batch, "contactShadow", this.geos.unitPlane, x, z, rotY, -0.08, 0.768, -0.27, -Math.PI / 2, 0, 0, 0.42, 0.28, 1, this.mats.contactShadow);
+    this._addLocalTRS(batch, "contactShadow", this.geos.unitPlane, x, z, rotY, 0.62, 0.768, -0.15, -Math.PI / 2, 0, 0, 0.38, 0.58, 1, this.mats.contactShadow);
+    this._addLocalTRS(batch, "contactShadow", this.geos.unitPlane, x, z, rotY, -0.68, 0.768, -0.22, -Math.PI / 2, 0, 0, 0.22, 0.22, 1, this.mats.contactShadow);
+    this._addLocalTRS(batch, "contactShadow", this.geos.unitPlane, x, z, rotY, -0.62, 0.768, 0.06, -Math.PI / 2, 0, 0, 0.14, 0.14, 1, this.mats.contactShadow);
 
     for (let s = 0; s < 3; s++) {
       this._addLocalTRS(
@@ -1234,11 +1308,11 @@ export class OfficeScene {
     const chairWorldZ = z - (-0.08) * sin + 0.52 * cos;
     const boxWorldX = x + (-0.30) * cos + (-0.16) * sin;
     const boxWorldZ = z - (-0.30) * sin + (-0.16) * cos;
-    batch.addTRS("chairBase", this.charAssets.chairBaseGeo, this.charAssets.chairMat, chairWorldX, 0, chairWorldZ, 0, rotY, 0, 1, 1, 1);
-    const swivelRef = batch.addTRS("chairSwivel", this.charAssets.chairSwivelGeo, this.charAssets.chairMat, chairWorldX, 0, chairWorldZ, 0, rotY, 0, 1, 1, 1, { castShadow: true });
+    batch.addTRS("chairBase", this.charAssets.chairBaseGeo, this.charAssets.chairMat, chairWorldX, 0, chairWorldZ, 0, rotY, 0, 1, 1, 1, { castShadow: true, receiveShadow: true });
+    const swivelRef = batch.addTRS("chairSwivel", this.charAssets.chairSwivelGeo, this.charAssets.chairMat, chairWorldX, 0, chairWorldZ, 0, rotY, 0, 1, 1, 1, { castShadow: true, receiveShadow: true });
     const isRetired = member.state === "retired" || member.state === "gone";
-    batch.addTRS("lowerBody", this.charAssets.lowerBodyGeo, this.charAssets.bodyMat, chairWorldX, 0, chairWorldZ, 0, rotY, 0, isRetired ? 0 : 1, isRetired ? 0 : 1, isRetired ? 0 : 1);
-    batch.addTRS("bankerBox", this.charAssets.bankerBoxGeo, this.charAssets.bankerMat, boxWorldX, 0.76, boxWorldZ, 0, rotY, 0, isRetired ? 1 : 0, isRetired ? 1 : 0, isRetired ? 1 : 0);
+    batch.addTRS("lowerBody", this.charAssets.lowerBodyGeo, this.charAssets.bodyMat, chairWorldX, 0, chairWorldZ, 0, rotY, 0, isRetired ? 0 : 1, isRetired ? 0 : 1, isRetired ? 0 : 1, { castShadow: true, receiveShadow: true });
+    batch.addTRS("bankerBox", this.charAssets.bankerBoxGeo, this.charAssets.bankerMat, boxWorldX, 0.76, boxWorldZ, 0, rotY, 0, isRetired ? 1 : 0, isRetired ? 1 : 0, isRetired ? 1 : 0, { castShadow: true, receiveShadow: true });
 
     const group = new THREE.Group();
     group.position.set(x, 0, z);
@@ -1414,13 +1488,62 @@ export class OfficeScene {
       this._lastShadowSnapX = snapX;
       this._lastShadowSnapZ = snapZ;
       this.sunLight.target.position.set(snapX, 0, snapZ);
-      this.sunLight.position.set(snapX + 7, 15, snapZ + 8);
+      this.sunLight.position.set(snapX + 11, 13, snapZ + 9);
       this.sunLight.target.updateMatrixWorld();
       this.renderer.shadowMap.needsUpdate = true;
     }
   }
 
   _updateBayAccentLight(elapsed) {
+    // 1. Snap hallSpot to nearest recessed hallway ceiling troffer (only re-renders shadow when cell changes!)
+    let bestHallIdx = -1;
+    let bestHallD2 = Infinity;
+    for (let i = 0; i < this._hallTroffers.length; i++) {
+      const t = this._hallTroffers[i];
+      const dx = t.x - this.playerPos.x;
+      const dz = t.z - this.playerPos.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestHallD2) {
+        bestHallD2 = d2;
+        bestHallIdx = i;
+      }
+    }
+    if (bestHallIdx >= 0 && bestHallIdx !== this._activeHallTrofferIdx) {
+      this._activeHallTrofferIdx = bestHallIdx;
+      const t = this._hallTroffers[bestHallIdx];
+      this.hallSpot.position.set(t.x, CEILING_Y - 0.14, t.z);
+      this.hallSpot.target.position.set(t.x, 0, t.z);
+      this.hallSpot.target.updateMatrixWorld();
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+
+    // 2. Snap baySpot to nearest bay / Break Room ceiling troffer with realistic color temperature
+    let bestBayIdx = -1;
+    let bestBayD2 = Infinity;
+    for (let i = 0; i < this._bayTroffers.length; i++) {
+      const t = this._bayTroffers[i];
+      const dx = t.x - this.playerPos.x;
+      const dz = t.z - this.playerPos.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestBayD2) {
+        bestBayD2 = d2;
+        bestBayIdx = i;
+      }
+    }
+    if (bestBayIdx >= 0) {
+      const t = this._bayTroffers[bestBayIdx];
+      if (bestBayIdx !== this._activeBayTrofferIdx) {
+        this._activeBayTrofferIdx = bestBayIdx;
+        this.baySpot.position.set(t.x, CEILING_Y - 0.14, t.z);
+        this.baySpot.target.position.set(t.x, 0, t.z);
+        this.baySpot.target.updateMatrixWorld();
+        this.baySpot.color.set(t.ultra ? "#ff9e4a" : t.warm ? "#ffebd2" : "#f0f6ff");
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+      this.baySpot.intensity = t.ultra ? (30 + Math.sin(elapsed * 3.8) * 3.8) : t.warm ? 25 : 28;
+    }
+
+    // 3. Soft GI bounce fill high in the nearest bay / lounge (elevated to avoid eye-level screen hotspots)
     let nearest = null;
     let bestD2 = Infinity;
     for (const bay of this.bays.values()) {
@@ -1433,18 +1556,18 @@ export class OfficeScene {
       }
     }
     if (nearest && bestD2 < 144) {
-      this.bayAccentLight.position.set(nearest.midX, CEILING_Y - 0.35, nearest.centerZ);
+      this.bayAccentLight.position.set(nearest.midX, 2.75, nearest.centerZ);
       if (nearest.room.ultra) {
         this.bayAccentLight.color.set("#fb923c");
-        this.bayAccentLight.intensity = 1.05 + Math.sin(elapsed * 3.8) * 0.18;
+        this.bayAccentLight.intensity = 2.8 + Math.sin(elapsed * 3.8) * 0.35;
       } else {
-        this.bayAccentLight.color.set("#eef6ff");
-        this.bayAccentLight.intensity = 0.72;
+        this.bayAccentLight.color.set("#dcebff");
+        this.bayAccentLight.intensity = 2.0;
       }
     } else {
-      this.bayAccentLight.position.set(this.playerPos.x, CEILING_Y - 0.35, this.playerPos.z);
-      this.bayAccentLight.color.set("#eef6ff");
-      this.bayAccentLight.intensity = 0.65;
+      this.bayAccentLight.position.set(this.playerPos.x, 2.8, this.playerPos.z);
+      this.bayAccentLight.color.set("#e2eeff");
+      this.bayAccentLight.intensity = 1.8;
     }
   }
 

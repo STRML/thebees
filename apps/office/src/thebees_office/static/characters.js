@@ -353,6 +353,7 @@ export class OfficeWorkerRig {
     [collarRingGeo, lapelGeo, tieKnotGeo, tieBladeGeo, lanyardGeo, badgeGeo, badgeStripeGeo].forEach((g) => g.dispose());
     const torsoMesh = new THREE.Mesh(torsoGeo, this.assets.bodyMat);
     torsoMesh.castShadow = true;
+    torsoMesh.receiveShadow = true;
     torsoMesh.matrixAutoUpdate = false;
     torsoMesh.updateMatrix();
     this.torsoPivot.add(torsoMesh);
@@ -396,6 +397,7 @@ export class OfficeWorkerRig {
     [neckGeo, earGeo, noseGeo].forEach((g) => g.dispose());
     const headMesh = new THREE.Mesh(headGeo, this.assets.bodyMat);
     headMesh.castShadow = true;
+    headMesh.receiveShadow = true;
     headMesh.matrixAutoUpdate = false;
     headMesh.updateMatrix();
     this.headGroup.add(headMesh);
@@ -579,6 +581,8 @@ export class OfficeWorkerRig {
     shoulder.position.set(side * 0.215, 0.40, -0.01);
 
     const upper = new THREE.Mesh(this.assets.upperArmGeo, shirtMat);
+    upper.castShadow = true;
+    upper.receiveShadow = true;
     upper.matrixAutoUpdate = false;
     upper.updateMatrix();
     shoulder.add(upper);
@@ -589,6 +593,8 @@ export class OfficeWorkerRig {
 
     const forearmGeo = buildForearmMerged(this.assets, side, shirtCol, skinCol, cuffCol);
     const lowerMesh = new THREE.Mesh(forearmGeo, this.assets.bodyMat);
+    lowerMesh.castShadow = true;
+    lowerMesh.receiveShadow = true;
     lowerMesh.matrixAutoUpdate = false;
     lowerMesh.updateMatrix();
     forearm.add(lowerMesh);

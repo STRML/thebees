@@ -14,6 +14,53 @@ function makeCanvasTexture(canvas, { srgb = false, wrapS = THREE.RepeatWrapping,
 }
 
 /**
+ * Convert a procedural grayscale height canvas into a true tangent-space RGB normal map via 3x3 Sobel.
+ */
+function heightCanvasToNormalCanvas(heightCanvas, strength = 2.0) {
+  const w = heightCanvas.width;
+  const h = heightCanvas.height;
+  const src = heightCanvas.getContext("2d").getImageData(0, 0, w, h).data;
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const outCtx = outCanvas.getContext("2d");
+  const outImg = outCtx.createImageData(w, h);
+  const dst = outImg.data;
+
+  const sample = (x, y) => {
+    const wx = ((x % w) + w) % w;
+    const wy = ((y % h) + h) % h;
+    return src[(wy * w + wx) * 4] / 255;
+  };
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const tl = sample(x - 1, y - 1);
+      const t = sample(x, y - 1);
+      const tr = sample(x + 1, y - 1);
+      const l = sample(x - 1, y);
+      const r = sample(x + 1, y);
+      const bl = sample(x - 1, y + 1);
+      const b = sample(x, y + 1);
+      const br = sample(x + 1, y + 1);
+
+      const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
+      const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
+      const dz = 1.0;
+      const invLen = 1 / Math.hypot(dx, dy, dz);
+
+      const idx = (y * w + x) * 4;
+      dst[idx] = Math.round((-dx * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 1] = Math.round((-dy * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 2] = Math.round((dz * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 3] = 255;
+    }
+  }
+  outCtx.putImageData(outImg, 0, 0);
+  return outCanvas;
+}
+
+/**
  * Deterministic PRNG (Mulberry32) so procedural wood/carpet/fabric maps never shimmer across reloads.
  */
 function mulberry32(seed) {
@@ -37,28 +84,28 @@ export function createOfficeEnvironment(renderer) {
   pmrem.compileEquirectangularShader();
 
   const envScene = new THREE.Scene();
-  envScene.background = new THREE.Color("#2a3548");
+  envScene.background = new THREE.Color("#1a2436");
 
-  // Soft overhead studio ceiling shell
+  // Darker architectural shell so overhead HDR light strips drive real specular contrast
   const shell = new THREE.Mesh(
     new THREE.BoxGeometry(24, 9, 24),
-    new THREE.MeshBasicMaterial({ color: "#8fa4c2", side: THREE.BackSide }),
+    new THREE.MeshBasicMaterial({ color: "#4f6280", side: THREE.BackSide }),
   );
   envScene.add(shell);
 
-  // Architectural floor bounce (deep Lumon cobalt-slate)
+  // Deep architectural cobalt carpet bounce
   const floorBounce = new THREE.Mesh(
     new THREE.PlaneGeometry(24, 24),
-    new THREE.MeshBasicMaterial({ color: "#273b6e" }),
+    new THREE.MeshBasicMaterial({ color: "#1a2a54" }),
   );
   floorBounce.rotation.x = -Math.PI / 2;
   floorBounce.position.y = -4.4;
   envScene.add(floorBounce);
 
-  // Crisp bright overhead ceiling troffer light strips (drives specular highlights on glass & metal!)
+  // High-dynamic-range overhead ceiling troffer light strips for crisp glass & metal reflections
   const stripGeo = new THREE.PlaneGeometry(3.2, 1.4);
-  const stripMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 3.4, 3.8) });
-  const warmMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.4, 2.0, 1.6) });
+  const stripMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(5.2, 5.5, 6.1) });
+  const warmMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(4.2, 3.2, 2.2) });
   for (let x = -7; x <= 7; x += 4.6) {
     for (let z = -7; z <= 7; z += 4.6) {
       const m = new THREE.Mesh(stripGeo, (Math.abs(x) > 5 && z > 2) ? warmMat : stripMat);
@@ -68,17 +115,17 @@ export function createOfficeEnvironment(renderer) {
     }
   }
 
-  // Subtle cool architectural window band on one side + warm oak desk bounce band low on sides
+  // Cool architectural skylight band + warm oak/tungsten bounce band
   const winBand = new THREE.Mesh(
     new THREE.PlaneGeometry(18, 2.4),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color(1.9, 2.2, 2.6) }),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(2.4, 2.8, 3.3) }),
   );
   winBand.position.set(0, 1.2, -11.8);
   envScene.add(winBand);
 
   const warmBounce = new THREE.Mesh(
     new THREE.PlaneGeometry(20, 1.8),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.95, 0.78, 0.58) }),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(1.45, 1.05, 0.70) }),
   );
   warmBounce.rotation.y = Math.PI;
   warmBounce.position.set(0, -1.8, 11.8);
@@ -166,9 +213,10 @@ function buildCarpetMaps(maxAniso) {
     }
   }
 
+  const normC = heightCanvasToNormalCanvas(bumpC, 1.8);
   return {
     map: makeCanvasTexture(colC, { srgb: true, anisotropy: maxAniso }),
-    bumpMap: makeCanvasTexture(bumpC, { anisotropy: maxAniso }),
+    normalMap: makeCanvasTexture(normC, { anisotropy: maxAniso }),
     roughnessMap: makeCanvasTexture(roughC, { anisotropy: maxAniso }),
   };
 }
@@ -233,9 +281,10 @@ function buildWallMaps(maxAniso) {
   bumpCtx.fillStyle = "#d0d0d0";
   bumpCtx.fillRect(0, S - 26, S, 26);
 
+  const normC = heightCanvasToNormalCanvas(bumpC, 1.6);
   return {
     map: makeCanvasTexture(colC, { srgb: true, wrapT: THREE.ClampToEdgeWrapping, anisotropy: maxAniso }),
-    bumpMap: makeCanvasTexture(bumpC, { wrapT: THREE.ClampToEdgeWrapping, anisotropy: maxAniso }),
+    normalMap: makeCanvasTexture(normC, { wrapT: THREE.ClampToEdgeWrapping, anisotropy: maxAniso }),
   };
 }
 
@@ -283,9 +332,10 @@ function buildCeilingMaps(maxAniso) {
     drawBar(x, 0, 5, S);
   }
 
+  const normC = heightCanvasToNormalCanvas(bumpC, 1.4);
   return {
     map: makeCanvasTexture(colC, { srgb: true, anisotropy: maxAniso }),
-    bumpMap: makeCanvasTexture(bumpC, { anisotropy: maxAniso }),
+    normalMap: makeCanvasTexture(normC, { anisotropy: maxAniso }),
   };
 }
 
@@ -335,9 +385,10 @@ function buildOakMaps(maxAniso) {
     bumpCtx.stroke();
   }
 
+  const normC = heightCanvasToNormalCanvas(bumpC, 1.3);
   return {
     map: makeCanvasTexture(colC, { srgb: true, anisotropy: maxAniso }),
-    bumpMap: makeCanvasTexture(bumpC, { anisotropy: maxAniso }),
+    normalMap: makeCanvasTexture(normC, { anisotropy: maxAniso }),
   };
 }
 
@@ -373,9 +424,10 @@ function buildFeltMaps(maxAniso) {
     bumpCtx.fillRect(x, y, 2, 1);
   }
 
+  const normC = heightCanvasToNormalCanvas(bumpC, 1.5);
   return {
     map: makeCanvasTexture(colC, { srgb: true, repeat: [3, 2], anisotropy: maxAniso }),
-    bumpMap: makeCanvasTexture(bumpC, { repeat: [3, 2], anisotropy: maxAniso }),
+    normalMap: makeCanvasTexture(normC, { repeat: [3, 2], anisotropy: maxAniso }),
   };
 }
 
@@ -422,14 +474,68 @@ function createContactShadowTexture() {
   const c = document.createElement("canvas");
   c.width = c.height = S;
   const ctx = c.getContext("2d");
-  const g = ctx.createRadialGradient(S / 2, S / 2, S * 0.06, S / 2, S / 2, S * 0.49);
-  g.addColorStop(0.0, "rgba(8, 14, 30, 0.52)");
-  g.addColorStop(0.55, "rgba(8, 14, 30, 0.28)");
-  g.addColorStop(0.82, "rgba(8, 14, 30, 0.08)");
-  g.addColorStop(1.0, "rgba(8, 14, 30, 0.0)");
+  const g = ctx.createRadialGradient(S / 2, S / 2, S * 0.04, S / 2, S / 2, S * 0.49);
+  g.addColorStop(0.0, "rgba(6, 10, 22, 0.64)");
+  g.addColorStop(0.48, "rgba(6, 10, 22, 0.36)");
+  g.addColorStop(0.78, "rgba(6, 10, 22, 0.11)");
+  g.addColorStop(1.0, "rgba(6, 10, 22, 0.0)");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, S, S);
   const tex = new THREE.CanvasTexture(c);
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  return tex;
+}
+
+function createCreviceAOTexture() {
+  // Linear cosine-falloff strip: dark along v=0 (wall/baseboard seam), smooth fade to transparent at v=1
+  const W = 16;
+  const H = 64;
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext("2d");
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0.0, "rgba(5, 9, 20, 0.48)");
+  g.addColorStop(0.32, "rgba(5, 9, 20, 0.22)");
+  g.addColorStop(0.72, "rgba(5, 9, 20, 0.06)");
+  g.addColorStop(1.0, "rgba(5, 9, 20, 0.0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  const tex = new THREE.CanvasTexture(c);
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  return tex;
+}
+
+function createLightShaftTexture() {
+  // Whisper-soft volumetric light cone tapering downward and outward from recessed troffers
+  const W = 128;
+  const H = 128;
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext("2d");
+  const img = ctx.createImageData(W, H);
+  const d = img.data;
+  for (let y = 0; y < H; y++) {
+    const v = y / (H - 1); // 0 top (ceiling), 1 bottom (floor)
+    const vFade = Math.pow(1 - v, 1.85) * Math.sin(Math.min(1, v * 5) * Math.PI * 0.5);
+    for (let x = 0; x < W; x++) {
+      const u = (x / (W - 1)) * 2 - 1; // -1..1
+      const spread = 0.48 + v * 0.48;
+      const hFade = Math.max(0, 1 - (u * u) / (spread * spread));
+      const a = Math.round(vFade * hFade * hFade * 255);
+      const i = (y * W + x) * 4;
+      d[i] = 255;
+      d[i + 1] = 255;
+      d[i + 2] = 255;
+      d[i + 3] = a;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.generateMipmaps = false;
   tex.minFilter = THREE.LinearFilter;
   return tex;
@@ -466,70 +572,72 @@ export function createPBRMaterials(renderer) {
   const feltMaps = buildFeltMaps(maxAniso);
   const glassAlpha = buildGlassAlphaMap();
   const contactShadowTex = createContactShadowTexture();
+  const creviceAOTex = createCreviceAOTexture();
+  const lightShaftTex = createLightShaftTexture();
   const glowTex = createGlowTexture();
 
   const textures = [
-    carpetMaps.map, carpetMaps.bumpMap, carpetMaps.roughnessMap,
-    wallMaps.map, wallMaps.bumpMap,
-    ceilMaps.map, ceilMaps.bumpMap,
-    oakMaps.map, oakMaps.bumpMap,
-    feltMaps.map, feltMaps.bumpMap,
-    glassAlpha, contactShadowTex, glowTex,
+    carpetMaps.map, carpetMaps.normalMap, carpetMaps.roughnessMap,
+    wallMaps.map, wallMaps.normalMap,
+    ceilMaps.map, ceilMaps.normalMap,
+    oakMaps.map, oakMaps.normalMap,
+    feltMaps.map, feltMaps.normalMap,
+    glassAlpha, contactShadowTex, creviceAOTex, lightShaftTex, glowTex,
   ];
 
   const mats = {
     carpet: new THREE.MeshStandardMaterial({
       map: carpetMaps.map,
-      bumpMap: carpetMaps.bumpMap,
-      bumpScale: 0.014,
+      normalMap: carpetMaps.normalMap,
+      normalScale: new THREE.Vector2(0.55, 0.55),
       roughnessMap: carpetMaps.roughnessMap,
-      roughness: 0.96,
+      roughness: 0.92,
       metalness: 0.02,
-      envMapIntensity: 0.45,
+      envMapIntensity: 0.35,
     }),
     wall: new THREE.MeshStandardMaterial({
       map: wallMaps.map,
-      bumpMap: wallMaps.bumpMap,
-      bumpScale: 0.008,
-      roughness: 0.78,
-      metalness: 0.03,
-      envMapIntensity: 0.65,
+      normalMap: wallMaps.normalMap,
+      normalScale: new THREE.Vector2(0.32, 0.32),
+      roughness: 0.80,
+      metalness: 0.02,
+      envMapIntensity: 0.42,
     }),
     ceiling: new THREE.MeshStandardMaterial({
       map: ceilMaps.map,
-      bumpMap: ceilMaps.bumpMap,
-      bumpScale: 0.009,
-      roughness: 0.88,
-      metalness: 0.04,
-      emissive: new THREE.Color("#cfdcf0"),
-      emissiveIntensity: 0.10,
-      envMapIntensity: 0.45,
+      normalMap: ceilMaps.normalMap,
+      normalScale: new THREE.Vector2(0.38, 0.38),
+      roughness: 0.90,
+      metalness: 0.03,
+      emissive: new THREE.Color("#b8cae4"),
+      emissiveIntensity: 0.06,
+      envMapIntensity: 0.32,
     }),
     lightTile: new THREE.MeshStandardMaterial({
       color: "#ffffff",
-      emissive: "#f2f8ff",
-      emissiveIntensity: 1.55,
-      roughness: 0.18,
-      metalness: 0.05,
+      emissive: "#f4f9ff",
+      emissiveIntensity: 1.95,
+      roughness: 0.16,
+      metalness: 0.04,
     }),
     ultraLightTile: new THREE.MeshStandardMaterial({
       color: "#fff3e6",
       emissive: "#fb923c",
-      emissiveIntensity: 1.65,
-      roughness: 0.18,
-      metalness: 0.05,
+      emissiveIntensity: 2.05,
+      roughness: 0.16,
+      metalness: 0.04,
     }),
     trofferFrame: new THREE.MeshStandardMaterial({
       color: "#cfd8e6",
-      roughness: 0.28,
-      metalness: 0.78,
-      envMapIntensity: 1.35,
+      roughness: 0.24,
+      metalness: 0.82,
+      envMapIntensity: 1.5,
     }),
     mullion: new THREE.MeshStandardMaterial({
-      color: "#1c2533",
-      roughness: 0.30,
-      metalness: 0.72,
-      envMapIntensity: 1.45,
+      color: "#171f2c",
+      roughness: 0.26,
+      metalness: 0.78,
+      envMapIntensity: 1.65,
     }),
     // Reflective glass without `transmission` (avoids Three.js's extra full-scene transmission render pass)
     glass: new THREE.MeshPhysicalMaterial({
@@ -537,35 +645,35 @@ export function createPBRMaterials(renderer) {
       transparent: true,
       alphaMap: glassAlpha,
       opacity: 1.0,
-      roughness: 0.05,
+      roughness: 0.04,
       metalness: 0.12,
-      reflectivity: 0.92,
+      reflectivity: 0.94,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.04,
-      envMapIntensity: 2.25,
+      clearcoatRoughness: 0.03,
+      envMapIntensity: 2.4,
       depthWrite: false,
     }),
     divider: new THREE.MeshStandardMaterial({
       map: feltMaps.map,
-      bumpMap: feltMaps.bumpMap,
-      bumpScale: 0.012,
-      roughness: 0.90,
+      normalMap: feltMaps.normalMap,
+      normalScale: new THREE.Vector2(0.45, 0.45),
+      roughness: 0.92,
       metalness: 0.02,
-      envMapIntensity: 0.45,
+      envMapIntensity: 0.32,
     }),
     dividerTrim: new THREE.MeshStandardMaterial({
       color: "#9aa9be",
-      roughness: 0.26,
-      metalness: 0.82,
-      envMapIntensity: 1.5,
+      roughness: 0.22,
+      metalness: 0.86,
+      envMapIntensity: 1.65,
     }),
     deskTop: new THREE.MeshStandardMaterial({
       map: oakMaps.map,
-      bumpMap: oakMaps.bumpMap,
-      bumpScale: 0.009,
-      roughness: 0.46,
+      normalMap: oakMaps.normalMap,
+      normalScale: new THREE.Vector2(0.32, 0.32),
+      roughness: 0.42,
       metalness: 0.04,
-      envMapIntensity: 0.9,
+      envMapIntensity: 0.95,
     }),
     deskMat: new THREE.MeshStandardMaterial({
       color: "#18212f",
@@ -629,12 +737,37 @@ export function createPBRMaterials(renderer) {
       polygonOffset: true,
       polygonOffsetFactor: -1,
     }),
+    creviceAO: new THREE.MeshBasicMaterial({
+      map: creviceAOTex,
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      side: THREE.DoubleSide,
+    }),
+    lightShaft: new THREE.MeshBasicMaterial({
+      map: lightShaftTex,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      opacity: 0.055,
+      side: THREE.DoubleSide,
+    }),
+    lampPool: new THREE.MeshBasicMaterial({
+      map: glowTex,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      opacity: 0.34,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+    }),
     glowHalo: new THREE.MeshBasicMaterial({
       map: glowTex,
       transparent: true,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
-      opacity: 0.26,
+      opacity: 0.30,
       side: THREE.DoubleSide,
     }),
     floorLightPool: new THREE.MeshBasicMaterial({
@@ -642,7 +775,7 @@ export function createPBRMaterials(renderer) {
       transparent: true,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
-      opacity: 0.14,
+      opacity: 0.16,
       polygonOffset: true,
       polygonOffsetFactor: -1,
     }),

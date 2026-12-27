@@ -35,6 +35,14 @@ html, body {
   cursor: crosshair;
 }
 
+.viewport-vignette {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  background: radial-gradient(ellipse at center, rgba(8, 12, 22, 0) 62%, rgba(8, 12, 22, 0.24) 100%);
+}
+
 .hidden { display: none !important; }
 
 .crosshair {

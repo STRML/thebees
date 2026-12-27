@@ -729,6 +729,7 @@ class TestOfficeStateAndServer(unittest.TestCase):
         self.assertNotIn("transmission:", pbr_js)
         self.assertNotIn("transmission:", office3d_js)
         self.assertEqual(office3d_js.count("new THREE.PointLight"), 1)
+        self.assertEqual(office3d_js.count("new THREE.SpotLight"), 2)
         self.assertIn("shadowMap.autoUpdate = false", office3d_js)
         self.assertNotIn("playerWorldPos.clone()", chars_js)
 
