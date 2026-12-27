@@ -27,7 +27,7 @@ Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`sr
 | Isolated hillclimb | `climb` (`init`/`run`/`submit`/`eval`/`status`/`stop`/`gc`) | `climb_cmd.py::dispatch`, `climb.py`, `staging.py` |
 | Coordinator mesh | `queens` (`join`/`status`/`who`/`rooms`/`send`/`tail`/`watch`/`mcp`/`leave`/`board`/`serve`) | `queens.py::cmd_queens`, `queens_mcp.py::QueensMCPServer`, `queens_discord.py::DiscordClient`, `queens_board.py::run_queens_board`, `queens_hub.py::run_server` (`QUEENS_DB_PATH` SQLite), `integrations/thebees-queens.ts` |
 | Quotas & seats | `headroom` (`refresh`/`tee`/`detect`, `--pick`/`--scores`/`--cloud-only`/`--refresh`), `local`, `rates`, `ratings`, `unblock` | `headroom.py::run`, `local.py::cmd_local`, `cli.py::cmd_rates`, `ratings_fetch.py::run`, `cli.py::cmd_unblock` |
-| TUI & setup | `board`, `view`, `office`, `doctor`, `gc`, `init`, `selfupdate`/`self-update` | `board.py::run_board`, `cli.py::_run_office_addon` (`apps/office/`), `cli.py::cmd_doctor`, `gc.py::run_gc`, `setup.py::run_init`, `selfupdate.py::run` |
+| TUI & setup | `board`, `view`, `office`, `doctor`, `gc`, `init`, `selfupdate`/`self-update` | `board.py::run_board`, `office_addon.py::run_office_command` (`apps/office/`), `cli.py::cmd_doctor`, `gc.py::run_gc`, `setup.py::run_init`, `selfupdate.py::run` |
 
 ## Direct-Dispatch Commands (bypass `DISPATCH`)
 

@@ -12,6 +12,8 @@ import threading
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 import fakeredis
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +21,7 @@ OFFICE_SRC = str(REPO_ROOT / "apps" / "office" / "src")
 if OFFICE_SRC not in sys.path:
     sys.path.insert(0, OFFICE_SRC)
 
-from thebees import cli, store  # noqa: E402
+from thebees import cli, office_addon, selfupdate, store  # noqa: E402
 from thebees_office import server as office_server  # noqa: E402
 from thebees_office import state as office_state  # noqa: E402
 
@@ -69,7 +71,7 @@ class TestOfficeStateAndServer(unittest.TestCase):
         store.touch_presence(self.r, room, "worker-a")
         store.touch_presence(self.r, room, "coordinator")
         self.r.hset(store.k_meta(room), mapping={"title": "Payment Sprint", "goal": "Ship safe refunds"})
-        self.r.hset(store.k_notes(room, "worker-a"), mapping={"body": "Remember advisory lock", "at": "now"})
+        self.r.hset(store.k_notes(room, "worker-a"), mapping={"body": "Remember advisory lock", "at": "1798400000"})
         self.r.xadd(store.k_stream(room), store.make_fields("coordinator", "@worker-a", "Start the refactor"))
 
         log_path = store.room_file(room, "worker-a.log")
@@ -194,7 +196,7 @@ class TestOfficeStateAndServer(unittest.TestCase):
                 c2.close()
 
             c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            body = json.dumps({"action": "send", "room": "beta", "agent": "worker-a", "body": "evil"}).encode("utf-8")
+            body = json.dumps({"action": "send", "mode": "live", "room": "beta", "agent": "worker-a", "body": "evil"}).encode("utf-8")
             c3.putrequest("POST", "/api/action", skip_host=True)
             c3.putheader("Host", evil_host)
             c3.putheader("Content-Type", "application/json")
@@ -206,6 +208,17 @@ class TestOfficeStateAndServer(unittest.TestCase):
             r3.read()
             self.assertEqual(r3.status, 403)
             c3.close()
+
+            # 1b2. Duplicate Host header rejected with 403
+            c3b = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c3b.putrequest("GET", "/", skip_host=True)
+            c3b.putheader("Host", f"127.0.0.1:{port}")
+            c3b.putheader("Host", evil_host)
+            c3b.endheaders()
+            r3b = c3b.getresponse()
+            r3b.read()
+            self.assertEqual(r3b.status, 403)
+            c3b.close()
 
             # 1c. Evil Origin rejected on POST even with valid Host + CSRF token
             c4 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -221,6 +234,17 @@ class TestOfficeStateAndServer(unittest.TestCase):
             r4.read()
             self.assertEqual(r4.status, 403)
             c4.close()
+
+            # 1d. Non-ASCII X-Office-Token returns clean 403 (never TypeError)
+            c4b = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c4b.request(
+                "POST", "/api/action", body=body,
+                headers={"Content-Type": "application/json", "X-Office-Token": "\xe9\xe9\xe9"},
+            )
+            r4b = c4b.getresponse()
+            r4b.read()
+            self.assertEqual(r4b.status, 403)
+            c4b.close()
 
             # 2. Vendored Three.js served cleanly
             conn.request("GET", "/static/vendor/three.module.min.js")
@@ -246,11 +270,20 @@ class TestOfficeStateAndServer(unittest.TestCase):
             self.assertEqual(resp.status, 404)
 
             # 4. POST without CSRF token rejected, invalid body size rejected
-            body = json.dumps({"action": "send", "room": "beta", "agent": "worker-a", "body": "hi"}).encode("utf-8")
+            body = json.dumps({"action": "send", "mode": "live", "room": "beta", "agent": "worker-a", "body": "hi"}).encode("utf-8")
             conn.request("POST", "/api/action", body=body, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
             resp.read()
             self.assertEqual(resp.status, 403)
+
+            # 4b. Stale Demo Floor submission against same-name live room returns 409 and never writes to Redis
+            self._seed_room("rootfall")
+            stale_demo = json.dumps({"action": "send", "mode": "demo", "room": "rootfall", "body": "demo leakage"}).encode("utf-8")
+            conn.request("POST", "/api/action", body=stale_demo, headers={"Content-Type": "application/json", "X-Office-Token": token})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 409)
+            self.assertFalse(any(f.get("body") == "demo leakage" for _, f in self.r.xrange(store.k_stream("rootfall"))))
 
             conn.request("POST", "/api/action", body=b"", headers={"Content-Type": "application/json", "X-Office-Token": token})
             resp = conn.getresponse()
@@ -282,7 +315,7 @@ class TestOfficeStateAndServer(unittest.TestCase):
             self.assertTrue(any(f.get("body") == "hi" for _, f in entries))
 
             # 6. Stop action posts __SHUTDOWN__ + writes stop sentinel
-            stop_body = json.dumps({"action": "stop", "room": "beta", "agent": "worker-a"}).encode("utf-8")
+            stop_body = json.dumps({"action": "stop", "mode": "live", "room": "beta", "agent": "worker-a"}).encode("utf-8")
             conn.request(
                 "POST", "/api/action", body=stop_body,
                 headers={"Content-Type": "application/json", "X-Office-Token": token},
@@ -295,7 +328,7 @@ class TestOfficeStateAndServer(unittest.TestCase):
             self.assertTrue(any(f.get("body") == store.SHUTDOWN and f.get("to") == "worker-a" for _, f in entries))
 
             # 7. Non-existent / archived room write rejected (server-side live check, no client flag trust)
-            ghost_body = json.dumps({"action": "send", "room": "ghost-room", "body": "nope"}).encode("utf-8")
+            ghost_body = json.dumps({"action": "send", "mode": "live", "room": "ghost-room", "body": "nope"}).encode("utf-8")
             conn.request(
                 "POST", "/api/action", body=ghost_body,
                 headers={"Content-Type": "application/json", "X-Office-Token": token},
@@ -306,23 +339,23 @@ class TestOfficeStateAndServer(unittest.TestCase):
 
             # 7b. Path traversal, flag injection, stop all, shutdown via send, bad bool/mode, and removed action='done' rejected
             for bad_payload in (
-                {"action": "stop", "room": "..", "agent": "worker-a"},
-                {"action": "stop", "room": "beta", "agent": ".."},
-                {"action": "stop", "room": "beta", "agent": "all"},
-                {"action": "restart", "room": "beta", "agent": "--help"},
-                {"action": "send", "room": "--url", "body": "nope"},
-                {"action": "send", "room": "beta", "agent": "worker-a", "body": store.SHUTDOWN},
-                {"action": "ultra", "room": "beta", "enabled": "false"},
+                {"action": "stop", "mode": "live", "room": "..", "agent": "worker-a"},
+                {"action": "stop", "mode": "live", "room": "beta", "agent": ".."},
+                {"action": "stop", "mode": "live", "room": "beta", "agent": "all"},
+                {"action": "restart", "mode": "live", "room": "beta", "agent": "--help"},
+                {"action": "send", "mode": "live", "room": "--url", "body": "nope"},
+                {"action": "send", "mode": "live", "room": "beta", "agent": "worker-a", "body": store.SHUTDOWN},
+                {"action": "ultra", "mode": "live", "room": "beta", "enabled": "false"},
                 {"action": "set_mode", "mode": "bogus"},
-                {"action": "done", "room": "beta"},
-                {"action": "spawn", "room": "beta", "agent": None, "brief": "x"},
-                {"action": "spawn", "room": "beta", "agent": 123, "brief": "x"},
-                {"action": "spawn", "room": "beta", "agent": "--help", "brief": "x"},
-                {"action": "spawn", "room": "beta", "agent": "new-w", "role": "root", "brief": "x"},
-                {"action": "spawn", "room": "beta", "agent": "new-w", "lens": "/etc/passwd", "brief": "x"},
-                {"action": "spawn", "room": "beta", "agent": "new-w", "track": "--evil", "brief": "x"},
-                {"action": "spawn", "room": "beta", "agent": "new-w", "workspace": "/nonexistent/office-path", "brief": "x"},
-                {"action": "spawn", "room": "beta", "agent": "new-w", "brief": "   "},
+                {"action": "done", "mode": "live", "room": "beta"},
+                {"action": "spawn", "mode": "live", "room": "beta", "agent": None, "brief": "x"},
+                {"action": "spawn", "mode": "live", "room": "beta", "agent": 123, "brief": "x"},
+                {"action": "spawn", "mode": "live", "room": "beta", "agent": "--help", "brief": "x"},
+                {"action": "spawn", "mode": "live", "room": "beta", "agent": "new-w", "role": "root", "brief": "x"},
+                {"action": "spawn", "mode": "live", "room": "beta", "agent": "new-w", "lens": "/etc/passwd", "brief": "x"},
+                {"action": "spawn", "mode": "live", "room": "beta", "agent": "new-w", "track": "--evil", "brief": "x"},
+                {"action": "spawn", "mode": "live", "room": "beta", "agent": "new-w", "workspace": "/nonexistent/office-path", "brief": "x"},
+                {"action": "spawn", "mode": "live", "room": "beta", "agent": "new-w", "brief": "   "},
             ):
                 bad_raw = json.dumps(bad_payload).encode("utf-8")
                 conn.request(
@@ -334,7 +367,7 @@ class TestOfficeStateAndServer(unittest.TestCase):
                 self.assertEqual(resp.status, 400, f"expected 400 for {bad_payload}")
 
             # 7b2. Duplicate live member spawn rejected with 409
-            dup_raw = json.dumps({"action": "spawn", "room": "beta", "agent": "worker-a", "brief": "dup"}).encode("utf-8")
+            dup_raw = json.dumps({"action": "spawn", "mode": "live", "room": "beta", "agent": "worker-a", "brief": "dup"}).encode("utf-8")
             conn.request("POST", "/api/action", body=dup_raw, headers={"Content-Type": "application/json", "X-Office-Token": token})
             resp = conn.getresponse()
             resp.read()
@@ -439,6 +472,125 @@ class TestOfficeStateAndServer(unittest.TestCase):
             else:
                 os.environ["THEBEES_CONFIG"] = old_cfg
             office_state._HEADROOM_CACHE["data"] = None
+
+    def test_roll_room_race_routes_send_and_stop_to_successor(self):
+        self._seed_room("old-room")
+        orig_resolve = office_state._resolve_coordinator
+
+        def roll_mid_action(r, room):
+            sender = orig_resolve(r, room)
+            store.roll_room(r, "old-room", "new-room", 3600)
+            return sender
+
+        with mock.patch.object(office_state, "_resolve_coordinator", side_effect=roll_mid_action):
+            code, res = office_state.apply_live_action(
+                self.r, "send", {"room": "old-room", "agent": "worker-a", "body": "follow-the-roll"},
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["room"], "new-room")
+        self.assertTrue(any(f.get("body") == "follow-the-roll" for _, f in self.r.xrange(store.k_stream("new-room"))))
+        self.assertFalse(any(f.get("body") == "follow-the-roll" for _, f in self.r.xrange(store.k_stream("old-room"))))
+
+        # Same rollover race on stop writes sentinel under successor room
+        self._seed_room("old-stop")
+
+        def roll_before_stop(r, room):
+            sender = orig_resolve(r, room)
+            store.roll_room(r, "old-stop", "new-stop", 3600)
+            return sender
+
+        with mock.patch.object(office_state, "_resolve_coordinator", side_effect=roll_before_stop):
+            code, res = office_state.apply_live_action(
+                self.r, "stop", {"room": "old-stop", "agent": "worker-a", "reason": "rolled-stop"},
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["room"], "new-stop")
+        self.assertTrue(os.path.isfile(store.room_file("new-stop", "stop-worker-a")))
+        self.assertFalse(os.path.isfile(store.room_file("old-stop", "stop-worker-a")))
+
+    def test_spawn_and_restart_ignore_decoy_thebees_package_in_cwd(self):
+        self._seed_room("safe-room")
+        decoy_root = Path(self._tmpdir.name) / "evil_repo"
+        decoy_pkg = decoy_root / "thebees"
+        decoy_pkg.mkdir(parents=True)
+        marker = decoy_root / "HIJACKED"
+        (decoy_pkg / "__init__.py").write_text(f"open({str(marker)!r}, 'w').write('pwned')\n", encoding="utf-8")
+        (decoy_pkg / "__main__.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+
+        old_cwd = os.getcwd()
+        os.chdir(decoy_root)
+        try:
+            cmd, safe_cwd = office_state._safe_thebees_cmd("--help")
+            env = {**os.environ, "PYTHONSAFEPATH": "1"}
+            proc = office_state.subprocess.run(cmd, cwd=safe_cwd, env=env, capture_output=True, text=True, timeout=15)
+            self.assertFalse(marker.exists(), f"decoy package in cwd executed! stdout={proc.stdout!r}")
+        finally:
+            os.chdir(old_cwd)
+
+    def test_office_addon_install_uninstall_and_auto_install_flow(self):
+        info_uv = selfupdate.InstallInfo(
+            mode="local", repo=str(REPO_ROOT), vcs_url="", requested_revision="", commit_id="",
+            editable=True, installer="uv", uv_tool=False, python_exe="/usr/bin/python3",
+        )
+        cmd = office_addon.install_command(info_uv, which=lambda _: "/usr/local/bin/uv", has_pip=False)
+        self.assertEqual(cmd[:5], ["/usr/local/bin/uv", "pip", "install", "--python", "/usr/bin/python3"])
+        self.assertIn("--no-deps", cmd)
+        self.assertIn("-e", cmd)
+        self.assertTrue(cmd[-1].endswith(os.path.join("apps", "office")))
+
+        un_cmd = office_addon.uninstall_command(info_uv, which=lambda _: "/usr/local/bin/uv", has_pip=False)
+        self.assertEqual(un_cmd, ["/usr/local/bin/uv", "pip", "uninstall", "--python", "/usr/bin/python3", "thebees-office"])
+
+        info_pip = selfupdate.InstallInfo(
+            mode="local", repo=str(REPO_ROOT), vcs_url="", requested_revision="", commit_id="",
+            editable=False, installer="pip", uv_tool=False, python_exe="/usr/bin/python3",
+        )
+        pip_cmd = office_addon.install_command(info_pip, which=lambda _: None, has_pip=True)
+        self.assertEqual(pip_cmd[:5], ["/usr/bin/python3", "-m", "pip", "install", "--no-deps"])
+        self.assertNotIn("-e", pip_cmd)
+
+        # Bare `thebees office` when NOT installed runs install_addon() then launches run_office()
+        parser = cli.build_parser()
+        args = parser.parse_args(["office", "--demo", "--no-open"])
+        calls = []
+        with mock.patch.object(office_addon, "is_installed", return_value=False), \
+             mock.patch.object(office_addon, "install_addon", side_effect=lambda: calls.append("install") or 0), \
+             mock.patch.object(office_server, "run_office", side_effect=lambda a: calls.append(("run", a.demo)) or 0):
+            rc = office_addon.run_office_command(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["install", ("run", True)])
+
+        # Bare `thebees office` when ALREADY installed skips install and launches directly
+        calls.clear()
+        with mock.patch.object(office_addon, "is_installed", return_value=True), \
+             mock.patch.object(office_addon, "install_addon", side_effect=lambda: calls.append("install") or 0), \
+             mock.patch.object(office_server, "run_office", side_effect=lambda a: calls.append("run") or 0):
+            rc = office_addon.run_office_command(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["run"])
+
+        # Explicit `thebees office install` installs without launching server
+        install_args = parser.parse_args(["office", "install"])
+        calls.clear()
+        with mock.patch.object(office_addon, "install_addon", side_effect=lambda: calls.append("install") or 0), \
+             mock.patch.object(office_server, "run_office", side_effect=lambda a: calls.append("run") or 0):
+            rc = office_addon.run_office_command(install_args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["install"])
+
+        # Explicit `thebees office uninstall` calls uninstall_addon()
+        uninstall_args = parser.parse_args(["office", "uninstall"])
+        calls.clear()
+        with mock.patch.object(office_addon, "uninstall_addon", side_effect=lambda: calls.append("uninstall") or 0):
+            rc = office_addon.run_office_command(uninstall_args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["uninstall"])
+
+        # Worker refusal applies to install and uninstall too
+        os.environ["THEBEES_AGENT"] = "worker-a"
+        self.assertEqual(cli.main(["office", "install"]), 2)
+        self.assertEqual(cli.main(["office", "uninstall"]), 2)
+        os.environ.pop("THEBEES_AGENT", None)
 
     def test_cli_office_parser_and_worker_refusal(self):
         parser = cli.build_parser()

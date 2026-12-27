@@ -107,17 +107,20 @@ const el = {
 };
 
 let latestSnapshot = null;
-let inspectedRef = null;
+let lastMode = null;
+let inspectedRef = null; // { roomName, agentName, mode }
 let inspectedDetail = null;
 let inspectedTab = "rundown";
 let inspectedPostIdx = 0;
 let roomRundownName = null;
+let roomRundownMode = null;
 let roomRundownDetail = null;
 let hireRoomName = null;
+let hireMode = null;
 let kanbanRoomName = null;
 let attentionCursor = 0;
-let pendingSlapAction = null; // { kind: "nudge"|"restart", room, agent, expiresAt }
-let voiceTarget = null; // { room, agent }
+let pendingSlapAction = null; // { room, agent, mode, expiresAt }
+let voiceTarget = null; // { room, agent, mode }
 let speechRec = null;
 let speechActive = false;
 let stopArmed = false;
@@ -134,7 +137,8 @@ function escapeHtml(text) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function showToast(text, duration = 1100) {
@@ -145,13 +149,16 @@ function showToast(text, duration = 1100) {
 }
 
 async function postAction(payload) {
+  const wire = payload.action === "set_mode"
+    ? payload
+    : { mode: payload.mode || latestSnapshot?.mode || "", ...payload };
   const res = await fetch("/api/action", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Office-Token": CSRF_TOKEN,
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(wire),
   });
   const data = await res.json().catch(() => ({ ok: false, error: "bad server response" }));
   if (!res.ok || !data.ok) {
@@ -198,30 +205,18 @@ const scene = new OfficeScene(el.canvas, audio, {
       showToast(`${quip} (${member.agent} BLOCKED) · Press E to Inspect / Restart`, 2400);
       return;
     }
-    if (!room.archived && member.state === "waiting") {
-      if (slapNudgeEnabled) {
-        showToast(`${quip} · NUDGING @${member.agent.toUpperCase()}`, 1400);
-        try {
-          await postAction({
-            action: "nudge",
-            room: room.room,
-            agent: member.agent,
-            body: `Boss dropped by your desk: ${quip}`,
-          });
-        } catch (err) {
-          showToast(`Nudge failed: ${err.message}`, 1800);
-        }
-        return;
-      }
-      pendingSlapAction = { kind: "nudge", room: room.room, agent: member.agent, expiresAt: Date.now() + 5000 };
+    if (!room.archived && member.state === "waiting" && !slapNudgeEnabled) {
+      pendingSlapAction = { room: room.room, agent: member.agent, mode: latestSnapshot?.mode || "", expiresAt: Date.now() + 5000 };
       showToast(`${quip} (${member.agent} IDLE) · Press G to Nudge`, 4800);
       return;
     }
-    showToast(`${quip} (${member.agent})`, 1100);
-    if (slapNudgeEnabled && !room.archived && member.state !== "retired") {
+    const willNudge = slapNudgeEnabled && !room.archived && member.state !== "retired";
+    showToast(willNudge ? `${quip} · NUDGING @${member.agent.toUpperCase()}` : `${quip} (${member.agent})`, willNudge ? 1400 : 1100);
+    if (willNudge) {
       try {
         await postAction({
           action: "nudge",
+          mode: latestSnapshot?.mode || "",
           room: room.room,
           agent: member.agent,
           body: `Boss dropped by your desk: ${quip}`,
@@ -272,8 +267,9 @@ function openWorkerInspect(roomName, agentName, prefillDirective = "") {
   el.roomOverlay.classList.add("hidden");
   el.kanbanOverlay.classList.add("hidden");
   roomRundownName = null;
+  roomRundownMode = null;
   kanbanRoomName = null;
-  inspectedRef = { roomName, agentName };
+  inspectedRef = { roomName, agentName, mode: latestSnapshot?.mode || "" };
   inspectedDetail = null;
   inspectedTab = "rundown";
   inspectedPostIdx = 0;
@@ -314,6 +310,7 @@ function openHireModal(roomName) {
   }
   closeOverlays();
   hireRoomName = target;
+  hireMode = latestSnapshot?.mode || "";
   el.hireRoomPill.textContent = `OPEN SEAT · ${target.toUpperCase()}`;
   el.hireAgent.value = "";
   el.hireTrack.value = "";
@@ -419,7 +416,7 @@ function startPushToTalk() {
     return;
   }
 
-  voiceTarget = target;
+  voiceTarget = { ...target, mode: latestSnapshot?.mode || "" };
   scene.setInspecting(true);
   el.voiceBar.classList.remove("hidden");
   el.voiceInput.value = "";
@@ -507,6 +504,7 @@ function openRoomRundown(roomName) {
   el.inspectOverlay.classList.add("hidden");
   inspectedRef = null;
   roomRundownName = target;
+  roomRundownMode = latestSnapshot?.mode || "";
   roomRundownDetail = (latestSnapshot?.rooms || []).find((r) => r.room === target) || null;
   scene.setInspecting(true);
   audio.playInspect(true);
@@ -577,8 +575,10 @@ function closeOverlays() {
   inspectedRef = null;
   inspectedDetail = null;
   roomRundownName = null;
+  roomRundownMode = null;
   roomRundownDetail = null;
   hireRoomName = null;
+  hireMode = null;
   kanbanRoomName = null;
   voiceTarget = null;
   stopArmed = false;
@@ -759,6 +759,11 @@ function renderInspect() {
 }
 
 function updateHud(snap) {
+  if (lastMode !== null && snap.mode !== lastMode) {
+    pendingSlapAction = null;
+    if (isAnyOverlayOpen()) closeOverlays();
+  }
+  lastMode = snap.mode;
   latestSnapshot = snap;
   const isDemo = snap.mode === "demo";
   el.modeBadge.textContent = isDemo ? "DEMO FLOOR" : (snap.redis_available ? "LIVE REDIS" : "REDIS OFFLINE");
@@ -891,7 +896,7 @@ el.voiceForm.addEventListener("submit", async (e) => {
   const target = voiceTarget;
   closeOverlays();
   try {
-    await postAction({ action: "send", room: target.room, agent: target.agent, to: `@${target.agent}`, body });
+    await postAction({ action: "send", mode: target.mode, room: target.room, agent: target.agent, to: `@${target.agent}`, body });
     showToast(`🎙 SENT TO @${target.agent.toUpperCase()}`, 1500);
   } catch (err) {
     showToast(`Send failed: ${err.message}`, 2000);
@@ -906,6 +911,7 @@ el.hireForm.addEventListener("submit", async (e) => {
   try {
     const res = await postAction({
       action: "spawn",
+      mode: hireMode,
       room: hireRoomName,
       agent: el.hireAgent.value.trim(),
       role: el.hireRole.value,
@@ -943,7 +949,7 @@ el.rrBroadcastForm.addEventListener("submit", async (e) => {
   if (!body) return;
   el.rrBroadcastInput.value = "";
   try {
-    await postAction({ action: "send", room: roomRundownName, to: "all", body });
+    await postAction({ action: "send", mode: roomRundownMode, room: roomRundownName, to: "all", body });
     showToast(`BROADCAST SENT TO ${roomRundownName.toUpperCase()}`, 1400);
     fetchRoomDetail(roomRundownName);
   } catch (err) {
@@ -971,6 +977,7 @@ el.directiveForm.addEventListener("submit", async (e) => {
   try {
     await postAction({
       action: "send",
+      mode: inspectedRef.mode,
       room: inspectedRef.roomName,
       agent: inspectedRef.agentName,
       to: `@${inspectedRef.agentName}`,
@@ -985,7 +992,7 @@ el.directiveForm.addEventListener("submit", async (e) => {
 el.actNudge.addEventListener("click", async () => {
   if (!inspectedRef) return;
   try {
-    await postAction({ action: "nudge", room: inspectedRef.roomName, agent: inspectedRef.agentName });
+    await postAction({ action: "nudge", mode: inspectedRef.mode, room: inspectedRef.roomName, agent: inspectedRef.agentName });
     showToast(`NUDGED @${inspectedRef.agentName.toUpperCase()}`, 1300);
   } catch (err) {
     showToast(`Nudge failed: ${err.message}`, 2000);
@@ -1002,7 +1009,7 @@ el.actRestart.addEventListener("click", async () => {
   restartArmed = false;
   el.actRestart.textContent = "Restart";
   try {
-    await postAction({ action: "restart", room: inspectedRef.roomName, agent: inspectedRef.agentName });
+    await postAction({ action: "restart", mode: inspectedRef.mode, room: inspectedRef.roomName, agent: inspectedRef.agentName });
     showToast(`RESTARTED ${inspectedRef.agentName.toUpperCase()}`, 1500);
   } catch (err) {
     showToast(`Restart: ${err.message}`, 2400);
@@ -1014,7 +1021,7 @@ el.actUltra.addEventListener("click", async () => {
   const found = findWorker(inspectedRef.roomName, inspectedRef.agentName);
   if (!found) return;
   try {
-    const res = await postAction({ action: "ultra", room: found.room.room, enabled: !found.room.ultra });
+    const res = await postAction({ action: "ultra", mode: inspectedRef.mode, room: found.room.room, enabled: !found.room.ultra });
     showToast(res.ultra ? "★ ULTRA COOK ENGAGED!" : "ULTRA COOK OFF", 1400);
   } catch (err) {
     showToast(`Ultra failed: ${err.message}`, 2000);
@@ -1033,7 +1040,7 @@ el.actStop.addEventListener("click", async () => {
   el.actStop.textContent = "Stop Worker";
   el.actRestart.textContent = "Restart";
   try {
-    await postAction({ action: "stop", room: inspectedRef.roomName, agent: inspectedRef.agentName });
+    await postAction({ action: "stop", mode: inspectedRef.mode, room: inspectedRef.roomName, agent: inspectedRef.agentName });
     showToast(`STOPPED ${inspectedRef.agentName.toUpperCase()}`, 1600);
   } catch (err) {
     showToast(`Stop failed: ${err.message}`, 2000);
@@ -1105,7 +1112,7 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     const act = pendingSlapAction;
     pendingSlapAction = null;
-    postAction({ action: "nudge", room: act.room, agent: act.agent })
+    postAction({ action: "nudge", mode: act.mode, room: act.room, agent: act.agent })
       .then(() => showToast(`NUDGED ${act.agent.toUpperCase()}`, 1500))
       .catch((err) => showToast(`Nudge failed: ${err.message}`, 2200));
     return;

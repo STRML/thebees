@@ -12,20 +12,19 @@ A walkable, first-person 3D Severance-style office floor wired straight into you
 - **Push-to-Talk (`Hold V`) & State-Aware Slap (`F` / `Click`):** Hold `V` behind any desk to dictate a directive via the browser's Web Speech API (note: some browsers send Web Speech audio to a vendor speech service; an editable quick-type fallback is used when unavailable), release `V` to review, and hit `Enter` to send. Throwing hands spins their chair and bursts sticky notes; slapping an idle (`waiting`) worker arms a 5s `G` quick-nudge while restarts stay behind Inspect's two-click confirmation.
 - **Break Room & Archive Wing:** South end has a kitchenette (press `E` on the espresso machine to hold a coffee mug while walking!) and a live **Headroom Quota TV**; north end has the Severed Floor elevator with archived run plaques.
 
-## Install & Run
-
-From a repo checkout (editable install of `thebees` discovers `apps/office/src` automatically):
+## Install, Launch & Uninstall
 
 ```bash
-thebees office            # live Redis floor
+thebees office            # installs the optional addon if needed, starts the server, and opens your browser
 thebees office --demo     # interactive 3-room demo floor (great with 0 active swarms)
 thebees office --room R   # focus on one room
+thebees office install    # install the optional addon without launching
+thebees office uninstall  # remove the optional addon cleanly
 ```
 
-To install as a standalone optional package:
+You can also run the standalone entrypoint directly once installed:
 
 ```bash
-pip install -e ./apps/office
 thebees-office --demo
 ```
 

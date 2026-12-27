@@ -12,7 +12,7 @@ import time
 import zlib
 from typing import Any
 
-from thebees import board, config as thebees_config, hive, personality, store
+from thebees import board, config as thebees_config, personality, store
 
 MAX_LIVE_ROOMS = 12
 MAX_ARCHIVED_ROOMS = 4
@@ -122,8 +122,6 @@ def _appearance_for(
         "tie": pal["tie"] if family != "other" else TIE_TONES[pick(25) % len(TIE_TONES)],
         "accent": pal["accent"] if family != "other" else personality.ACCENTS[who.accent],
         "accessory": accessory,
-        "temper": who.temper,
-        "blink": who.blink,
         "phase": who.phase,
     }
 
@@ -176,20 +174,19 @@ def _parse_posts(
     return posts
 
 
-def _member_posts(posts: list[dict[str, Any]], agent: str) -> list[dict[str, Any]]:
+def _member_posts(posts: list[dict[str, Any]], agent: str, *, limit: int = 12) -> list[dict[str, Any]]:
     out = []
     for post in reversed(posts):
         to_tokens = {tok.strip().lstrip("@") for tok in post.get("to", "").split(",") if tok.strip()}
         if post.get("from") == agent or agent in to_tokens or "all" in to_tokens:
             out.append(post)
-        if len(out) >= 12:
+        if len(out) >= limit:
             break
     return out
 
 
-def _member_attention(member: dict[str, Any], room_posts: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _member_attention(member: dict[str, Any]) -> dict[str, Any] | None:
     """Flag workers that are actually blocked/stalled and may need human intervention."""
-    del room_posts
     if member.get("state") == "blocked":
         reason = member.get("failure_reason") or member.get("doing") or "Worker is blocked"
         return {"priority": 1, "kind": "blocked", "label": "BLOCKED", "reason": reason[:140]}
@@ -213,17 +210,8 @@ def _collect_attention_queue(rooms: list[dict[str, Any]]) -> list[dict[str, Any]
     return queue
 
 
-def _task_progress(members: list[dict[str, Any]]) -> dict[str, int]:
-    actionable = [
-        m for m in members
-        if m.get("role") != "coordinator" and m.get("role") not in hive.READONLY_ROLES
-    ]
-    done = sum(1 for m in actionable if m.get("state") == "retired")
-    return {"done": done, "total": len(actionable)}
-
-
 def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, base_row: dict | None = None) -> dict[str, Any]:
-    title, ultra, goal, goal_subtitle = board.fetch_meta_header(r, room_name, archive_id=archive_id)
+    title, ultra, goal, _goal_subtitle = board.fetch_meta_header(r, room_name, archive_id=archive_id)
     members_map = board.fetch_members(r, room_name, archive_id=archive_id)
     stream = store.archive_stream(archive_id) if archive_id else store.k_stream(room_name)
     try:
@@ -234,7 +222,7 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
     posts = _parse_posts(raw_entries)
 
     verdict_by_agent: dict[str, dict[str, Any]] = {}
-    verdict_summary = {"pass": 0, "changes_needed": 0, "pending": 0, "total": 0}
+    verdict_summary = {"pass": 0, "changes_needed": 0, "total": 0}
     if not archive_id:
         try:
             latest = store.latest_verdict_by_verifier(r, room_name)
@@ -251,14 +239,11 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
                         verdict_summary["pass"] += 1
                     elif st == "CHANGES_NEEDED":
                         verdict_summary["changes_needed"] += 1
-                    else:
-                        verdict_summary["pending"] += 1
         except (store.redis_errors("RedisError"), KeyError, TypeError, ValueError):
             verdict_by_agent = {}
 
     members_list: list[dict[str, Any]] = []
     total_cost = 0.0
-    total_tokens = 0
     for agent_name, info in members_map.items():
         present = bool(info.get("present"))
         shown = "retired" if archive_id else store.shown_state(info.get("state"), present)
@@ -268,7 +253,6 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
         in_tok = _safe_int(info.get("input_tokens"))
         out_tok = _safe_int(info.get("output_tokens"))
         total_cost += cost_usd
-        total_tokens += in_tok + out_tok
         log_lines = [] if archive_id else _read_member_log(room_name, agent_name)
         notes = "" if archive_id else _read_member_notes(r, room_name, agent_name)
         member_dict = {
@@ -277,7 +261,6 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
             "track": info.get("track", "") or "",
             "harness": info.get("harness", "") or "",
             "model": info.get("model", "") or "",
-            "effort": info.get("effort", "") or "",
             "lens": info.get("lens", "") or "",
             "workspace": info.get("workspace", "") or "",
             "state": shown,
@@ -286,7 +269,6 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
             "cost_usd": round(cost_usd, 4),
             "input_tokens": in_tok,
             "output_tokens": out_tok,
-            "failure_kind": info.get("failure_kind", "") or "",
             "failure_reason": info.get("failure_reason", "") or "",
             "groups": info.get("groups", []),
             "verdict": verdict_by_agent.get(agent_name),
@@ -302,7 +284,7 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
             "notes": notes,
             "recent_posts": _member_posts(posts, agent_name),
         }
-        member_dict["attention"] = None if archive_id else _member_attention(member_dict, posts)
+        member_dict["attention"] = None if archive_id else _member_attention(member_dict)
         members_list.append(member_dict)
 
     members_list.sort(
@@ -326,16 +308,11 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
         "archived": bool(archive_id),
         "title": title or (base_row or {}).get("title", "") or room_name,
         "goal": goal,
-        "goal_subtitle": goal_subtitle,
         "ultra": bool(ultra),
-        "stalled": bool((base_row or {}).get("stalled", False)),
         "messages": _safe_int((base_row or {}).get("messages", len(posts))),
-        "last_activity": (base_row or {}).get("last_activity") or "",
         "counts": counts,
-        "task_progress": _task_progress(members_list),
         "verdicts": verdict_summary,
         "cost_usd": round(total_cost, 4),
-        "total_tokens": total_tokens,
         "members": members_list,
         "posts": posts,
     }
@@ -363,13 +340,6 @@ def _extract_window_pcts(windows: Any) -> tuple[float | None, float | None]:
                 pct_5h = pct
             elif length_h > 12.0 and pct_7d is None:
                 pct_7d = pct
-    elif isinstance(windows, dict):
-        w5 = windows.get("5h")
-        w7 = windows.get("7d")
-        if isinstance(w5, dict) and w5.get("used_pct") is not None:
-            pct_5h = round(_safe_float(w5.get("used_pct")), 1)
-        if isinstance(w7, dict) and w7.get("used_pct") is not None:
-            pct_7d = round(_safe_float(w7.get("used_pct")), 1)
     return pct_5h, pct_7d
 
 
@@ -422,7 +392,6 @@ def build_live_snapshot(
     r,
     *,
     room_filter: str | None = None,
-    include_archived: bool = True,
     include_headroom: bool = True,
 ) -> dict[str, Any]:
     """Build a JSON-serializable snapshot of the live thebees office floor."""
@@ -433,14 +402,18 @@ def build_live_snapshot(
         if not valid_filter:
             live_rows = []
         else:
-            resolved_filter = store.moved_to(r, valid_filter)
-            filtered = [row for row in live_rows if row["room"] == resolved_filter]
-            if filtered:
-                live_rows = filtered
-            elif _is_live_room(r, resolved_filter):
-                live_rows = [{"room": resolved_filter, "title": "", "messages": 0, "stalled": False}]
-            else:
+            moved = _valid_path_id(store.moved_to(r, valid_filter))
+            if not moved:
                 live_rows = []
+            else:
+                resolved_filter = moved
+                filtered = [row for row in live_rows if row["room"] == resolved_filter]
+                if filtered:
+                    live_rows = filtered
+                elif _is_live_room(r, resolved_filter):
+                    live_rows = [{"room": resolved_filter, "title": "", "messages": 0}]
+                else:
+                    live_rows = []
 
     rooms = [
         _build_room_payload(r, row["room"], base_row=row)
@@ -448,7 +421,7 @@ def build_live_snapshot(
     ]
 
     archived_rooms: list[dict[str, Any]] = []
-    if include_archived and not room_filter:
+    if not room_filter:
         try:
             for row in store.list_archived(r)[:MAX_ARCHIVED_ROOMS]:
                 archived_rooms.append(
@@ -521,7 +494,6 @@ class DemoFloor:
                 "track": track,
                 "harness": harness,
                 "model": model,
-                "effort": "high",
                 "lens": lens,
                 "workspace": f"/workspace/{room}/{agent}",
                 "state": state,
@@ -530,7 +502,6 @@ class DemoFloor:
                 "cost_usd": cost,
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
-                "failure_kind": "rate_limit" if state == "blocked" else "",
                 "failure_reason": failure_reason,
                 "groups": [track] if track else [],
                 "verdict": verdict,
@@ -767,9 +738,9 @@ class DemoFloor:
         ]
 
         rooms = [
-            self._pack_room("rootfall", "ROOTFALL", "Ship Hub/v6 capture + AimSwing shader pass", "Sprint 14 · 60fps target", False, r1_members, r1_posts),
-            self._pack_room("payment-core", "PAYMENT CORE", "Close refund ledger idempotency race", "P0 release blocker", True, r2_members, r2_posts),
-            self._pack_room("black-gold", "BLACK GOLD", "Playtest doorway walkproof & release build", "QA sweep", False, r3_members, r3_posts),
+            self._pack_room("rootfall", "ROOTFALL", "Ship Hub/v6 capture + AimSwing shader pass", False, r1_members, r1_posts),
+            self._pack_room("payment-core", "PAYMENT CORE", "Close refund ledger idempotency race", True, r2_members, r2_posts),
+            self._pack_room("black-gold", "BLACK GOLD", "Playtest doorway walkproof & release build", False, r3_members, r3_posts),
         ]
         return rooms
 
@@ -782,16 +753,11 @@ class DemoFloor:
                 "archived": True,
                 "title": "QUEENS HUB V2",
                 "goal": "Local SQLite Queens mesh & SSE reconnect",
-                "goal_subtitle": "Archived · 4/4 PASS",
                 "ultra": False,
-                "stalled": False,
                 "messages": 64,
-                "last_activity": "Yesterday",
                 "counts": {"working": 0, "waiting": 0, "blocked": 0, "gone": 0, "retired": 4, "total": 4},
-                "task_progress": {"done": 3, "total": 3},
-                "verdicts": {"pass": 2, "changes_needed": 0, "pending": 0, "total": 2},
+                "verdicts": {"pass": 2, "changes_needed": 0, "total": 2},
                 "cost_usd": 3.84,
-                "total_tokens": 512000,
                 "members": [],
                 "posts": [],
             },
@@ -801,16 +767,11 @@ class DemoFloor:
                 "archived": True,
                 "title": "PR #111 GAUNTLET",
                 "goal": "Archive agy worker transcripts after read-only turns",
-                "goal_subtitle": "Archived · 3/3 PASS",
                 "ultra": False,
-                "stalled": False,
                 "messages": 41,
-                "last_activity": "2d ago",
                 "counts": {"working": 0, "waiting": 0, "blocked": 0, "gone": 0, "retired": 3, "total": 3},
-                "task_progress": {"done": 1, "total": 1},
-                "verdicts": {"pass": 3, "changes_needed": 0, "pending": 0, "total": 3},
+                "verdicts": {"pass": 3, "changes_needed": 0, "total": 3},
                 "cost_usd": 1.92,
-                "total_tokens": 274000,
                 "members": [],
                 "posts": [],
             },
@@ -821,14 +782,13 @@ class DemoFloor:
         room: str,
         title: str,
         goal: str,
-        subtitle: str,
         ultra: bool,
         members: list[dict[str, Any]],
         posts: list[dict[str, Any]],
     ) -> dict[str, Any]:
         for m in members:
             m["recent_posts"] = _member_posts(posts, m["agent"])
-            m["attention"] = _member_attention(m, posts)
+            m["attention"] = _member_attention(m)
         counts = {
             "working": sum(1 for m in members if m["state"] == "working"),
             "waiting": sum(1 for m in members if m["state"] == "waiting"),
@@ -845,16 +805,11 @@ class DemoFloor:
             "archived": False,
             "title": title,
             "goal": goal,
-            "goal_subtitle": subtitle,
             "ultra": ultra,
-            "stalled": False,
             "messages": len(posts),
-            "last_activity": "just now",
             "counts": counts,
-            "task_progress": _task_progress(members),
-            "verdicts": {"pass": v_pass, "changes_needed": v_chg, "pending": 0, "total": v_pass + v_chg},
+            "verdicts": {"pass": v_pass, "changes_needed": v_chg, "total": v_pass + v_chg},
             "cost_usd": round(sum(m["cost_usd"] for m in members), 4),
-            "total_tokens": sum(m["input_tokens"] + m["output_tokens"] for m in members),
             "members": members,
             "posts": posts,
         }
@@ -864,7 +819,7 @@ class DemoFloor:
         posts = rm["posts"]
         for m in members:
             m["recent_posts"] = _member_posts(posts, m["agent"])
-            m["attention"] = _member_attention(m, posts)
+            m["attention"] = _member_attention(m)
             is_coord = m["role"] == "coordinator"
             m["appearance"] = _appearance_for(
                 rm["room"],
@@ -883,9 +838,7 @@ class DemoFloor:
             "total": len(members),
         }
         rm["messages"] = len(posts)
-        rm["task_progress"] = _task_progress(members)
         rm["cost_usd"] = round(sum(m["cost_usd"] for m in members), 4)
-        rm["total_tokens"] = sum(m["input_tokens"] + m["output_tokens"] for m in members)
 
     def snapshot(self, *, focus_room: str = "") -> dict[str, Any]:
         with self._lock:
@@ -947,13 +900,11 @@ class DemoFloor:
                     "room": rm["room"],
                     "title": rm["title"],
                     "goal": rm["goal"],
-                    "goal_subtitle": rm["goal_subtitle"],
                     "ultra": rm["ultra"],
                 },
                 "member": copy.deepcopy(m),
                 "log_full": list(m["log_tail"]),
                 "posts": list(m["recent_posts"]),
-                "room_posts": list(rm["posts"]),
             }
 
     def room_rundown(self, room_name: str) -> tuple[int, dict[str, Any]]:
@@ -1011,7 +962,6 @@ class DemoFloor:
                     "track": track,
                     "harness": harness,
                     "model": model,
-                    "effort": "high",
                     "lens": lens,
                     "workspace": str(payload.get("workspace") or f"/workspace/{room_name}/{agent_id}")[:240],
                     "state": "working",
@@ -1020,7 +970,6 @@ class DemoFloor:
                     "cost_usd": 0.0,
                     "input_tokens": 0,
                     "output_tokens": 0,
-                    "failure_kind": "",
                     "failure_reason": "",
                     "groups": [track] if track else [],
                     "verdict": None,
@@ -1137,7 +1086,6 @@ class DemoFloor:
             if action == "restart":
                 member["state"] = "working"
                 member["present"] = True
-                member["failure_kind"] = ""
                 member["failure_reason"] = ""
                 member["doing"] = "Freshly restarted — back at keyboard"
                 member["log_tail"].append(f"[{stamp}] Restarted from thebees Office; resuming session.")
@@ -1180,14 +1128,8 @@ def build_live_worker_rundown(r, raw_room: str, raw_agent: str) -> tuple[int, di
     except store.redis_errors("RedisError"):
         raw_entries = []
     full_posts = _parse_posts(raw_entries, limit=MAX_RUNDOWN_POSTS, body_limit=0)
-    member_posts = [
-        p for p in reversed(full_posts)
-        if p.get("from") == agent
-        or agent in {tok.strip().lstrip("@") for tok in p.get("to", "").split(",") if tok.strip()}
-        or "all" in {tok.strip().lstrip("@") for tok in p.get("to", "").split(",") if tok.strip()}
-    ][:30]
+    member_posts = _member_posts(full_posts, agent, limit=30)
 
-    # Attach full untruncated latest verdict body when present
     if member.get("verdict"):
         for p in reversed(full_posts):
             if p.get("from") == agent and p.get("kind") == "verdict":
@@ -1201,13 +1143,11 @@ def build_live_worker_rundown(r, raw_room: str, raw_agent: str) -> tuple[int, di
             "room": payload["room"],
             "title": payload["title"],
             "goal": payload["goal"],
-            "goal_subtitle": payload["goal_subtitle"],
             "ultra": payload["ultra"],
         },
         "member": member,
         "log_full": log_full,
         "posts": member_posts,
-        "room_posts": full_posts,
     }
 
 
@@ -1228,6 +1168,19 @@ def build_live_room_rundown(r, raw_room: str) -> tuple[int, dict[str, Any]]:
         raw_entries = []
     payload["posts"] = _parse_posts(raw_entries, limit=MAX_RUNDOWN_POSTS, body_limit=0)
     return 200, {"ok": True, "room": payload}
+
+
+def _safe_thebees_cmd(*subargs: str) -> tuple[list[str], str]:
+    """Build an isolated `[sys.executable, (-P), -m, 'thebees', ...]` argv and safe cwd.
+
+    Prevents a decoy `./thebees/` package in the server's working directory from hijacking `spawn`/`restart`.
+    """
+    cmd = [sys.executable]
+    if sys.version_info >= (3, 11):
+        cmd.append("-P")
+    cmd.extend(["-m", "thebees", *subargs])
+    safe_cwd = os.path.dirname(os.path.abspath(sys.executable)) or "/"
+    return cmd, safe_cwd
 
 
 def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str | None = None) -> tuple[int, dict[str, Any]]:
@@ -1280,21 +1233,21 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
         except Exception:  # noqa: BLE001
             return 400, {"ok": False, "error": f"invalid recipient: {target!r}"}
         fields = store.make_fields(sender, target, body, kind="msg", topic=("nudge" if action == "nudge" else ""))
-        receipt = r.xadd(store.k_stream(room), fields)
-        return 200, {"ok": True, "room": room, "id": receipt, "to": target}
+        actual_room, receipt = store.append_post(r, room, fields)
+        return 200, {"ok": True, "room": actual_room, "id": receipt, "to": target}
 
     if action == "stop":
         if not agent or agent == "all":
             return 400, {"ok": False, "error": "specify a single worker agent to stop"}
-        receipt = r.xadd(store.k_stream(room), store.make_fields(sender, agent, store.SHUTDOWN))
+        actual_room, receipt = store.append_post(r, room, store.make_fields(sender, agent, store.SHUTDOWN))
         from thebees import spawn
 
         reason = str(payload.get("reason") or "Stopped from thebees Office.").strip()[:500]
         try:
-            spawn.write_stop_sentinels(room, agent, reason, r=r)
+            spawn.write_stop_sentinels(actual_room, agent, reason, r=r)
         except OSError as exc:
-            return 200, {"ok": True, "room": room, "stopped": agent, "id": receipt, "warning": str(exc)}
-        return 200, {"ok": True, "room": room, "stopped": agent, "id": receipt}
+            return 200, {"ok": True, "room": actual_room, "stopped": agent, "id": receipt, "warning": str(exc)}
+        return 200, {"ok": True, "room": actual_room, "stopped": agent, "id": receipt}
 
     if action == "spawn":
         if not agent or agent == "all":
@@ -1304,36 +1257,46 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
         role = str(payload.get("role") or "worker").strip()
         if role not in ALLOWED_SPAWN_ROLES:
             return 400, {"ok": False, "error": f"unsupported role {role!r}"}
-        lens = str(payload.get("lens") or "").strip()
+        raw_lens = payload.get("lens")
+        if raw_lens is not None and not isinstance(raw_lens, str):
+            return 400, {"ok": False, "error": "lens must be a string"}
+        lens = (raw_lens or "").strip()
         if lens and lens not in ALLOWED_SPAWN_LENSES:
             return 400, {"ok": False, "error": f"unknown lens {lens!r}"}
         raw_brief = payload.get("brief")
         if not isinstance(raw_brief, str) or not raw_brief.strip():
             return 400, {"ok": False, "error": "brief is required to hire a worker"}
         brief = raw_brief.strip()[:MAX_BODY_CHARS]
-        track = str(payload.get("track") or "").strip()[:80]
+        raw_track = payload.get("track")
+        if raw_track is not None and not isinstance(raw_track, str):
+            return 400, {"ok": False, "error": "track must be a string"}
+        track = (raw_track or "").strip()[:80]
         if track.startswith("-"):
             return 400, {"ok": False, "error": "track cannot start with '-'"}
-        workspace = str(payload.get("workspace") or "").strip()
+        raw_workspace = payload.get("workspace")
+        if raw_workspace is not None and not isinstance(raw_workspace, str):
+            return 400, {"ok": False, "error": "workspace must be a string"}
+        workspace = (raw_workspace or "").strip()
         if workspace:
             if workspace.startswith("-") or not os.path.isdir(workspace):
                 return 400, {"ok": False, "error": f"workspace directory not found: {workspace!r}"}
-        cmd = [
-            sys.executable, "-m", "thebees", "--room", room,
-            "spawn", "--as", agent, "--role", role, "--from", sender, "--brief", "-",
-        ]
+        else:
+            workspace = os.getcwd()
+        subargs = ["--room", room, "spawn", "--as", agent, "--role", role, "--from", sender, "--brief", "-"]
         if lens:
-            cmd.extend(["--lens", lens])
+            subargs.extend(["--lens", lens])
         if track:
-            cmd.extend(["--track", track])
-        if workspace:
-            cmd.extend(["--workspace", workspace])
+            subargs.extend(["--track", track])
+        if workspace and not workspace.startswith("-"):
+            subargs.extend(["--workspace", workspace])
+        cmd, safe_cwd = _safe_thebees_cmd(*subargs)
         child_env = dict(os.environ)
+        child_env["PYTHONSAFEPATH"] = "1"
         if redis_url:
             child_env["THEBEES_REDIS_URL"] = redis_url
         try:
             proc = subprocess.run(
-                cmd, input=brief, capture_output=True, text=True, timeout=95, check=False, env=child_env,
+                cmd, input=brief, capture_output=True, text=True, timeout=95, check=False, env=child_env, cwd=safe_cwd,
             )
         except subprocess.TimeoutExpired:
             return 504, {"ok": False, "error": f"spawn timed out for {agent}"}
@@ -1347,15 +1310,17 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
             return 400, {"ok": False, "error": "specify a worker agent to restart"}
         if not r.exists(store.k_member(room, agent), store.k_presence(room, agent)):
             return 404, {"ok": False, "error": f"worker '{agent}' not found in '{room}'"}
-        cmd = [
-            sys.executable, "-m", "thebees", "--room", room,
-            "restart", agent, "--force", "--timeout", "15", "--confirm-timeout", "60",
-        ]
+        cmd, safe_cwd = _safe_thebees_cmd(
+            "--room", room, "restart", agent, "--force", "--timeout", "15", "--confirm-timeout", "60",
+        )
         child_env = dict(os.environ)
+        child_env["PYTHONSAFEPATH"] = "1"
         if redis_url:
             child_env["THEBEES_REDIS_URL"] = redis_url
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=85, check=False, env=child_env)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=85, check=False, env=child_env, cwd=safe_cwd,
+            )
         except subprocess.TimeoutExpired:
             return 504, {"ok": False, "error": f"restart timed out for {agent}"}
         if proc.returncode != 0:

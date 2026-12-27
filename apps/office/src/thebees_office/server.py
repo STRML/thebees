@@ -68,7 +68,6 @@ class OfficeRuntime:
         self.stop_event = threading.Event()
         self._notify = threading.Condition()
         self._version = 0
-        self._redis_error: str | None = None
 
     def _get_redis(self):
         if self._redis is not None:
@@ -97,20 +96,17 @@ class OfficeRuntime:
             snap = office_state.build_live_snapshot(
                 r,
                 room_filter=self.focus_room or None,
-                include_archived=True,
                 include_headroom=self.include_headroom,
             )
             snap["redis_available"] = True
-            self._redis_error = None
             return snap
         except (Exception, SystemExit) as exc:  # noqa: BLE001
-            self._redis_error = str(exc)
             return {
                 "mode": "live",
                 "ts_ms": int(time.time() * 1000),
                 "focus_room": self.focus_room,
                 "redis_available": False,
-                "redis_error": self._redis_error,
+                "redis_error": str(exc),
                 "totals": {"rooms": 0, "archived_rooms": 0, "workers": 0, "working": 0, "waiting": 0, "blocked": 0, "cost_usd": 0.0},
                 "rooms": [],
                 "archived_rooms": [],
@@ -151,6 +147,14 @@ class OfficeRuntime:
             self.demo_mode = mode == "demo"
             self.bump()
             return 200, {"ok": True, "mode": mode}
+
+        current_mode = "demo" if self.demo_mode else "live"
+        origin_mode = payload.get("mode")
+        if origin_mode != current_mode:
+            return 409, {
+                "ok": False,
+                "error": f"mode mismatch: view is {origin_mode!r}, server is in {current_mode!r} mode",
+            }
 
         if self.demo_mode:
             code, res = self.demo_floor.apply_action(action, payload)
@@ -199,12 +203,16 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
 
     def _reject_foreign_host_or_origin(self, *, check_origin: bool = False) -> bool:
         allowed = self._allowed_hosts()
-        host = (self.headers.get("Host") or "").strip().lower()
-        if host not in allowed:
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or hosts[0].strip().lower() not in allowed:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden Host header"})
             return True
         if check_origin:
-            origin = (self.headers.get("Origin") or "").strip().lower()
+            origins = self.headers.get_all("Origin") or []
+            if len(origins) > 1:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden Origin header"})
+                return True
+            origin = origins[0].strip().lower() if origins else ""
             if origin and origin not in {f"http://{h}" for h in allowed}:
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden Origin header"})
                 return True
@@ -218,7 +226,10 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         if frame_guard:
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+            )
         if status >= 400:
             self.send_header("Connection", "close")
             self.close_connection = True
@@ -344,7 +355,7 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         token = self.headers.get("X-Office-Token", "")
-        if not token or not secrets.compare_digest(token, self.runtime.csrf_token):
+        if not token or not token.isascii() or not secrets.compare_digest(token, self.runtime.csrf_token):
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "missing or invalid X-Office-Token"})
             return
         try:
@@ -415,8 +426,7 @@ def run_office(args) -> int:
         return 1
 
     actual_port = server.server_address[1]
-    url_host = f"[{host}]" if ":" in host else host
-    url = f"http://{url_host}:{actual_port}/"
+    url = f"http://{host}:{actual_port}/"
     mode_label = "DEMO FLOOR" if demo else f"LIVE ({_safe_redis_label(redis_url)})"
     print(f"thebees office [{mode_label}] -> {url}")
     print("  WASD move · Mouse look · E inspect monitor · R room rundown · F/Click throw hands · 1-9 jump bay · Tab minimap · Ctrl-C quit")

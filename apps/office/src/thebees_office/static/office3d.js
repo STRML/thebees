@@ -109,7 +109,6 @@ export class OfficeScene {
     this.particles = [];
     this.stickyGeo = new THREE.PlaneGeometry(0.11, 0.11);
     this.stickyMats = STICKY_COLORS.map((col) => new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide }));
-    this._ownedTextures = [];
     this.headroomTv = new HeadroomTvDisplay();
     this.layoutSig = "";
     this.floorBounds = { minX: -14, maxX: 14, minZ: -36, maxZ: 12 };
@@ -245,11 +244,6 @@ export class OfficeScene {
     window.addEventListener("keyup", (e) => {
       this.keys.delete(e.code);
     });
-  }
-
-  requestPointerLock() {
-    this.audio.unlock();
-    this.canvas.requestPointerLock?.();
   }
 
   exitPointerLock() {
@@ -423,18 +417,6 @@ export class OfficeScene {
           const att = member.attention;
           if (desk.attentionBeam) {
             desk.attentionBeam.visible = Boolean(att);
-            if (att) {
-              const bCol = att.kind === "blocked" ? "#ef4444" : att.kind === "changes_needed" ? "#f97316" : "#38bdf8";
-              desk.attentionBeamMat.color.set(bCol);
-              desk.attentionBeamMat.emissive.set(bCol);
-              if (desk._attLabel !== att.label && desk.attentionBeam.children[2]) {
-                desk._attLabel = att.label;
-                const spr = desk.attentionBeam.children[2];
-                spr.material.map?.dispose();
-                spr.material.map = createSignTexture(`! ${att.label}`, { bg: bCol, fg: "#ffffff", width: 256, height: 64 });
-                spr.material.needsUpdate = true;
-              }
-            }
           }
           const attTag = att ? ` · ! ${att.label}` : "";
           desk.interactable.sub = `${member.lens ? `lens:${member.lens}` : member.role} · ${member.state.toUpperCase()}${attTag}`;
@@ -866,7 +848,6 @@ export class OfficeScene {
     group.rotation.y = rotY;
     this.worldGroup.add(group);
 
-    // Cubicle privacy partitions (back + left/right wings) matching the video!
     const partH = 1.38;
     const partW = 1.76;
     const partD = 1.05;
@@ -994,10 +975,10 @@ export class OfficeScene {
     group.add(beacon);
 
     const att = member.attention;
-    const initAttCol = att?.kind === "blocked" ? "#ef4444" : att?.kind === "changes_needed" ? "#f97316" : "#38bdf8";
+    const blockedColor = "#ef4444";
     const attentionBeamMat = new THREE.MeshStandardMaterial({
-      color: initAttCol,
-      emissive: initAttCol,
+      color: blockedColor,
+      emissive: blockedColor,
       emissiveIntensity: 1.6,
       transparent: true,
       opacity: 0.34,
@@ -1008,8 +989,8 @@ export class OfficeScene {
     pillar.position.set(-0.08, 2.35, 0.12);
     const diamond = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), attentionBeamMat);
     diamond.position.set(-0.08, 2.25, 0.12);
-    const attTagTex = createSignTexture(att ? `! ${att.label}` : "! ALERT", {
-      bg: initAttCol, fg: "#ffffff", width: 256, height: 64,
+    const attTagTex = createSignTexture("! BLOCKED", {
+      bg: blockedColor, fg: "#ffffff", width: 256, height: 64,
     });
     const attTag = new THREE.Sprite(new THREE.SpriteMaterial({ map: attTagTex, transparent: true }));
     attTag.scale.set(0.68, 0.17, 1);
