@@ -1240,14 +1240,17 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
         if not agent or agent == "all":
             return 400, {"ok": False, "error": "specify a single worker agent to stop"}
         actual_room, receipt = store.append_post(r, room, store.make_fields(sender, agent, store.SHUTDOWN))
+        safe_room = _valid_path_id(actual_room)
+        if not safe_room:
+            return 400, {"ok": False, "error": "invalid target room after rollover"}
         from thebees import spawn
 
         reason = str(payload.get("reason") or "Stopped from thebees Office.").strip()[:500]
         try:
-            spawn.write_stop_sentinels(actual_room, agent, reason, r=r)
+            spawn.write_stop_sentinels(safe_room, agent, reason, r=r)
         except OSError as exc:
-            return 200, {"ok": True, "room": actual_room, "stopped": agent, "id": receipt, "warning": str(exc)}
-        return 200, {"ok": True, "room": actual_room, "stopped": agent, "id": receipt}
+            return 200, {"ok": True, "room": safe_room, "stopped": agent, "id": receipt, "warning": str(exc)}
+        return 200, {"ok": True, "room": safe_room, "stopped": agent, "id": receipt}
 
     if action == "spawn":
         if not agent or agent == "all":
@@ -1280,15 +1283,17 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
         if workspace:
             if workspace.startswith("-") or not os.path.isdir(workspace):
                 return 400, {"ok": False, "error": f"workspace directory not found: {workspace!r}"}
+            workspace = os.path.abspath(workspace)
         else:
             workspace = os.getcwd()
-        subargs = ["--room", room, "spawn", "--as", agent, "--role", role, "--from", sender, "--brief", "-"]
+        subargs = [
+            "--room", room, "spawn", "--as", agent, "--role", role,
+            "--from", sender, "--brief", "-", "--workspace", workspace,
+        ]
         if lens:
             subargs.extend(["--lens", lens])
         if track:
             subargs.extend(["--track", track])
-        if workspace and not workspace.startswith("-"):
-            subargs.extend(["--workspace", workspace])
         cmd, safe_cwd = _safe_thebees_cmd(*subargs)
         child_env = dict(os.environ)
         child_env["PYTHONSAFEPATH"] = "1"
@@ -1310,9 +1315,13 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
             return 400, {"ok": False, "error": "specify a worker agent to restart"}
         if not r.exists(store.k_member(room, agent), store.k_presence(room, agent)):
             return 404, {"ok": False, "error": f"worker '{agent}' not found in '{room}'"}
-        cmd, safe_cwd = _safe_thebees_cmd(
+        restart_args = [
             "--room", room, "restart", agent, "--force", "--timeout", "15", "--confirm-timeout", "60",
-        )
+        ]
+        recorded_ws = (r.hget(store.k_member(room, agent), "workspace") or "").strip()
+        if recorded_ws and not recorded_ws.startswith("-") and not os.path.isabs(recorded_ws) and os.path.isdir(recorded_ws):
+            restart_args.extend(["--workspace", os.path.abspath(recorded_ws)])
+        cmd, safe_cwd = _safe_thebees_cmd(*restart_args)
         child_env = dict(os.environ)
         child_env["PYTHONSAFEPATH"] = "1"
         if redis_url:

@@ -66,6 +66,7 @@ class OfficeRuntime:
         self.demo_floor = office_state.DemoFloor()
         self.csrf_token = secrets.token_urlsafe(24)
         self.stop_event = threading.Event()
+        self._mode_lock = threading.Lock()
         self._notify = threading.Condition()
         self._version = 0
 
@@ -144,11 +145,14 @@ class OfficeRuntime:
             mode = payload.get("mode")
             if mode not in ("demo", "live"):
                 return 400, {"ok": False, "error": "mode must be 'demo' or 'live'"}
-            self.demo_mode = mode == "demo"
+            with self._mode_lock:
+                self.demo_mode = mode == "demo"
             self.bump()
             return 200, {"ok": True, "mode": mode}
 
-        current_mode = "demo" if self.demo_mode else "live"
+        with self._mode_lock:
+            is_demo = self.demo_mode
+        current_mode = "demo" if is_demo else "live"
         origin_mode = payload.get("mode")
         if origin_mode != current_mode:
             return 409, {
@@ -156,7 +160,7 @@ class OfficeRuntime:
                 "error": f"mode mismatch: view is {origin_mode!r}, server is in {current_mode!r} mode",
             }
 
-        if self.demo_mode:
+        if is_demo:
             code, res = self.demo_floor.apply_action(action, payload)
         else:
             try:

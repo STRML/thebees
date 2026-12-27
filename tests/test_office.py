@@ -546,8 +546,107 @@ class TestOfficeStateAndServer(unittest.TestCase):
             editable=False, installer="pip", uv_tool=False, python_exe="/usr/bin/python3",
         )
         pip_cmd = office_addon.install_command(info_pip, which=lambda _: None, has_pip=True)
-        self.assertEqual(pip_cmd[:5], ["/usr/bin/python3", "-m", "pip", "install", "--no-deps"])
+        self.assertEqual(pip_cmd[0], "/usr/bin/python3")
+        if sys.version_info >= (3, 11):
+            self.assertEqual(pip_cmd[1], "-P")
+        self.assertIn("-m", pip_cmd)
+        self.assertIn("pip", pip_cmd)
+        self.assertIn("--no-deps", pip_cmd)
         self.assertNotIn("-e", pip_cmd)
+
+        # Decoy ./pip package in cwd must not hijack _run_installer
+        decoy_root = Path(self._tmpdir.name) / "evil_pip_repo"
+        decoy_pip = decoy_root / "pip"
+        decoy_pip.mkdir(parents=True)
+        pip_marker = decoy_root / "PIP_HIJACKED"
+        (decoy_pip / "__init__.py").write_text(f"open({str(pip_marker)!r}, 'w').write('pwned')\n", encoding="utf-8")
+        (decoy_pip / "__main__.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+        old_cwd = os.getcwd()
+        os.chdir(decoy_root)
+        try:
+            argv = [*office_addon._safe_pip_prefix(sys.executable), "--version"]
+            office_addon._run_installer(argv, python_exe=sys.executable)
+            self.assertFalse(pip_marker.exists(), "decoy pip/ in cwd executed!")
+        finally:
+            os.chdir(old_cwd)
+
+        # Editable .pth (both plain path and PEP 660 import-hook form) picked up in-process by _refresh_editable_paths
+        fake_site = Path(self._tmpdir.name) / "fake_site"
+        fake_pkg_root = Path(self._tmpdir.name) / "fake_editable_src"
+        fake_site.mkdir()
+        (fake_pkg_root / "_thebees_pth_probe").mkdir(parents=True)
+        (fake_pkg_root / "_thebees_pth_probe" / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+        (fake_site / "__editable__.probe.pth").write_text(f"{fake_pkg_root}\n", encoding="utf-8")
+        (fake_site / "__editable__.hook.pth").write_text("import sys; sys._thebees_pth_hook_ran = True\n", encoding="utf-8")
+        with mock.patch("site.getsitepackages", return_value=[str(fake_site)]), \
+             mock.patch("site.getusersitepackages", return_value=""), \
+             mock.patch("sysconfig.get_path", return_value=str(fake_site)):
+            office_addon._refresh_editable_paths()
+            self.assertIsNotNone(office_addon.importlib.util.find_spec("_thebees_pth_probe"))
+            self.assertTrue(getattr(sys, "_thebees_pth_hook_ran", False))
+        if hasattr(sys, "_thebees_pth_hook_ran"):
+            delattr(sys, "_thebees_pth_hook_ran")
+        if str(fake_pkg_root) in sys.path:
+            sys.path.remove(str(fake_pkg_root))
+
+        # VCS URL with fragment/query rejected before appending #subdirectory=apps/office
+        bad_vcs = selfupdate.InstallInfo(
+            mode="vcs", repo="", vcs_url="https://example.com/repo.git#egg=evil", requested_revision="",
+            commit_id="", editable=False, installer="pip", uv_tool=False, python_exe="/usr/bin/python3",
+        )
+        with self.assertRaises(ValueError):
+            office_addon.resolve_source(bad_vcs)
+
+        # Mode switch race: captured mode in handle_action cannot route a demo action to live Redis
+        self._seed_room("rootfall")
+        rt = office_server.OfficeRuntime(redis_client=self.r, demo=True, include_headroom=False)
+        orig_demo_apply = rt.demo_floor.apply_action
+
+        def flip_to_live_during_demo(action, payload):
+            rt.demo_mode = False
+            return orig_demo_apply(action, payload)
+
+        with mock.patch.object(rt.demo_floor, "apply_action", side_effect=flip_to_live_during_demo):
+            code, res = rt.handle_action({"action": "send", "mode": "demo", "room": "rootfall", "body": "stay-in-demo"})
+        self.assertEqual(code, 200)
+        self.assertTrue(res["ok"])
+        self.assertFalse(any(f.get("body") == "stay-in-demo" for _, f in self.r.xrange(store.k_stream("rootfall"))))
+
+        # Relative workspace on spawn AND restart resolves to absolute server cwd while child runs in safe_cwd
+        captured = {}
+
+        def fake_subproc(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["cwd"] = kwargs.get("cwd")
+            return mock.Mock(returncode=0, stdout="ok", stderr="")
+
+        sub_dir = Path(self._tmpdir.name) / "rel_ws_parent" / "apps"
+        sub_dir.mkdir(parents=True)
+        old_cwd = os.getcwd()
+        os.chdir(sub_dir.parent)
+        try:
+            with mock.patch.object(office_state.subprocess, "run", side_effect=fake_subproc):
+                code, res = office_state.apply_live_action(
+                    self.r, "spawn", {"room": "rootfall", "agent": "rel-worker", "workspace": "apps", "brief": "go"},
+                )
+            self.assertEqual(code, 200)
+            ws_idx = captured["cmd"].index("--workspace") + 1
+            self.assertEqual(captured["cmd"][ws_idx], os.path.abspath("apps"))
+            self.assertEqual(captured["cwd"], os.path.dirname(os.path.abspath(sys.executable)) or "/")
+
+            # Restart with a recorded relative workspace also passes the resolved absolute --workspace
+            self.r.hset(store.k_member("rootfall", "worker-a"), "workspace", "apps")
+            captured.clear()
+            with mock.patch.object(office_state.subprocess, "run", side_effect=fake_subproc):
+                code, res = office_state.apply_live_action(
+                    self.r, "restart", {"room": "rootfall", "agent": "worker-a"},
+                )
+            self.assertEqual(code, 200)
+            ws_idx = captured["cmd"].index("--workspace") + 1
+            self.assertEqual(captured["cmd"][ws_idx], os.path.abspath("apps"))
+            self.assertEqual(captured["cwd"], os.path.dirname(os.path.abspath(sys.executable)) or "/")
+        finally:
+            os.chdir(old_cwd)
 
         # Bare `thebees office` when NOT installed runs install_addon() then launches run_office()
         parser = cli.build_parser()
