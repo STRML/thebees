@@ -17,15 +17,62 @@ from thebees import board, config as thebees_config, hive, personality, store
 MAX_LIVE_ROOMS = 12
 MAX_ARCHIVED_ROOMS = 4
 MAX_POSTS_PER_ROOM = 30
-MAX_LOG_LINES = 28
+MAX_RUNDOWN_POSTS = 80
+MAX_LOG_LINES = 40
+MAX_RUNDOWN_LOG_LINES = 400
 MAX_BODY_CHARS = 4000
 
-# Deterministic stylized office-human visual palettes derived from personality.person(room, name).
 SKIN_TONES = ("#f1c7a6", "#e0ac84", "#c68b61", "#9b6441", "#70422b", "#f6d6be")
 HAIR_TONES = ("#1a1817", "#3b281c", "#6c4a2e", "#9e7744", "#2a2b30", "#7b2e26", "#c9b38c")
 SHIRT_TONES = ("#e8eef7", "#c7dcf2", "#d8e9dc", "#f0e3d1", "#dce0f5", "#e7d8e8", "#c8e4e6", "#f4f6fa")
 TIE_TONES = ("#1e3a5f", "#7c2d36", "#1d5b4c", "#4b3869", "#8c5319", "#2c4c7e", "#364152")
 HAIR_STYLES = ("short", "parted", "curly", "bob", "buzz", "bun")
+
+MODEL_FAMILY_PALETTES = {
+    "claude": {"label": "CLAUDE", "shirt": "#d97757", "tie": "#fef3c7", "accent": "#f59e0b"},
+    "codex": {"label": "CODEX", "shirt": "#e8f8f2", "tie": "#0f766e", "accent": "#10b981"},
+    "gemini": {"label": "GEMINI", "shirt": "#3b5bdb", "tie": "#93c5fd", "accent": "#60a5fa"},
+    "deepseek": {"label": "DEEPSEEK", "shirt": "#0284c7", "tie": "#0f172a", "accent": "#38bdf8"},
+    "other": {"label": "AGENT", "shirt": "#e8eef7", "tie": "#1e3a5f", "accent": "#94a3b8"},
+}
+
+
+def model_family_for(model: str, harness: str) -> str:
+    """Classify a seat's model/harness into a distinct visual uniform family."""
+    blob = f"{model} {harness}".lower()
+    if any(k in blob for k in ("claude", "opus", "sonnet", "haiku", "anthropic")):
+        return "claude"
+    if any(k in blob for k in ("gpt", "codex", "openai", "o1-", "o3-", "o4-")):
+        return "codex"
+    if any(k in blob for k in ("gemini", "agy", "helium", "neon", "hydrogen", "google")):
+        return "gemini"
+    if any(k in blob for k in ("deepseek", "omp", "studio", "qwen", "llama", "mlx", "local")):
+        return "deepseek"
+    return "other"
+
+
+def _valid_path_id(raw: str) -> str | None:
+    """Validate a room/agent identifier and reject traversal or CLI-flag tokens."""
+    val = str(raw or "").strip()
+    if not val or val in (".", "..") or val.startswith("-"):
+        return None
+    try:
+        ident = store.ident(val)
+    except Exception:  # noqa: BLE001
+        return None
+    if ident in (".", "..") or ident.startswith("-") or "/" in ident or "\\" in ident:
+        return None
+    return ident
+
+
+def _is_live_room(r, room: str) -> bool:
+    if r.exists(store.k_stream(room), store.k_meta(room)):
+        return True
+    for _ in r.scan_iter(match=store.k_member(room, "*"), count=store.SCAN_COUNT):
+        return True
+    for _ in r.scan_iter(match=store.k_presence(room, "*"), count=store.SCAN_COUNT):
+        return True
+    return False
 
 
 def _safe_int(val: Any) -> int:
@@ -43,20 +90,32 @@ def _safe_float(val: Any) -> float:
         return 0.0
 
 
-def _appearance_for(room: str, agent: str, *, coordinator: bool = False, ultra: bool = False) -> dict[str, Any]:
+def _appearance_for(
+    room: str,
+    agent: str,
+    *,
+    coordinator: bool = False,
+    ultra: bool = False,
+    model: str = "",
+    harness: str = "",
+) -> dict[str, Any]:
     who = personality.person(room, agent)
     pick = lambda n: personality.draw(who.seed, n)
+    family = model_family_for(model, harness)
+    pal = MODEL_FAMILY_PALETTES[family]
     accessory = "crown" if coordinator else personality.ACCESSORIES[who.dress]
     if ultra and not coordinator:
         accessory = "chef"
     return {
         "seed": who.seed,
+        "model_family": family,
+        "model_label": pal["label"],
         "skin": SKIN_TONES[pick(21) % len(SKIN_TONES)],
         "hair": HAIR_TONES[pick(22) % len(HAIR_TONES)],
         "hair_style": HAIR_STYLES[pick(23) % len(HAIR_STYLES)],
-        "shirt": SHIRT_TONES[pick(24) % len(SHIRT_TONES)],
-        "tie": TIE_TONES[pick(25) % len(TIE_TONES)],
-        "accent": personality.ACCENTS[who.accent],
+        "shirt": pal["shirt"] if family != "other" else SHIRT_TONES[pick(24) % len(SHIRT_TONES)],
+        "tie": pal["tie"] if family != "other" else TIE_TONES[pick(25) % len(TIE_TONES)],
+        "accent": pal["accent"] if family != "other" else personality.ACCENTS[who.accent],
         "accessory": accessory,
         "temper": who.temper,
         "blink": who.blink,
@@ -64,16 +123,16 @@ def _appearance_for(room: str, agent: str, *, coordinator: bool = False, ultra: 
     }
 
 
-def _read_member_log(room: str, agent: str) -> list[str]:
+def _read_member_log(room: str, agent: str, *, max_lines: int = MAX_LOG_LINES, max_chars: int = 360) -> list[str]:
+    valid_room = _valid_path_id(room)
+    valid_agent = _valid_path_id(agent)
+    if not valid_room or not valid_agent:
+        return []
     try:
-        if room in (".", "..") or agent in (".", ".."):
-            return []
-        store.ident(room)
-        store.ident(agent)
-        path = store.room_file(room, f"{agent}.log")
+        path = store.room_file(valid_room, f"{valid_agent}.log")
         lines = board.read_log_tail(path)
-        return [board.clean(line)[:240] for line in lines[-MAX_LOG_LINES:]]
-    except Exception:  # noqa: BLE001
+        return [board.clean(line)[:max_chars] for line in lines[-max_lines:]]
+    except OSError:
         return []
 
 
@@ -85,9 +144,14 @@ def _read_member_notes(r, room: str, agent: str) -> str:
         return ""
 
 
-def _parse_posts(entries: list[tuple[str, dict[str, str]]]) -> list[dict[str, Any]]:
+def _parse_posts(
+    entries: list[tuple[str, dict[str, str]]],
+    *,
+    limit: int = MAX_POSTS_PER_ROOM,
+    body_limit: int = 2000,
+) -> list[dict[str, Any]]:
     posts: list[dict[str, Any]] = []
-    for entry_id, fields in entries[-MAX_POSTS_PER_ROOM:]:
+    for entry_id, fields in entries[-limit:]:
         body = fields.get("body", "")
         if body == store.SHUTDOWN:
             body = "[SHUTDOWN]"
@@ -101,7 +165,7 @@ def _parse_posts(entries: list[tuple[str, dict[str, str]]]) -> list[dict[str, An
             "topic": fields.get("topic", ""),
             "sha": fields.get("sha", ""),
             "status": fields.get("status", ""),
-            "body": body[:2000],
+            "body": body if body_limit <= 0 else body[:body_limit],
             "ts_ms": ts_ms,
         })
     return posts
@@ -195,7 +259,14 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
             "failure_reason": info.get("failure_reason", "") or "",
             "groups": info.get("groups", []),
             "verdict": verdict_by_agent.get(agent_name),
-            "appearance": _appearance_for(room_name, agent_name, coordinator=is_coord, ultra=ultra),
+            "appearance": _appearance_for(
+                room_name,
+                agent_name,
+                coordinator=is_coord,
+                ultra=ultra,
+                model=info.get("model", "") or "",
+                harness=info.get("harness", "") or "",
+            ),
             "log_tail": log_lines,
             "notes": notes,
             "recent_posts": _member_posts(posts, agent_name),
@@ -238,6 +309,7 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
     }
 
 
+_HEADROOM_LOCK = threading.Lock()
 _HEADROOM_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
 _HEADROOM_TTL_S = 5.0
 
@@ -279,10 +351,12 @@ def _summarize_headroom_envelope(env: dict[str, Any]) -> dict[str, Any]:
         subtitle = acct.get("subtitle") or ""
         if subtitle and subtitle not in label:
             label = f"{label} · {subtitle}"
+        raw_score = acct.get("score")
+        score_val = round(_safe_float(raw_score), 2) if raw_score is not None else None
         accounts.append({
             "name": label,
             "provider": acct.get("kind") or acct.get("vendor") or "",
-            "score": round(_safe_float(acct.get("score")), 2),
+            "score": score_val,
             "pct_5h": pct_5h,
             "pct_7d": pct_7d,
             "blocked": bool(acct.get("blocked")),
@@ -291,23 +365,25 @@ def _summarize_headroom_envelope(env: dict[str, Any]) -> dict[str, Any]:
     return {"ok": bool(accounts), "accounts": accounts}
 
 
-def _safe_headroom_summary(*, bypass_cache: bool = False) -> dict[str, Any]:
-    """Read cached headroom accounts without blocking or failing the office UI."""
+def _safe_headroom_summary() -> dict[str, Any]:
+    """Read cached local headroom accounts without triggering live network/CLI refreshes."""
     now = time.time()
-    if not bypass_cache and _HEADROOM_CACHE["data"] is not None and (now - _HEADROOM_CACHE["at"]) < _HEADROOM_TTL_S:
-        return _HEADROOM_CACHE["data"]
-    try:
-        from thebees import headroom
+    with _HEADROOM_LOCK:
+        if _HEADROOM_CACHE["data"] is not None and (now - _HEADROOM_CACHE["at"]) < _HEADROOM_TTL_S:
+            return _HEADROOM_CACHE["data"]
+        try:
+            from thebees import headroom
 
-        cfg = thebees_config.load()
-        rows = headroom.propagate_reserved(cfg, headroom.read_shared(cfg, now))
-        env = headroom.envelope(cfg, rows, now)
-        summary = _summarize_headroom_envelope(env)
-        _HEADROOM_CACHE["at"] = now
-        _HEADROOM_CACHE["data"] = summary
-        return summary
-    except Exception:  # noqa: BLE001
-        return {"ok": False, "accounts": []}
+            cfg = thebees_config.load()
+            readings = headroom.read_clouds(cfg, now, allow_live=False, commands=False)
+            rows = headroom.propagate_reserved(cfg, readings)
+            env = headroom.envelope(cfg, rows, now)
+            summary = _summarize_headroom_envelope(env)
+            _HEADROOM_CACHE["at"] = now
+            _HEADROOM_CACHE["data"] = summary
+            return summary
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "accounts": []}
 
 
 def build_live_snapshot(
@@ -318,15 +394,21 @@ def build_live_snapshot(
     include_headroom: bool = True,
 ) -> dict[str, Any]:
     """Build a JSON-serializable snapshot of the live thebees office floor."""
-    live_rows = store.list_rooms(r)
+    live_rows = [row for row in store.list_rooms(r) if _valid_path_id(row.get("room", ""))]
+    resolved_filter = ""
     if room_filter:
-        filtered = [row for row in live_rows if row["room"] == room_filter]
-        if filtered:
-            live_rows = filtered
-        elif r.exists(store.k_stream(room_filter)) or any(
-            r.scan_iter(match=store.k_member(room_filter, "*"), count=store.SCAN_COUNT)
-        ):
-            live_rows = [{"room": room_filter, "title": "", "messages": 0, "stalled": False}]
+        valid_filter = _valid_path_id(room_filter)
+        if not valid_filter:
+            live_rows = []
+        else:
+            resolved_filter = store.moved_to(r, valid_filter)
+            filtered = [row for row in live_rows if row["room"] == resolved_filter]
+            if filtered:
+                live_rows = filtered
+            elif _is_live_room(r, resolved_filter):
+                live_rows = [{"room": resolved_filter, "title": "", "messages": 0, "stalled": False}]
+            else:
+                live_rows = []
 
     rooms = [
         _build_room_payload(r, row["room"], base_row=row)
@@ -355,7 +437,7 @@ def build_live_snapshot(
     return {
         "mode": "live",
         "ts_ms": int(time.time() * 1000),
-        "focus_room": room_filter or "",
+        "focus_room": resolved_filter or "",
         "totals": totals,
         "rooms": rooms,
         "archived_rooms": archived_rooms,
@@ -419,7 +501,9 @@ class DemoFloor:
                 "failure_reason": failure_reason,
                 "groups": [track] if track else [],
                 "verdict": verdict,
-                "appearance": _appearance_for(room, agent, coordinator=(role == "coordinator"), ultra=ultra),
+                "appearance": _appearance_for(
+                    room, agent, coordinator=(role == "coordinator"), ultra=ultra, model=model, harness=harness,
+                ),
                 "log_tail": list(log_tail),
                 "notes": notes,
                 "recent_posts": [],
@@ -747,7 +831,14 @@ class DemoFloor:
         for m in members:
             m["recent_posts"] = _member_posts(posts, m["agent"])
             is_coord = m["role"] == "coordinator"
-            m["appearance"] = _appearance_for(rm["room"], m["agent"], coordinator=is_coord, ultra=rm["ultra"])
+            m["appearance"] = _appearance_for(
+                rm["room"],
+                m["agent"],
+                coordinator=is_coord,
+                ultra=rm["ultra"],
+                model=m.get("model", ""),
+                harness=m.get("harness", ""),
+            )
         rm["counts"] = {
             "working": sum(1 for m in members if m["state"] == "working"),
             "waiting": sum(1 for m in members if m["state"] == "waiting"),
@@ -806,6 +897,36 @@ class DemoFloor:
                 },
             }
 
+    def worker_rundown(self, room_name: str, agent_name: str) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            rm = next((r for r in self._rooms if r["room"] == room_name), None)
+            if rm is None:
+                return 404, {"ok": False, "error": f"demo room '{room_name}' not found"}
+            m = next((x for x in rm["members"] if x["agent"] == agent_name), None)
+            if m is None:
+                return 404, {"ok": False, "error": f"demo worker '{agent_name}' not found"}
+            return 200, {
+                "ok": True,
+                "room": {
+                    "room": rm["room"],
+                    "title": rm["title"],
+                    "goal": rm["goal"],
+                    "goal_subtitle": rm["goal_subtitle"],
+                    "ultra": rm["ultra"],
+                },
+                "member": copy.deepcopy(m),
+                "log_full": list(m["log_tail"]),
+                "posts": list(m["recent_posts"]),
+                "room_posts": list(rm["posts"]),
+            }
+
+    def room_rundown(self, room_name: str) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            rm = next((r for r in self._rooms if r["room"] == room_name), None)
+            if rm is None:
+                return 404, {"ok": False, "error": f"demo room '{room_name}' not found"}
+            return 200, {"ok": True, "room": copy.deepcopy(rm)}
+
     def apply_action(self, action: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         room_name = str(payload.get("room", "")).strip()
         agent_name = str(payload.get("agent", "")).strip()
@@ -814,29 +935,12 @@ class DemoFloor:
             if rm is None:
                 return 404, {"ok": False, "error": f"demo room '{room_name}' not found"}
             if action == "ultra":
-                rm["ultra"] = bool(payload.get("enabled", not rm["ultra"]))
+                raw_enabled = payload.get("enabled")
+                if raw_enabled is not None and not isinstance(raw_enabled, bool):
+                    return 400, {"ok": False, "error": "enabled must be a boolean"}
+                rm["ultra"] = (not rm["ultra"]) if raw_enabled is None else raw_enabled
                 self._recompute(rm)
                 return 200, {"ok": True, "room": room_name, "ultra": rm["ultra"]}
-            if action == "done":
-                for m in rm["members"]:
-                    if m["role"] != "coordinator":
-                        m["state"] = "retired"
-                        m["present"] = False
-                        m["doing"] = "Finished run and packed desk"
-                rm["posts"].append({
-                    "id": self._next_id(),
-                    "from": "boss",
-                    "to": "all",
-                    "cc": "",
-                    "kind": "done",
-                    "topic": "",
-                    "sha": "",
-                    "status": "",
-                    "body": str(payload.get("body") or "Run finished from thebees Office."),
-                    "ts_ms": int(time.time() * 1000),
-                })
-                self._recompute(rm)
-                return 200, {"ok": True, "room": room_name, "action": "done"}
 
             member = next((m for m in rm["members"] if m["agent"] == agent_name), None)
             if member is None and action in ("nudge", "stop", "restart"):
@@ -844,9 +948,10 @@ class DemoFloor:
 
             stamp = time.strftime("%H:%M:%S")
             if action == "send":
-                body = str(payload.get("body", "")).strip()[:MAX_BODY_CHARS]
-                if not body:
+                raw_body = payload.get("body")
+                if not isinstance(raw_body, str) or not raw_body.strip():
                     return 400, {"ok": False, "error": "message body is empty"}
+                body = raw_body.strip()[:MAX_BODY_CHARS]
                 target = str(payload.get("to") or (f"@{agent_name}" if agent_name else "all")).strip()
                 post = {
                     "id": self._next_id(),
@@ -861,6 +966,7 @@ class DemoFloor:
                     "ts_ms": int(time.time() * 1000),
                 }
                 rm["posts"].append(post)
+                rm["posts"] = rm["posts"][-MAX_RUNDOWN_POSTS:]
                 if member is not None and member["state"] != "retired":
                     member["state"] = "working"
                     member["present"] = True
@@ -871,7 +977,12 @@ class DemoFloor:
                 return 200, {"ok": True, "id": post["id"], "room": room_name}
 
             if action == "nudge":
-                reason = str(payload.get("body") or "Status check from the office floor — get back to work!").strip()
+                raw_reason = payload.get("body")
+                reason = (
+                    raw_reason.strip()
+                    if isinstance(raw_reason, str) and raw_reason.strip()
+                    else "Status check from the office floor — get back to work!"
+                )
                 post = {
                     "id": self._next_id(),
                     "from": "boss",
@@ -885,6 +996,7 @@ class DemoFloor:
                     "ts_ms": int(time.time() * 1000),
                 }
                 rm["posts"].append(post)
+                rm["posts"] = rm["posts"][-MAX_RUNDOWN_POSTS:]
                 if member["state"] != "retired":
                     member["state"] = "working"
                     member["present"] = True
@@ -936,42 +1048,110 @@ def _resolve_coordinator(r, room: str) -> str:
     return "coordinator"
 
 
+def build_live_worker_rundown(r, raw_room: str, raw_agent: str) -> tuple[int, dict[str, Any]]:
+    """Return full untruncated logs, verdict, notes, and room posts for one live worker."""
+    room = _valid_path_id(raw_room)
+    agent = _valid_path_id(raw_agent)
+    if not room or not agent:
+        return 400, {"ok": False, "error": "invalid room or agent id"}
+    room = store.moved_to(r, room)
+    if not _is_live_room(r, room):
+        return 404, {"ok": False, "error": f"room '{room}' is not live"}
+
+    payload = _build_room_payload(r, room)
+    member = next((m for m in payload["members"] if m["agent"] == agent), None)
+    if member is None:
+        return 404, {"ok": False, "error": f"worker '{agent}' not found in '{room}'"}
+
+    try:
+        raw_entries = r.xrevrange(store.k_stream(room), count=MAX_RUNDOWN_POSTS)
+        raw_entries.reverse()
+    except store.redis_errors("RedisError"):
+        raw_entries = []
+    full_posts = _parse_posts(raw_entries, limit=MAX_RUNDOWN_POSTS, body_limit=0)
+    member_posts = [
+        p for p in reversed(full_posts)
+        if p.get("from") == agent
+        or agent in {tok.strip().lstrip("@") for tok in p.get("to", "").split(",") if tok.strip()}
+        or "all" in {tok.strip().lstrip("@") for tok in p.get("to", "").split(",") if tok.strip()}
+    ][:30]
+
+    # Attach full untruncated latest verdict body when present
+    if member.get("verdict"):
+        for p in reversed(full_posts):
+            if p.get("from") == agent and p.get("kind") == "verdict":
+                member["verdict"] = {**member["verdict"], "body": p.get("body", "")}
+                break
+
+    log_full = _read_member_log(room, agent, max_lines=MAX_RUNDOWN_LOG_LINES, max_chars=2000)
+    return 200, {
+        "ok": True,
+        "room": {
+            "room": payload["room"],
+            "title": payload["title"],
+            "goal": payload["goal"],
+            "goal_subtitle": payload["goal_subtitle"],
+            "ultra": payload["ultra"],
+        },
+        "member": member,
+        "log_full": log_full,
+        "posts": member_posts,
+        "room_posts": full_posts,
+    }
+
+
+def build_live_room_rundown(r, raw_room: str) -> tuple[int, dict[str, Any]]:
+    """Return full room rundown with untruncated posts and member summaries."""
+    room = _valid_path_id(raw_room)
+    if not room:
+        return 400, {"ok": False, "error": "invalid room id"}
+    room = store.moved_to(r, room)
+    if not _is_live_room(r, room):
+        return 404, {"ok": False, "error": f"room '{room}' is not live"}
+
+    payload = _build_room_payload(r, room)
+    try:
+        raw_entries = r.xrevrange(store.k_stream(room), count=MAX_RUNDOWN_POSTS)
+        raw_entries.reverse()
+    except store.redis_errors("RedisError"):
+        raw_entries = []
+    payload["posts"] = _parse_posts(raw_entries, limit=MAX_RUNDOWN_POSTS, body_limit=0)
+    return 200, {"ok": True, "room": payload}
+
+
 def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str | None = None) -> tuple[int, dict[str, Any]]:
     """Execute a validated management action against live Redis."""
     raw_room = str(payload.get("room", "")).strip()
-    try:
-        room = store.ident(raw_room)
-    except Exception:  # noqa: BLE001
+    room = _valid_path_id(raw_room)
+    if not room:
         return 400, {"ok": False, "error": f"invalid room id: {raw_room!r}"}
 
-    if payload.get("archived"):
-        return 400, {"ok": False, "error": "archived rooms are read-only"}
-
     room = store.moved_to(r, room)
+    if payload.get("archived") or not _is_live_room(r, room):
+        return 400, {"ok": False, "error": f"room '{room}' is not an active live room"}
 
     if action == "ultra":
-        enabled = bool(payload.get("enabled", not store.is_ultra(r, room)))
+        raw_enabled = payload.get("enabled")
+        if raw_enabled is not None and not isinstance(raw_enabled, bool):
+            return 400, {"ok": False, "error": "enabled must be a boolean"}
+        enabled = (not store.is_ultra(r, room)) if raw_enabled is None else raw_enabled
         store.set_ultra(r, room, enabled)
         return 200, {"ok": True, "room": room, "ultra": enabled}
-
-    if action == "done":
-        sender = _resolve_coordinator(r, room)
-        body = str(payload.get("body") or "Finished from thebees Office.").strip()[:MAX_BODY_CHARS]
-        receipt = store.finish_room(r, room, store.finish_fields(sender, body))
-        return 200, {"ok": True, "room": room, "id": receipt, "kind": "done"}
 
     raw_agent = str(payload.get("agent", "")).strip()
     agent = ""
     if raw_agent:
-        try:
-            agent = store.ident(raw_agent)
-        except Exception:  # noqa: BLE001
+        agent = _valid_path_id(raw_agent) or ""
+        if not agent:
             return 400, {"ok": False, "error": f"invalid agent id: {raw_agent!r}"}
 
     sender = _resolve_coordinator(r, room)
 
     if action in ("send", "nudge"):
-        body = str(payload.get("body") or "").strip()[:MAX_BODY_CHARS]
+        raw_body = payload.get("body")
+        if raw_body is not None and not isinstance(raw_body, str):
+            return 400, {"ok": False, "error": "message body must be a string"}
+        body = (raw_body or "").strip()[:MAX_BODY_CHARS]
         if action == "nudge" and not body:
             body = "Quick check-in from the office floor: please share a status update or continue your task."
         if not body:
@@ -1003,12 +1183,17 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
     if action == "restart":
         if not agent:
             return 400, {"ok": False, "error": "specify a worker agent to restart"}
-        cmd = [sys.executable, "-m", "thebees", "--room", room]
+        if not r.exists(store.k_member(room, agent), store.k_presence(room, agent)):
+            return 404, {"ok": False, "error": f"worker '{agent}' not found in '{room}'"}
+        cmd = [
+            sys.executable, "-m", "thebees", "--room", room,
+            "restart", agent, "--force", "--timeout", "15", "--confirm-timeout", "60",
+        ]
+        child_env = dict(os.environ)
         if redis_url:
-            cmd.extend(["--url", redis_url])
-        cmd.extend(["restart", agent, "--force"])
+            child_env["THEBEES_REDIS_URL"] = redis_url
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=85, check=False, env=child_env)
         except subprocess.TimeoutExpired:
             return 504, {"ok": False, "error": f"restart timed out for {agent}"}
         if proc.returncode != 0:

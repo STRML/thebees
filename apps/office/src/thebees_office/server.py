@@ -9,7 +9,6 @@ import mimetypes
 import os
 import secrets
 import signal
-import socket
 import sys
 import threading
 import time
@@ -20,13 +19,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from thebees import store
+from thebees import spawn, store
 from thebees_office import state as office_state
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_POST_BYTES = 65536
 DEFAULT_PORT = 8766
 SSE_INTERVAL_SECONDS = 1.2
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _safe_redis_label(url: str) -> str:
+    """Redact credentials from a Redis URL before printing to stdout."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = f":{parsed.port}" if parsed.port else ""
+        path = parsed.path or "/0"
+        return f"{host}{port}{path}"
+    except ValueError:
+        return "redis"
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
@@ -112,22 +124,42 @@ class OfficeRuntime:
         except Exception:  # noqa: BLE001
             return False
 
+    def worker_rundown(self, room: str, agent: str) -> tuple[int, dict[str, Any]]:
+        if self.demo_mode:
+            return self.demo_floor.worker_rundown(room, agent)
+        try:
+            r = self._get_redis()
+            return office_state.build_live_worker_rundown(r, room, agent)
+        except Exception as exc:  # noqa: BLE001
+            return 503, {"ok": False, "error": f"Redis unavailable: {exc}"}
+
+    def room_rundown(self, room: str) -> tuple[int, dict[str, Any]]:
+        if self.demo_mode:
+            return self.demo_floor.room_rundown(room)
+        try:
+            r = self._get_redis()
+            return office_state.build_live_room_rundown(r, room)
+        except Exception as exc:  # noqa: BLE001
+            return 503, {"ok": False, "error": f"Redis unavailable: {exc}"}
+
     def handle_action(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         action = str(payload.get("action", "")).strip()
         if action == "set_mode":
-            want_demo = str(payload.get("mode", "")).strip() == "demo"
-            self.demo_mode = want_demo
+            mode = payload.get("mode")
+            if mode not in ("demo", "live"):
+                return 400, {"ok": False, "error": "mode must be 'demo' or 'live'"}
+            self.demo_mode = mode == "demo"
             self.bump()
-            return 200, {"ok": True, "mode": "demo" if self.demo_mode else "live"}
+            return 200, {"ok": True, "mode": mode}
 
         if self.demo_mode:
             code, res = self.demo_floor.apply_action(action, payload)
         else:
             try:
                 r = self._get_redis()
+                code, res = office_state.apply_live_action(r, action, payload, redis_url=self.redis_url)
             except Exception as exc:  # noqa: BLE001
-                return 503, {"ok": False, "error": f"cannot reach Redis: {exc}"}
-            code, res = office_state.apply_live_action(r, action, payload, redis_url=self.redis_url)
+                return 503, {"ok": False, "error": f"Redis error: {exc}"}
 
         if 200 <= code < 300:
             self.bump()
@@ -161,18 +193,35 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
     def runtime(self) -> OfficeRuntime:
         return self.server.runtime  # type: ignore[attr-defined]
 
-    def _send_bytes(self, status: int, body: bytes, content_type: str, *, extra_headers: dict[str, str] | None = None) -> None:
+    def _allowed_hosts(self) -> set[str]:
+        port = self.server.server_address[1]
+        return {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+
+    def _reject_foreign_host_or_origin(self, *, check_origin: bool = False) -> bool:
+        allowed = self._allowed_hosts()
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in allowed:
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden Host header"})
+            return True
+        if check_origin:
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and origin not in {f"http://{h}" for h in allowed}:
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden Origin header"})
+                return True
+        return False
+
+    def _send_bytes(self, status: int, body: bytes, content_type: str, *, frame_guard: bool = False) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if frame_guard:
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         if status >= 400:
             self.send_header("Connection", "close")
             self.close_connection = True
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -184,24 +233,35 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
         index_path = STATIC_DIR / "index.html"
         html = index_path.read_text(encoding="utf-8")
         html = html.replace("__OFFICE_CSRF_TOKEN__", self.runtime.csrf_token)
-        self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8")
+        self._send_bytes(HTTPStatus.OK, html.encode("utf-8"), "text/html; charset=utf-8", frame_guard=True)
 
     def _serve_static(self, rel_path: str) -> None:
         clean_rel = urllib.parse.unquote(rel_path).lstrip("/")
-        target = (STATIC_DIR / clean_rel).resolve()
+        if "\x00" in clean_rel:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid path"})
+            return
         try:
-            target.relative_to(STATIC_DIR.resolve())
+            static_root = STATIC_DIR.resolve()
+            target = (static_root / clean_rel).resolve()
+            target.relative_to(static_root)
         except ValueError:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden path"})
             return
-        if not target.is_file():
+        except OSError:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        try:
+            if not target.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            data = target.read_bytes()
+        except OSError:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
         mime, _ = mimetypes.guess_type(str(target))
         content_type = mime or "application/octet-stream"
         if content_type.startswith("text/") or content_type == "application/javascript":
             content_type = f"{content_type}; charset=utf-8"
-        data = target.read_bytes()
         cache = "public, max-age=3600" if "/vendor/" in f"/{clean_rel}" else "no-store"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
@@ -242,6 +302,8 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
             return
 
     def do_GET(self) -> None:  # noqa: N802
+        if self._reject_foreign_host_or_origin(check_origin=False):
+            return
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         if path in ("/", "/index.html"):
@@ -253,6 +315,19 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/snapshot":
             self._send_json(HTTPStatus.OK, self.runtime.snapshot())
             return
+        if path == "/api/worker":
+            qs = urllib.parse.parse_qs(parsed.query)
+            room = (qs.get("room") or [""])[0]
+            agent = (qs.get("agent") or [""])[0]
+            status, res = self.runtime.worker_rundown(room, agent)
+            self._send_json(status, res)
+            return
+        if path == "/api/room":
+            qs = urllib.parse.parse_qs(parsed.query)
+            room = (qs.get("room") or [""])[0]
+            status, res = self.runtime.room_rundown(room)
+            self._send_json(status, res)
+            return
         if path == "/api/events":
             self._serve_sse()
             return
@@ -262,6 +337,8 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if self._reject_foreign_host_or_origin(check_origin=True):
+            return
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path != "/api/action":
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
@@ -279,9 +356,11 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid request body size"})
             return
         raw = self.rfile.read(length)
+        def _reject_non_finite(_val: str) -> None:
+            raise ValueError("non-finite JSON constant")
         try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid JSON payload"})
             return
         if not isinstance(payload, dict):
@@ -303,8 +382,16 @@ def bind_server(host: str, port: int, runtime: OfficeRuntime) -> OfficeHTTPServe
 
 def run_office(args) -> int:
     """Run the 3D office local server and open the browser unless --no-open."""
-    host = getattr(args, "host", "127.0.0.1") or "127.0.0.1"
+    if (refused := spawn.refuse_if_worker("office")) is not None:
+        return refused
+    host = (getattr(args, "host", "127.0.0.1") or "127.0.0.1").strip()
+    if host.lower() not in LOOPBACK_HOSTS:
+        print(f"thebees office: refusing non-loopback bind host {host!r}; use 127.0.0.1, localhost, or ::1", file=sys.stderr)
+        return 2
     port = int(getattr(args, "port", DEFAULT_PORT))
+    if not (0 <= port <= 65535):
+        print(f"thebees office: invalid port {port}; must be 0..65535", file=sys.stderr)
+        return 2
     demo = bool(getattr(args, "demo", False))
     no_open = bool(getattr(args, "no_open", False))
     focus_room = getattr(args, "room", None) or ""
@@ -324,10 +411,11 @@ def run_office(args) -> int:
         return 1
 
     actual_port = server.server_address[1]
-    url = f"http://{host}:{actual_port}/"
-    mode_label = "DEMO FLOOR" if demo else f"LIVE ({redis_url})"
+    url_host = f"[{host}]" if ":" in host else host
+    url = f"http://{url_host}:{actual_port}/"
+    mode_label = "DEMO FLOOR" if demo else f"LIVE ({_safe_redis_label(redis_url)})"
     print(f"thebees office [{mode_label}] -> {url}")
-    print("  WASD move · Mouse look · E inspect monitor · F/Click throw hands · 1-9 jump bay · Tab minimap · Ctrl-C quit")
+    print("  WASD move · Mouse look · E inspect monitor · R room rundown · F/Click throw hands · 1-9 jump bay · Tab minimap · Ctrl-C quit")
 
     def _shutdown(*_args):
         runtime.stop_event.set()

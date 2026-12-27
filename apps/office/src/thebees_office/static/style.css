@@ -400,6 +400,91 @@ kbd {
   color: #e0f2fe;
   border-color: rgba(56, 189, 248, 0.35);
 }
+.vtab-right {
+  margin-left: auto;
+  border-color: rgba(148, 163, 184, 0.25);
+}
+.vtab-right:hover { color: #f8fafc; border-color: #7dd3fc; }
+
+.insp-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.family-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: #1e293b;
+  color: #cbd5e1;
+  border: 1px solid #64748b;
+}
+.family-pill.claude { background: #4a2012; color: #fdba74; border-color: #f97316; }
+.family-pill.codex { background: #063b2d; color: #6ee7b7; border-color: #10b981; }
+.family-pill.gemini { background: #172554; color: #93c5fd; border-color: #60a5fa; }
+.family-pill.deepseek { background: #0c3547; color: #7dd3fc; border-color: #38bdf8; }
+
+.rundown-section {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #101927;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+.rundown-section h4 {
+  margin: 0 0 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: #7dd3fc;
+  text-transform: uppercase;
+}
+.rundown-text {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: #e2e8f0;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
+.room-rundown-card { width: min(1040px, 95vw); }
+.room-rundown-body {
+  display: grid;
+  grid-template-columns: 0.95fr 1.45fr;
+  min-height: 380px;
+  max-height: 56vh;
+}
+.rr-roster {
+  padding: 12px;
+  background: #0d1622;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rr-worker-row {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #122033;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rr-worker-row:hover { border-color: #38bdf8; background: #162942; }
+.rr-worker-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 700; font-size: 13.5px; }
+.rr-worker-sub { font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
+.rr-stream {
+  padding: 14px 16px;
+  background: #090f18;
+  overflow-y: auto;
+}
 
 .visual-stage {
   flex: 1;

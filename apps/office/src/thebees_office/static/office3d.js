@@ -104,7 +104,10 @@ export class OfficeScene {
     this.desks = new Map(); // `${room}::${agent}` -> desk record
     this.bays = new Map(); // room -> bay record
     this.interactables = []; // { type, id, pos, label, sub, data }
-    this.particles = []; // flying sticky notes / embers
+    this.particles = [];
+    this.stickyGeo = new THREE.PlaneGeometry(0.11, 0.11);
+    this.stickyMats = STICKY_COLORS.map((col) => new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide }));
+    this._ownedTextures = [];
     this.headroomTv = new HeadroomTvDisplay();
     this.layoutSig = "";
     this.floorBounds = { minX: -14, maxX: 14, minZ: -36, maxZ: 12 };
@@ -309,9 +312,24 @@ export class OfficeScene {
   }
 
   _clearWorld() {
+    const sharedMats = new Set([...Object.values(this.mats), ...this.stickyMats]);
+    const sharedTex = new Set([this.carpetTex, this.wallTex, this.headroomTv.texture]);
+    this.worldGroup.traverse((obj) => {
+      if (obj.geometry && obj.geometry !== this.stickyGeo) {
+        obj.geometry.dispose();
+      }
+      if (obj.material) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          if (m.map && !sharedTex.has(m.map)) m.map.dispose();
+          if (!sharedMats.has(m)) m.dispose();
+        }
+      }
+    });
     while (this.worldGroup.children.length) {
       this.worldGroup.remove(this.worldGroup.children[0]);
     }
+    this.particles = [];
     this.colliders = [];
     this.desks.clear();
     this.bays.clear();
@@ -474,8 +492,6 @@ export class OfficeScene {
     loungeSign.position.set(0, CEILING_Y - 0.35, 2.05);
     this.worldGroup.add(loungeSign);
 
-    // Giant Headroom Quota TV on south wall (facing north toward player)
-    const tvFrame = this._addBox(4.4, 2.25, 0.14, -1.2, 1.85, southZ - 0.2, this.mats.blackMetal);
     const tvScreen = new THREE.Mesh(
       new THREE.PlaneGeometry(4.18, 2.08),
       new THREE.MeshBasicMaterial({ map: this.headroomTv.texture }),
@@ -483,7 +499,7 @@ export class OfficeScene {
     tvScreen.position.set(-1.2, 1.85, southZ - 0.28);
     tvScreen.rotation.y = Math.PI;
     this.worldGroup.add(tvScreen);
-    void tvFrame;
+    this._addBox(4.4, 2.25, 0.14, -1.2, 1.85, southZ - 0.2, this.mats.blackMetal);
 
     this.interactables.push({
       type: "headroom",
@@ -509,7 +525,6 @@ export class OfficeScene {
     coffeeGlow.position.set(3.2, 1.32, southZ - 0.80);
     this.worldGroup.add(coffeeGlow);
 
-    // Microwave + stack of orange mugs (nod to frame 00:32 in the video!)
     this._addBox(0.56, 0.34, 0.36, 4.35, 1.15, southZ - 0.62, stdMat("#e2e8f0", 0.35, 0.25));
     this._addBox(0.32, 0.22, 0.02, 4.28, 1.15, southZ - 0.81, this.mats.blackMetal);
     for (let i = 0; i < 4; i++) {
@@ -671,6 +686,15 @@ export class OfficeScene {
       light: bayLight,
     });
 
+    this.interactables.push({
+      type: "room",
+      id: `room::${room.room}`,
+      pos: new THREE.Vector3(screenX - side * 1.1, 1.6, centerZ),
+      label: `Room Rundown / ${room.title || room.room}`,
+      sub: `${room.counts?.working || 0} working · ${room.messages || 0} posts`,
+      data: { room },
+    });
+
     // Place cubicles along North & South walls of the bay facing the walls,
     // so the player walks down the center aisle right behind every employee's chair!
     const members = room.members || [];
@@ -717,16 +741,17 @@ export class OfficeScene {
       group.add(sideCap);
     }
 
-    // Overhead Hanging Nameplate (like "Hub", "Effects", "Walkproof" in the video)
+    const modelTag = member.appearance?.model_label || "";
+    const subLabel = [modelTag, member.track || member.lens || member.role].filter(Boolean).join(" · ");
     const nameTex = createSignTexture(member.agent, {
       bg: "#172030",
       fg: "#f8fafc",
-      subtext: member.track || member.lens || member.role,
+      subtext: subLabel,
       accent: member.appearance?.accent || "#38bdf8",
-      width: 384,
-      height: 88,
+      width: 448,
+      height: 96,
     });
-    const plate = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.19, 0.03), [
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.20, 0.03), [
       this.mats.blackMetal, this.mats.blackMetal,
       this.mats.blackMetal, this.mats.blackMetal,
       new THREE.MeshBasicMaterial({ map: nameTex }),
@@ -768,19 +793,18 @@ export class OfficeScene {
 
     const monitor = new WorkerMonitorDisplay();
     monitor.update(room, member);
-    const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.47, 0.032), this.mats.blackMetal);
-    bezel.position.set(-0.08, 1.07, -0.28);
+    const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.90, 0.56, 0.032), this.mats.blackMetal);
+    bezel.position.set(-0.08, 1.10, -0.28);
     group.add(bezel);
     const screen = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.71, 0.43),
+      new THREE.PlaneGeometry(0.85, 0.52),
       new THREE.MeshBasicMaterial({ map: monitor.texture }),
     );
-    screen.position.set(-0.08, 1.07, -0.262);
+    screen.position.set(-0.08, 1.10, -0.262);
     group.add(screen);
 
-    // Speakers flanking monitor
-    for (const sx of [-0.52, 0.36]) {
-      const spk = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.16, 0.10), this.mats.blackMetal);
+    for (const sx of [-0.59, 0.43]) {
+      const spk = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.15, 0.10), this.mats.blackMetal);
       spk.position.set(sx, 0.85, -0.26);
       group.add(spk);
     }
@@ -868,11 +892,7 @@ export class OfficeScene {
 
   _spawnStickyBurst(origin) {
     for (let i = 0; i < 14; i++) {
-      const col = STICKY_COLORS[i % STICKY_COLORS.length];
-      const mesh = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.11, 0.11),
-        new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide }),
-      );
+      const mesh = new THREE.Mesh(this.stickyGeo, this.stickyMats[i % this.stickyMats.length]);
       mesh.position.copy(origin).add(new THREE.Vector3((Math.random() - 0.5) * 0.4, 0.2 + Math.random() * 0.2, (Math.random() - 0.5) * 0.4));
       this.worldGroup.add(mesh);
       this.particles.push({
@@ -950,7 +970,6 @@ export class OfficeScene {
   _updateMovement(dt) {
     if (this.inspecting) return;
 
-    // Optional keyboard look with Q/R or Left/Right? Keep arrows for move so WASD + Arrows both feel natural.
     let fwd = 0;
     let strafe = 0;
     if (this.keys.has("KeyW") || this.keys.has("ArrowUp")) fwd += 1;
@@ -1029,7 +1048,7 @@ export class OfficeScene {
       const delta = item.pos.clone().sub(this.playerPos);
       delta.y = 0;
       const dist = delta.length();
-      const maxDist = item.type === "headroom" ? 3.4 : 2.65;
+      const maxDist = item.type === "headroom" || item.type === "room" ? 3.8 : 2.65;
       if (dist > maxDist) continue;
       const dot = delta.normalize().dot(forward);
       if (dot > 0.35 && dist < bestDist) {

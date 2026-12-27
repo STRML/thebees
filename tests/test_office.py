@@ -95,8 +95,17 @@ class TestOfficeStateAndServer(unittest.TestCase):
         self.assertIn("[12:00:05] pytest green", worker["log_tail"])
         self.assertNotIn("worker_pid", worker)
         self.assertNotIn("blind", worker)
+        self.assertEqual(worker["appearance"]["model_family"], "codex")
+        self.assertEqual(worker["appearance"]["model_label"], "CODEX")
         self.assertIn("skin", worker["appearance"])
         self.assertIn("shirt", worker["appearance"])
+
+    def test_model_family_classification_is_distinct(self):
+        self.assertEqual(office_state.model_family_for("claude-opus-4-6", "claude"), "claude")
+        self.assertEqual(office_state.model_family_for("gpt-6.2-sol", "codex"), "codex")
+        self.assertEqual(office_state.model_family_for("gemini-helium-xhigh", "agy"), "gemini")
+        self.assertEqual(office_state.model_family_for("studio/DeepSeek-V4.1", "omp-studio"), "deepseek")
+        self.assertEqual(office_state.model_family_for("custom-model", "custom"), "other")
 
     def test_demo_floor_actions_mutate_state(self):
         floor = office_state.DemoFloor()
@@ -137,15 +146,58 @@ class TestOfficeStateAndServer(unittest.TestCase):
 
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            # 1. Index injects CSRF token
+            # 1. Index injects CSRF token + frame guard headers
             conn.request("GET", "/")
             resp = conn.getresponse()
             html = resp.read().decode("utf-8")
             self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+            self.assertIn("frame-ancestors 'none'", resp.getheader("Content-Security-Policy") or "")
             m = re.search(r'name="office-token" content="([^"]+)"', html)
             self.assertIsNotNone(m)
             token = m.group(1)
             self.assertEqual(token, runtime.csrf_token)
+
+            # 1b. DNS rebinding guard: foreign Host rejected across /, /api/snapshot, /api/events, /api/action
+            evil_host = f"rebind.attacker.example:{port}"
+            for ep in ("/", "/api/snapshot", "/api/events", "/api/worker?room=beta&agent=worker-a", "/api/room?room=beta"):
+                c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c2.putrequest("GET", ep, skip_host=True)
+                c2.putheader("Host", evil_host)
+                c2.endheaders()
+                r2 = c2.getresponse()
+                r2.read()
+                self.assertEqual(r2.status, 403, f"expected 403 for foreign Host on {ep}")
+                c2.close()
+
+            c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            body = json.dumps({"action": "send", "room": "beta", "agent": "worker-a", "body": "evil"}).encode("utf-8")
+            c3.putrequest("POST", "/api/action", skip_host=True)
+            c3.putheader("Host", evil_host)
+            c3.putheader("Content-Type", "application/json")
+            c3.putheader("Content-Length", str(len(body)))
+            c3.putheader("X-Office-Token", token)
+            c3.endheaders()
+            c3.send(body)
+            r3 = c3.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 403)
+            c3.close()
+
+            # 1c. Evil Origin rejected on POST even with valid Host + CSRF token
+            c4 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c4.request(
+                "POST", "/api/action", body=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Office-Token": token,
+                    "Origin": "http://evil.example",
+                },
+            )
+            r4 = c4.getresponse()
+            r4.read()
+            self.assertEqual(r4.status, 403)
+            c4.close()
 
             # 2. Vendored Three.js served cleanly
             conn.request("GET", "/static/vendor/three.module.min.js")
@@ -154,18 +206,38 @@ class TestOfficeStateAndServer(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertGreater(len(js_bytes), 100_000)
 
-            # 3. Path traversal blocked
-            conn.request("GET", "/static/../../pyproject.toml")
+            # 3. Path traversal to real file outside STATIC_DIR must return exact 403, plus null/long paths handled safely
+            conn.request("GET", "/static/../../../pyproject.toml")
             resp = conn.getresponse()
             resp.read()
-            self.assertIn(resp.status, (403, 404))
+            self.assertEqual(resp.status, 403)
 
-            # 4. POST without CSRF token rejected
+            conn.request("GET", "/static/app.js%00.png")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+
+            conn.request("GET", "/static/" + "a" * 300)
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 404)
+
+            # 4. POST without CSRF token rejected, invalid body size rejected
             body = json.dumps({"action": "send", "room": "beta", "agent": "worker-a", "body": "hi"}).encode("utf-8")
             conn.request("POST", "/api/action", body=body, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
             resp.read()
             self.assertEqual(resp.status, 403)
+
+            conn.request("POST", "/api/action", body=b"", headers={"Content-Type": "application/json", "X-Office-Token": token})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+
+            conn.request("POST", "/api/action", body=b'{"action":"ultra","room":"beta","enabled":NaN}', headers={"Content-Type": "application/json", "X-Office-Token": token})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
 
             # 5. Valid POST writes to live Redis stream
             conn.request(
@@ -192,15 +264,55 @@ class TestOfficeStateAndServer(unittest.TestCase):
             entries = self.r.xrange(store.k_stream("beta"))
             self.assertTrue(any(f.get("body") == store.SHUTDOWN and f.get("to") == "worker-a" for _, f in entries))
 
-            # 7. Archived room write rejected
-            arch_body = json.dumps({"action": "send", "room": "beta", "archived": True, "body": "nope"}).encode("utf-8")
+            # 7. Non-existent / archived room write rejected (server-side live check, no client flag trust)
+            ghost_body = json.dumps({"action": "send", "room": "ghost-room", "body": "nope"}).encode("utf-8")
             conn.request(
-                "POST", "/api/action", body=arch_body,
+                "POST", "/api/action", body=ghost_body,
                 headers={"Content-Type": "application/json", "X-Office-Token": token},
             )
             resp = conn.getresponse()
             resp.read()
             self.assertEqual(resp.status, 400)
+
+            # 7b. Path traversal, flag injection, stop all, shutdown via send, bad bool/mode, and removed action='done' rejected
+            for bad_payload in (
+                {"action": "stop", "room": "..", "agent": "worker-a"},
+                {"action": "stop", "room": "beta", "agent": ".."},
+                {"action": "stop", "room": "beta", "agent": "all"},
+                {"action": "restart", "room": "beta", "agent": "--help"},
+                {"action": "send", "room": "--url", "body": "nope"},
+                {"action": "send", "room": "beta", "agent": "worker-a", "body": store.SHUTDOWN},
+                {"action": "ultra", "room": "beta", "enabled": "false"},
+                {"action": "set_mode", "mode": "bogus"},
+                {"action": "done", "room": "beta"},
+            ):
+                bad_raw = json.dumps(bad_payload).encode("utf-8")
+                conn.request(
+                    "POST", "/api/action", body=bad_raw,
+                    headers={"Content-Type": "application/json", "X-Office-Token": token},
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 400, f"expected 400 for {bad_payload}")
+
+            # 7c. Non-finite floats & dotdot log guard
+            self.assertEqual(office_state._safe_float(float("nan")), 0.0)
+            self.assertEqual(office_state._safe_float(float("inf")), 0.0)
+            self.assertEqual(office_state._read_member_log("..", "worker-a"), [])
+
+            # 7d. Full worker and room rundown endpoints
+            conn.request("GET", "/api/worker?room=beta&agent=worker-a")
+            resp = conn.getresponse()
+            w_detail = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(w_detail["ok"])
+            self.assertIn("[12:00:05] pytest green", w_detail["log_full"])
+
+            conn.request("GET", "/api/room?room=beta")
+            resp = conn.getresponse()
+            r_detail = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(r_detail["room"]["room"], "beta")
 
             # 8. SSE stream delivers snapshot frame
             sse_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -274,6 +386,12 @@ class TestOfficeStateAndServer(unittest.TestCase):
         os.environ["THEBEES_AGENT"] = "worker-a"
         rc = cli.main(["office", "--demo", "--no-open"])
         self.assertEqual(rc, 2)
+        # Standalone entry point must also refuse worker context
+        self.assertEqual(office_server.main(["--demo", "--no-open"]), 2)
+        os.environ.pop("THEBEES_AGENT", None)
+        # Non-loopback bind and out-of-range port must be refused
+        self.assertEqual(office_server.main(["--host", "0.0.0.0", "--demo", "--no-open"]), 2)
+        self.assertEqual(office_server.main(["--port", "70000", "--demo", "--no-open"]), 2)
 
 
 if __name__ == "__main__":

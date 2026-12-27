@@ -25,6 +25,7 @@
       <select id="bay-jump" title="Jump to room bay (keys 1-9)">
         <option value="">Jump to bay…</option>
       </select>
+      <button id="btn-rundown" class="hud-btn" type="button" title="Open full room rundown (R)">Rundown</button>
       <button id="btn-mode-toggle" class="hud-btn" type="button">Demo Floor</button>
       <button id="btn-minimap" class="hud-btn" type="button" title="Toggle floor map (Tab)">Map</button>
       <button id="btn-mute" class="hud-btn" type="button" title="Mute audio (M)">SFX On</button>
@@ -34,7 +35,7 @@
   <!-- Click-to-walk banner when pointer not locked -->
   <div id="walk-banner" class="walk-banner">
     <span>Click anywhere in the hallway to walk (WASD + Mouse)</span>
-    <span class="banner-keys">E Inspect · F / Click Throw Hands · 1–9 Jump Bay · Tab Map</span>
+    <span class="banner-keys">E Inspect · R Room Rundown · F / Click Throw Hands · 1–9 Jump Bay · Tab Map</span>
   </div>
 
   <!-- Empty live office helper card -->
@@ -83,15 +84,20 @@
       <div class="inspect-body">
         <div class="inspect-visual">
           <div class="visual-tabs">
-            <button class="vtab active" data-tab="transcript" type="button">Live Terminal</button>
+            <button class="vtab active" data-tab="rundown" type="button">Full Rundown</button>
+            <button class="vtab" data-tab="transcript" type="button">Full Log</button>
             <button class="vtab" data-tab="posts" type="button">Reports &amp; Posts</button>
             <button class="vtab" data-tab="notes" type="button">Notes &amp; Meta</button>
+            <button id="btn-copy-log" class="vtab vtab-right" type="button" title="Copy full rundown text">Copy</button>
           </div>
           <div class="visual-stage" id="insp-stage"></div>
         </div>
 
         <aside class="inspect-sidebar">
-          <h2 id="insp-agent">worker</h2>
+          <div class="insp-title-row">
+            <h2 id="insp-agent">worker</h2>
+            <span id="insp-family" class="family-pill">AGENT</span>
+          </div>
           <div class="insp-role" id="insp-role">worker · track</div>
 
           <div class="insp-kv">
@@ -131,6 +137,37 @@
           <span><kbd>A</kbd> / <kbd>D</kbd> Browse cards</span>
           <span><kbd>E</kbd> or <kbd>Esc</kbd> Back to office</span>
           <span id="insp-counter">1 / 1</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Room Full Rundown Overlay (R or E at Bay Showcase Wall) -->
+  <div id="room-overlay" class="inspect-overlay hidden" role="dialog" aria-modal="true">
+    <div class="inspect-card room-rundown-card">
+      <div class="inspect-topbar">
+        <div class="inspect-top-left">
+          <span class="room-pill" id="rr-room">ROOM RUNDOWN</span>
+          <span class="ultra-pill hidden" id="rr-ultra">★ ULTRA COOK</span>
+        </div>
+        <div class="inspect-top-right">
+          <span class="feed-online"><span class="feed-dot"></span>FULL RUNDOWN</span>
+          <button id="rr-close" class="icon-close" type="button">✕</button>
+        </div>
+      </div>
+      <div class="room-rundown-body">
+        <div class="rr-roster" id="rr-roster"></div>
+        <div class="rr-stream" id="rr-stream"></div>
+      </div>
+      <div class="inspect-cream-footer">
+        <div class="cream-doing" id="rr-goal">Room goal...</div>
+        <form id="rr-broadcast-form" class="directive-form">
+          <input id="rr-broadcast-input" type="text" placeholder="Broadcast directive to @all in this room..." autocomplete="off" />
+          <button type="submit" class="primary-btn">Broadcast @all</button>
+        </form>
+        <div class="inspect-footer-meta">
+          <span id="rr-meta">0 workers · $0.00</span>
+          <span>Click any worker to open full inspect · <kbd>R</kbd> or <kbd>Esc</kbd> Back</span>
         </div>
       </div>
     </div>

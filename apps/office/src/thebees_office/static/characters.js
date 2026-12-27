@@ -14,14 +14,12 @@ export class OfficeWorkerRig {
     this.chairPivot = new THREE.Group();
     this.root.add(this.chairPivot);
 
-    // Dynamic physics / interaction states
     this.spinVel = 0;
     this.spinAngle = 0;
     this.recoil = 0;
-    this.panicTimer = 0; // seconds of frantic typing after slap or boss catching them slacking
-    this.shockTimer = 0; // seconds of shocked expression
+    this.panicTimer = 0;
+    this.shockTimer = 0;
     this.bossNear = false;
-    this.wasCaughtSlacking = false;
 
     this._buildChair();
     this._buildHuman(member.appearance || {});
@@ -199,8 +197,9 @@ export class OfficeWorkerRig {
     const wearsHat = app.accessory === "beanie" || app.accessory === "chef";
     this._buildHair(app.hair_style || "short", hairMat, wearsHat);
 
-    // thebees personality accessory (specs, beanie, scarf, halo, bow, crown, chef toque)
+    // Personality accessory + distinct model-family uniform gear
     this._buildAccessory(app.accessory || "", app.accent || "#ffd866");
+    this._buildModelGear(app.model_family || "other", app.accessory || "");
 
     // Articulated Arms
     this.leftArm = this._buildArm(-1, shirtMat, skinMat);
@@ -320,6 +319,83 @@ export class OfficeWorkerRig {
     }
   }
 
+  _buildModelGear(family, existingAccessory) {
+    if (family === "claude") {
+      // Warm terracotta cardigan lapel + golden Claude starburst pin + round specs
+      const gold = mat("#fbbf24", 0.25, 0.7, { emissive: "#f59e0b", emissiveIntensity: 0.45 });
+      const pin = new THREE.Mesh(new THREE.OctahedronGeometry(0.022, 0), gold);
+      pin.position.set(-0.085, 0.31, -0.13);
+      this.torsoPivot.add(pin);
+      if (existingAccessory !== "specs") {
+        const wire = mat("#b45309", 0.3, 0.75);
+        for (const side of [-1, 1]) {
+          const ring = new THREE.Mesh(new THREE.TorusGeometry(0.027, 0.004, 8, 16), wire);
+          ring.position.set(side * 0.044, 0.02, -0.132);
+          this.headGroup.add(ring);
+        }
+        const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.004, 0.004), wire);
+        bridge.position.set(0, 0.024, -0.132);
+        this.headGroup.add(bridge);
+      }
+    } else if (family === "codex") {
+      // Emerald tech vest trim + green hexagonal emblem + sleek comms headset
+      const vestMat = mat("#0f766e", 0.65, 0.12);
+      for (const side of [-1, 1]) {
+        const panel = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.34, 0.02), vestMat);
+        panel.position.set(side * 0.095, 0.25, -0.116);
+        this.torsoPivot.add(panel);
+      }
+      const hex = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.022, 0.022, 0.01, 6),
+        mat("#34d399", 0.3, 0.4, { emissive: "#10b981", emissiveIntensity: 0.55 }),
+      );
+      hex.rotation.x = Math.PI / 2;
+      hex.position.set(-0.09, 0.32, -0.132);
+      this.torsoPivot.add(hex);
+      const ear = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.018, 10), mat("#0f172a", 0.3, 0.5));
+      ear.rotation.z = Math.PI / 2;
+      ear.position.set(0.136, 0.0, 0.0);
+      this.headGroup.add(ear);
+      const mic = new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.01, 0.11), mat("#10b981", 0.3, 0.5));
+      mic.position.set(0.11, -0.045, -0.075);
+      mic.rotation.y = 0.45;
+      this.headGroup.add(mic);
+    } else if (family === "gemini") {
+      // Cosmic indigo lapels + glowing 4-point Gemini star chest pin & shoulder emblem
+      const starMat = mat("#93c5fd", 0.2, 0.6, { emissive: "#60a5fa", emissiveIntensity: 0.95 });
+      const gemPin = new THREE.Mesh(new THREE.OctahedronGeometry(0.028, 0), starMat);
+      gemPin.scale.set(1.0, 1.35, 0.45);
+      gemPin.position.set(-0.085, 0.31, -0.132);
+      this.torsoPivot.add(gemPin);
+      const twinStar = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.022, 0),
+        mat("#c4b5fd", 0.2, 0.5, { emissive: "#a78bfa", emissiveIntensity: 0.85 }),
+      );
+      twinStar.position.set(0.15, 0.15, -0.04);
+      this.headGroup.add(twinStar);
+    } else if (family === "deepseek") {
+      // Local Studio over-ear headphones with glowing cyan rings
+      const band = new THREE.Mesh(
+        new THREE.TorusGeometry(0.142, 0.016, 8, 22, Math.PI),
+        mat("#0f172a", 0.4, 0.4),
+      );
+      band.position.set(0, 0.02, 0.005);
+      this.headGroup.add(band);
+      const cupMat = mat("#1e293b", 0.35, 0.45);
+      const ringMat = mat("#38bdf8", 0.2, 0.5, { emissive: "#0ea5e9", emissiveIntensity: 0.9 });
+      for (const side of [-1, 1]) {
+        const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.046, 0.032, 12), cupMat);
+        cup.rotation.z = Math.PI / 2;
+        cup.position.set(side * 0.142, 0.0, 0.005);
+        this.headGroup.add(cup);
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.036, 0.006, 6, 16), ringMat);
+        ring.rotation.y = Math.PI / 2;
+        ring.position.set(side * 0.159, 0.0, 0.005);
+        this.headGroup.add(ring);
+      }
+    }
+  }
+
   _buildArm(side, shirtMat, skinMat) {
     const shoulder = new THREE.Group();
     shoulder.position.set(side * 0.22, 0.40, -0.01);
@@ -396,17 +472,11 @@ export class OfficeWorkerRig {
     this.shockTimer = Math.max(0, this.shockTimer - dt);
     this.panicTimer = Math.max(0, this.panicTimer - dt);
 
-    // Compute player proximity in local rig coordinates
     const localPlayer = this.root.worldToLocal(playerWorldPos.clone());
     const dist = localPlayer.length();
     const nearNow = dist < 3.1;
     if (nearNow && !this.bossNear && this.member.state === "waiting") {
-      // Boss caught them slacking! Panic-snap back to typing!
-      this.wasCaughtSlacking = true;
       this.panicTimer = Math.max(this.panicTimer, 4.2);
-    }
-    if (!nearNow) {
-      this.wasCaughtSlacking = false;
     }
     this.bossNear = nearNow;
 
@@ -457,17 +527,13 @@ export class OfficeWorkerRig {
       this.rightArm.forearm.rotation.set(1.08 + Math.sin(time * spd + phase + 1.1) * amp, 0, 0);
     }
 
-    // 3. Signature Nervous Head-Turn toward boss!
     let targetYaw = Math.sin(time * 0.9 + phase) * 0.08;
     let targetPitch = blocked ? 0.35 : slacking ? 0.14 : 0.05;
     if (nearNow && this.shockTimer <= 0.6) {
-      // Compute yaw/pitch from head toward player standing behind/beside desk
-      // Head faces -Z in local space; atan2(dx, -dz) gives yaw relative to -Z
       const dx = localPlayer.x;
       const dy = localPlayer.y - 1.28;
       const dz = localPlayer.z;
       const rawYaw = Math.atan2(-dx, -dz);
-      // Clamp to realistic over-the-shoulder glance (+/- 125 deg)
       targetYaw = THREE.MathUtils.clamp(rawYaw, -2.15, 2.15);
       const horiz = Math.max(0.4, Math.hypot(dx, dz));
       targetPitch = THREE.MathUtils.clamp(-Math.atan2(dy, horiz), -0.58, 0.42);

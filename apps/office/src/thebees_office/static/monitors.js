@@ -135,21 +135,58 @@ export function createWallPanelTexture() {
   return tex;
 }
 
+const MODEL_BADGE = {
+  claude: { label: "CLAUDE", bg: "#4a2012", fg: "#fdba74", border: "#f97316" },
+  codex: { label: "CODEX", bg: "#063b2d", fg: "#6ee7b7", border: "#10b981" },
+  gemini: { label: "GEMINI", bg: "#172554", fg: "#93c5fd", border: "#60a5fa" },
+  deepseek: { label: "DEEPSEEK", bg: "#0c3547", fg: "#7dd3fc", border: "#38bdf8" },
+  other: { label: "AGENT", bg: "#1e293b", fg: "#cbd5e1", border: "#64748b" },
+};
+
+function wrapLines(text, maxChars, maxRows) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const out = [];
+  let rest = clean;
+  while (rest.length > 0 && out.length < maxRows) {
+    if (rest.length <= maxChars) {
+      out.push(rest);
+      break;
+    }
+    let cut = rest.lastIndexOf(" ", maxChars);
+    if (cut < Math.floor(maxChars * 0.45)) cut = maxChars;
+    out.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest.length > 0 && out.length === maxRows) {
+    const last = out[maxRows - 1];
+    out[maxRows - 1] = last.length >= maxChars ? `${last.slice(0, maxChars - 1)}…` : `${last}…`;
+  }
+  return out;
+}
+
+function fmtCompactTok(n) {
+  if (!n) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
 export class WorkerMonitorDisplay {
   constructor() {
     this.canvas = document.createElement("canvas");
-    this.canvas.width = 512;
-    this.canvas.height = 320;
+    this.canvas.width = 1024;
+    this.canvas.height = 640;
     this.ctx = this.canvas.getContext("2d");
     this.texture = new THREE.CanvasTexture(this.canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
-    this.texture.anisotropy = 4;
+    this.texture.anisotropy = 8;
     this._lastSig = "";
   }
 
   update(room, member) {
     const tail = member.log_tail || [];
-    const sig = `${room.ultra}|${member.state}|${member.doing}|${member.cost_usd}|${member.verdict?.status || ""}|${tail[tail.length - 1] || ""}|${tail.length}`;
+    const sig = `${room.ultra}|${member.state}|${member.doing}|${member.failure_reason || ""}|${member.cost_usd}|${member.input_tokens}|${member.output_tokens}|${member.verdict?.status || ""}|${member.verdict?.sha || ""}|${member.verdict?.body || ""}|${tail.slice(-12).join("\n")}`;
     if (sig === this._lastSig) return;
     this._lastSig = sig;
 
@@ -157,106 +194,133 @@ export class WorkerMonitorDisplay {
     const W = this.canvas.width;
     const H = this.canvas.height;
     const st = STATE_META[member.state] || STATE_META.waiting;
+    const fam = MODEL_BADGE[member.appearance?.model_family || "other"] || MODEL_BADGE.other;
 
     if (member.state === "retired" || member.state === "gone") {
       ctx.fillStyle = "#0b0f17";
       ctx.fillRect(0, 0, W, H);
-      ctx.fillStyle = "#334155";
-      ctx.font = `600 18px "SF Mono", ui-monospace, monospace`;
-      ctx.textAlign = "center";
-      ctx.fillText(member.state === "retired" ? "DESK RETIRED · SIGNAL ENDED" : "NO SIGNAL · OFFLINE", W / 2, H / 2 - 8);
       ctx.fillStyle = "#475569";
-      ctx.font = `500 13px "SF Mono", ui-monospace, monospace`;
-      ctx.fillText(truncate(member.doing || member.agent, 42), W / 2, H / 2 + 20);
+      ctx.font = `700 32px "SF Mono", ui-monospace, monospace`;
+      ctx.textAlign = "center";
+      ctx.fillText(member.state === "retired" ? "DESK RETIRED · SIGNAL ENDED" : "NO SIGNAL · OFFLINE", W / 2, H / 2 - 18);
+      ctx.fillStyle = "#64748b";
+      ctx.font = `500 22px "SF Mono", ui-monospace, monospace`;
+      ctx.fillText(truncate(member.doing || member.agent, 56), W / 2, H / 2 + 28);
       this.texture.needsUpdate = true;
       return;
     }
 
-    // Background matching Studio Hub's clean dark-slate + crisp cream report card footer
-    ctx.fillStyle = room.ultra ? "#190c0a" : "#0e1520";
+    ctx.fillStyle = room.ultra ? "#190c0a" : "#0d1420";
     ctx.fillRect(0, 0, W, H);
 
-    // Top bar (teal/amber/crimson accent)
-    ctx.fillStyle = room.ultra ? "#9a2c14" : "#153d47";
-    ctx.fillRect(0, 0, W, 38);
+    // Top bar
+    ctx.fillStyle = room.ultra ? "#9a2c14" : "#143b46";
+    ctx.fillRect(0, 0, W, 62);
 
-    // Left room tag
     ctx.fillStyle = "#e2f5f8";
     ctx.textAlign = "left";
-    ctx.font = `700 14px "SF Mono", ui-monospace, monospace`;
-    ctx.fillText(truncate((room.title || room.room).toUpperCase(), 20), 14, 24);
+    ctx.font = `700 24px "SF Mono", ui-monospace, monospace`;
+    ctx.fillText(truncate((room.title || room.room).toUpperCase(), 28), 24, 40);
+
+    // Model family badge in top bar
+    roundRect(ctx, W - 444, 13, 146, 36, 8);
+    ctx.fillStyle = fam.bg;
+    ctx.fill();
+    ctx.strokeStyle = fam.border;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = fam.fg;
+    ctx.textAlign = "center";
+    ctx.font = `800 18px "SF Mono", ui-monospace, monospace`;
+    ctx.fillText(fam.label, W - 371, 37);
 
     // Right status pill
-    roundRect(ctx, W - 166, 8, 152, 22, 6);
+    roundRect(ctx, W - 282, 13, 258, 36, 8);
     ctx.fillStyle = st.bg;
     ctx.fill();
     ctx.strokeStyle = st.color;
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 2;
     ctx.stroke();
     ctx.fillStyle = st.color;
-    ctx.textAlign = "center";
-    ctx.font = `700 11px "SF Mono", ui-monospace, monospace`;
-    ctx.fillText(st.label, W - 90, 23);
+    ctx.font = `800 18px "SF Mono", ui-monospace, monospace`;
+    ctx.fillText(st.label, W - 153, 37);
 
-    // Worker identity strip
+    // Worker identity & full telemetry strip
     ctx.textAlign = "left";
     ctx.fillStyle = "#f8fafc";
-    ctx.font = `700 20px "SF Pro Display", system-ui, sans-serif`;
-    ctx.fillText(truncate(member.agent, 22), 14, 66);
+    ctx.font = `800 34px "SF Pro Display", system-ui, sans-serif`;
+    ctx.fillText(truncate(member.agent, 26), 24, 108);
 
     ctx.fillStyle = "#94a3b8";
-    ctx.font = `500 12px "SF Mono", ui-monospace, monospace`;
-    const meta = [member.lens ? `lens:${member.lens}` : member.role, member.model || member.harness, `$${(member.cost_usd || 0).toFixed(2)}`]
-      .filter(Boolean)
-      .join(" · ");
-    ctx.fillText(truncate(meta, 54), 14, 85);
+    ctx.font = `500 19px "SF Mono", ui-monospace, monospace`;
+    const tokLabel = `${fmtCompactTok(member.input_tokens)} in / ${fmtCompactTok(member.output_tokens)} out`;
+    const meta = [
+      member.lens ? `lens:${member.lens}` : member.role,
+      member.model || member.harness,
+      `$${(member.cost_usd || 0).toFixed(2)}`,
+      tokLabel,
+    ].filter(Boolean).join(" · ");
+    ctx.fillText(truncate(meta, 74), 24, 138);
 
-    // Verdict badge if verifier
     if (member.verdict && member.verdict.status) {
       const ok = member.verdict.status === "PASS";
-      roundRect(ctx, W - 134, 48, 120, 28, 6);
+      roundRect(ctx, W - 266, 76, 242, 42, 8);
       ctx.fillStyle = ok ? "#064e3b" : "#7f1d1d";
       ctx.fill();
-      ctx.fillStyle = ok ? "#6ee7b7" : "#fca5a5";
+      ctx.strokeStyle = ok ? "#34d399" : "#f87171";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = ok ? "#6ee7b7" : "#fecaca";
       ctx.textAlign = "center";
-      ctx.font = `700 12px "SF Mono", ui-monospace, monospace`;
-      ctx.fillText(ok ? "VERDICT: PASS" : "CHANGES NEEDED", W - 74, 66);
+      ctx.font = `800 18px "SF Mono", ui-monospace, monospace`;
+      const sha = member.verdict.sha ? ` ${(member.verdict.sha || "").slice(0, 7)}` : "";
+      ctx.fillText((ok ? "PASS" : "CHANGES NEEDED") + sha, W - 145, 103);
     }
 
-    // Live terminal log box
-    roundRect(ctx, 12, 98, W - 24, 156, 8);
+    // High-density wrapped terminal box (up to 15 wrapped rows!)
+    roundRect(ctx, 20, 154, W - 40, 366, 10);
     ctx.fillStyle = "#070b12";
     ctx.fill();
-    ctx.strokeStyle = "rgba(148,163,184,0.22)";
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(148,163,184,0.24)";
+    ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    const visibleLines = tail.length ? tail.slice(-7) : [
+    const rawLines = tail.length ? tail.slice(-18) : [
       member.failure_reason ? `ERROR: ${member.failure_reason}` : `> ${member.doing || "Standing by for @mention..."}`,
     ];
-    ctx.textAlign = "left";
-    ctx.font = `500 12px "SF Mono", ui-monospace, monospace`;
-    visibleLines.forEach((line, idx) => {
-      const y = 119 + idx * 19;
-      if (/ERROR|BLOCKED|FAIL|CHANGES_NEEDED/i.test(line)) {
-        ctx.fillStyle = "#f87171";
-      } else if (/PASS|ok|green|Resuming/i.test(line)) {
-        ctx.fillStyle = "#4ade80";
-      } else if (/Tool:|\[BOSS|\[NUDGE/i.test(line)) {
-        ctx.fillStyle = "#60a5fa";
-      } else {
-        ctx.fillStyle = "#cbd5e1";
+    const wrapped = [];
+    for (const raw of rawLines) {
+      let color = "#cbd5e1";
+      if (/ERROR|BLOCKED|FAIL|CHANGES_NEEDED|\bP0\b|\bP1\b/i.test(raw)) color = "#fca5a5";
+      else if (/PASS|ok\b|green|Resuming|VERDICT: PASS/i.test(raw)) color = "#6ee7b7";
+      else if (/Tool:|\[BOSS|\[NUDGE|bash|Edit|Read/i.test(raw)) color = "#7dd3fc";
+      for (const seg of wrapLines(raw, 80, 3)) {
+        wrapped.push({ text: seg, color });
       }
-      ctx.fillText(truncate(line, 62), 22, y);
+    }
+    const visible = wrapped.slice(-15);
+    ctx.textAlign = "left";
+    ctx.font = `500 19px "SF Mono", ui-monospace, monospace`;
+    visible.forEach((row, idx) => {
+      ctx.fillStyle = row.color;
+      ctx.fillText(row.text, 34, 184 + idx * 23);
     });
 
-    // Bottom cream status card (signature visual nod to the xQc Studio Hub monitor!)
-    roundRect(ctx, 12, 264, W - 24, 44, 6);
+    // Bottom 2-line wrapped cream status & E-rundown footer
+    roundRect(ctx, 20, 532, W - 40, 88, 10);
     ctx.fillStyle = member.state === "blocked" ? "#fee2e2" : "#f5efe0";
     ctx.fill();
-    ctx.fillStyle = member.state === "blocked" ? "#991b1b" : "#1e293b";
-    ctx.font = `600 13px "SF Pro Display", system-ui, sans-serif`;
-    ctx.fillText(truncate(member.failure_reason || member.doing || "Awaiting assignment", 56), 22, 290);
+    ctx.fillStyle = member.state === "blocked" ? "#991b1b" : "#0f172a";
+    ctx.font = `600 20px "SF Pro Display", system-ui, sans-serif`;
+    const footerText = member.failure_reason || member.doing || (member.verdict?.body || "Awaiting assignment");
+    const footerLines = wrapLines(footerText, 78, 2);
+    footerLines.forEach((line, idx) => {
+      ctx.fillText(line, 34, 564 + idx * 26);
+    });
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#475569";
+    ctx.font = `700 15px "SF Mono", ui-monospace, monospace`;
+    ctx.fillText("PRESS E FOR FULL RUNDOWN", W - 36, 608);
 
     this.texture.needsUpdate = true;
   }
@@ -442,47 +506,54 @@ export class HeadroomTvDisplay {
       return;
     }
 
-    accounts.slice(0, 5).forEach((acct, i) => {
-      const y = 112 + i * 74;
-      roundRect(ctx, 32, y, W - 64, 60, 10);
+    accounts.slice(0, 8).forEach((acct, i) => {
+      const col = i % 2;
+      const row = Math.floor(i / 2);
+      const cardW = 472;
+      const cardH = 92;
+      const x = 28 + col * (cardW + 24);
+      const y = 98 + row * (cardH + 12);
+
+      roundRect(ctx, x, y, cardW, cardH, 10);
       ctx.fillStyle = "#111c30";
       ctx.fill();
-      ctx.strokeStyle = acct.blocked ? "#ef4444" : "rgba(125,211,252,0.22)";
+      ctx.strokeStyle = acct.blocked ? "#ef4444" : "rgba(125,211,252,0.24)";
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
       ctx.textAlign = "left";
       ctx.fillStyle = "#f8fafc";
-      ctx.font = `700 20px "SF Mono", ui-monospace, monospace`;
-      ctx.fillText(truncate(acct.name, 22), 52, y + 37);
+      ctx.font = `700 18px "SF Mono", ui-monospace, monospace`;
+      ctx.fillText(truncate(acct.name, 26), x + 16, y + 28);
 
-      // 5h bar
+      ctx.textAlign = "right";
+      ctx.fillStyle = acct.blocked ? "#f87171" : acct.score === null || acct.score === undefined ? "#94a3b8" : Number(acct.score) < 0 ? "#fbbf24" : "#34d399";
+      ctx.font = `700 16px "SF Mono", ui-monospace, monospace`;
+      const scoreTxt = acct.blocked ? "BLOCKED" : acct.score === null || acct.score === undefined ? "n/a" : `${Number(acct.score).toFixed(2)}`;
+      ctx.fillText(scoreTxt, x + cardW - 16, y + 28);
+
       const drawBar = (bx, label, pct) => {
+        ctx.textAlign = "left";
         ctx.fillStyle = "#94a3b8";
-        ctx.font = `600 13px "SF Mono", ui-monospace, monospace`;
-        ctx.fillText(label, bx, y + 22);
-        roundRect(ctx, bx, y + 30, 190, 16, 5);
+        ctx.font = `600 12px "SF Mono", ui-monospace, monospace`;
+        ctx.fillText(label, bx, y + 52);
+        roundRect(ctx, bx, y + 60, 152, 14, 4);
         ctx.fillStyle = "#1e293b";
         ctx.fill();
         if (pct !== null && pct !== undefined) {
-          const fillW = Math.max(4, Math.min(190, (pct / 100) * 190));
-          roundRect(ctx, bx, y + 30, fillW, 16, 5);
+          const fillW = Math.max(4, Math.min(152, (pct / 100) * 152));
+          roundRect(ctx, bx, y + 60, fillW, 14, 4);
           ctx.fillStyle = pct > 80 ? "#f87171" : pct > 55 ? "#fbbf24" : "#34d399";
           ctx.fill();
           ctx.fillStyle = "#e2e8f0";
-          ctx.fillText(`${Math.round(pct)}%`, bx + 198, y + 43);
+          ctx.fillText(`${Math.round(pct)}%`, bx + 160, y + 72);
         } else {
           ctx.fillStyle = "#64748b";
-          ctx.fillText("n/a", bx + 198, y + 43);
+          ctx.fillText("n/a", bx + 160, y + 72);
         }
       };
-      drawBar(330, "5-HOUR WINDOW", acct.pct_5h);
-      drawBar(610, "7-DAY WINDOW", acct.pct_7d);
-
-      ctx.textAlign = "right";
-      ctx.fillStyle = acct.blocked ? "#f87171" : "#34d399";
-      ctx.font = `700 18px "SF Mono", ui-monospace, monospace`;
-      ctx.fillText(acct.blocked ? "BLOCKED" : `SCORE ${Number(acct.score || 0).toFixed(2)}`, W - 52, y + 37);
+      drawBar(x + 16, "5H", acct.pct_5h);
+      drawBar(x + 240, "7D", acct.pct_7d);
     });
 
     this.texture.needsUpdate = true;

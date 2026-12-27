@@ -22,6 +22,7 @@ const el = {
   modeBadge: document.getElementById("mode-badge"),
   hudStats: document.getElementById("hud-stats"),
   bayJump: document.getElementById("bay-jump"),
+  btnRundown: document.getElementById("btn-rundown"),
   btnModeToggle: document.getElementById("btn-mode-toggle"),
   btnMinimap: document.getElementById("btn-minimap"),
   btnMute: document.getElementById("btn-mute"),
@@ -43,7 +44,9 @@ const el = {
   inspClose: document.getElementById("insp-close"),
   inspStage: document.getElementById("insp-stage"),
   inspAgent: document.getElementById("insp-agent"),
+  inspFamily: document.getElementById("insp-family"),
   inspRole: document.getElementById("insp-role"),
+  btnCopyLog: document.getElementById("btn-copy-log"),
   inspState: document.getElementById("insp-state"),
   inspHarness: document.getElementById("insp-harness"),
   inspModel: document.getElementById("insp-model"),
@@ -64,13 +67,29 @@ const el = {
   headroomOverlay: document.getElementById("headroom-overlay"),
   headroomList: document.getElementById("headroom-list"),
   headroomClose: document.getElementById("headroom-close"),
+
+  roomOverlay: document.getElementById("room-overlay"),
+  rrRoom: document.getElementById("rr-room"),
+  rrUltra: document.getElementById("rr-ultra"),
+  rrClose: document.getElementById("rr-close"),
+  rrRoster: document.getElementById("rr-roster"),
+  rrStream: document.getElementById("rr-stream"),
+  rrGoal: document.getElementById("rr-goal"),
+  rrMeta: document.getElementById("rr-meta"),
+  rrBroadcastForm: document.getElementById("rr-broadcast-form"),
+  rrBroadcastInput: document.getElementById("rr-broadcast-input"),
 };
 
 let latestSnapshot = null;
 let inspectedRef = null; // { roomName, agentName }
-let inspectedTab = "transcript"; // transcript | posts | notes
+let inspectedDetail = null; // full rundown fetched from /api/worker
+let inspectedTab = "rundown"; // rundown | transcript | posts | notes
 let inspectedPostIdx = 0;
+let roomRundownName = null;
+let roomRundownDetail = null;
 let stopArmed = false;
+let restartArmed = false;
+let lastBaySig = "";
 let toastTimer = null;
 let minimapOpen = false;
 let slapNudgeEnabled = false;
@@ -111,10 +130,10 @@ async function postAction(payload) {
 const scene = new OfficeScene(el.canvas, audio, {
   onPointerLockChange(locked) {
     el.crosshair.classList.toggle("hidden", !locked);
-    el.walkBanner.classList.toggle("hidden", locked || !el.inspectOverlay.classList.contains("hidden"));
+    el.walkBanner.classList.toggle("hidden", locked || isAnyOverlayOpen());
   },
   onTargetChange(target) {
-    if (!target || !el.inspectOverlay.classList.contains("hidden") || !el.headroomOverlay.classList.contains("hidden")) {
+    if (!target || isAnyOverlayOpen()) {
       el.interactPrompt.classList.add("hidden");
       return;
     }
@@ -126,6 +145,8 @@ const scene = new OfficeScene(el.canvas, audio, {
   onInteract(target) {
     if (target.type === "worker") {
       openWorkerInspect(target.data.room.room, target.data.member.agent);
+    } else if (target.type === "room") {
+      openRoomRundown(target.data.room.room);
     } else if (target.type === "headroom") {
       openHeadroomOverlay();
     } else if (target.type === "coffee") {
@@ -151,6 +172,14 @@ const scene = new OfficeScene(el.canvas, audio, {
   },
 });
 
+function isAnyOverlayOpen() {
+  return (
+    !el.inspectOverlay.classList.contains("hidden")
+    || !el.headroomOverlay.classList.contains("hidden")
+    || !el.roomOverlay.classList.contains("hidden")
+  );
+}
+
 function findWorker(roomName, agentName) {
   if (!latestSnapshot) return null;
   const room = (latestSnapshot.rooms || []).find((r) => r.room === roomName);
@@ -160,24 +189,144 @@ function findWorker(roomName, agentName) {
   return { room, member };
 }
 
+async function fetchWorkerDetail(roomName, agentName) {
+  try {
+    const url = `/api/worker?room=${encodeURIComponent(roomName)}&agent=${encodeURIComponent(agentName)}`;
+    const res = await fetch(url);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.ok && inspectedRef && inspectedRef.roomName === roomName && inspectedRef.agentName === agentName) {
+      inspectedDetail = data;
+      renderInspect();
+    }
+  } catch {
+    // keep snapshot fallback
+  }
+}
+
 function openWorkerInspect(roomName, agentName) {
+  el.roomOverlay.classList.add("hidden");
+  roomRundownName = null;
   inspectedRef = { roomName, agentName };
-  inspectedTab = "transcript";
+  inspectedDetail = null;
+  inspectedTab = "rundown";
   inspectedPostIdx = 0;
   stopArmed = false;
+  restartArmed = false;
   el.actStop.textContent = "Stop Worker";
+  el.actRestart.textContent = "Restart";
   scene.setInspecting(true);
   audio.playInspect(true);
   el.interactPrompt.classList.add("hidden");
   el.inspectOverlay.classList.remove("hidden");
   renderInspect();
+  fetchWorkerDetail(roomName, agentName);
+}
+
+function nearestRoomName() {
+  if (!latestSnapshot || !(latestSnapshot.rooms || []).length) return null;
+  let best = latestSnapshot.rooms[0].room;
+  let bestDist = Infinity;
+  for (const [rName, bay] of scene.bays.entries()) {
+    const d = Math.hypot(scene.playerPos.x - bay.midX, scene.playerPos.z - bay.centerZ);
+    if (d < bestDist) {
+      bestDist = d;
+      best = rName;
+    }
+  }
+  return best;
+}
+
+async function fetchRoomDetail(roomName) {
+  try {
+    const res = await fetch(`/api/room?room=${encodeURIComponent(roomName)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.ok && roomRundownName === roomName) {
+      roomRundownDetail = data.room;
+      renderRoomRundown();
+    }
+  } catch {
+    // keep snapshot fallback
+  }
+}
+
+function openRoomRundown(roomName) {
+  const target = roomName || nearestRoomName();
+  if (!target) {
+    showToast("NO ACTIVE ROOMS ON FLOOR", 1200);
+    return;
+  }
+  el.inspectOverlay.classList.add("hidden");
+  inspectedRef = null;
+  roomRundownName = target;
+  roomRundownDetail = (latestSnapshot?.rooms || []).find((r) => r.room === target) || null;
+  scene.setInspecting(true);
+  audio.playInspect(true);
+  el.interactPrompt.classList.add("hidden");
+  el.roomOverlay.classList.remove("hidden");
+  renderRoomRundown();
+  fetchRoomDetail(target);
+}
+
+function renderRoomRundown() {
+  const rm = roomRundownDetail || (latestSnapshot?.rooms || []).find((r) => r.room === roomRundownName);
+  if (!rm) return;
+  el.rrRoom.textContent = `${(rm.title || rm.room).toUpperCase()} (${rm.room})`;
+  el.rrUltra.classList.toggle("hidden", !rm.ultra);
+  el.rrGoal.textContent = rm.goal || `Room: ${rm.room}`;
+  el.rrMeta.textContent = `${rm.counts?.total || 0} workers · ${rm.counts?.working || 0} working · ${rm.counts?.blocked || 0} blocked · $${Number(rm.cost_usd || 0).toFixed(2)}`;
+
+  el.rrRoster.innerHTML = (rm.members || []).map((m) => {
+    const fam = m.appearance?.model_family || "other";
+    const famLabel = m.appearance?.model_label || "AGENT";
+    const verdictTxt = m.verdict?.status ? ` · ${m.verdict.status}` : "";
+    return `
+      <div class="rr-worker-row" data-agent="${escapeHtml(m.agent)}">
+        <div class="rr-worker-top">
+          <span>${escapeHtml(m.agent)}</span>
+          <span class="state-chip ${escapeHtml(m.state || "waiting")}">${escapeHtml((m.state || "waiting").toUpperCase())}</span>
+        </div>
+        <div class="rr-worker-sub">
+          <span class="family-pill ${escapeHtml(fam)}">${escapeHtml(famLabel)}</span>
+          ${escapeHtml(m.model || m.harness || m.role)} · $${Number(m.cost_usd || 0).toFixed(2)}${escapeHtml(verdictTxt)}
+        </div>
+        <div class="rr-worker-sub">${escapeHtml((m.failure_reason || m.doing || "").slice(0, 110))}</div>
+      </div>
+    `;
+  }).join("");
+
+  el.rrRoster.querySelectorAll(".rr-worker-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      openWorkerInspect(rm.room, row.dataset.agent);
+    });
+  });
+
+  const posts = (rm.posts || []).slice().reverse();
+  if (!posts.length) {
+    el.rrStream.innerHTML = `<div class="muted">No messages posted in ${escapeHtml(rm.room)} yet.</div>`;
+  } else {
+    el.rrStream.innerHTML = posts.map((p) => `
+      <div class="post-card">
+        <div class="post-head">
+          <span>${escapeHtml(p.from)} → ${escapeHtml(p.to)} ${p.kind !== "msg" ? `[${escapeHtml(p.kind)}]` : ""}</span>
+          <span>${p.sha ? escapeHtml(p.sha.slice(0, 7)) : ""} ${p.status ? escapeHtml(p.status) : ""}</span>
+        </div>
+        <div class="post-body">${escapeHtml(p.body)}</div>
+      </div>
+    `).join("");
+  }
 }
 
 function closeOverlays() {
-  const wasOpen = !el.inspectOverlay.classList.contains("hidden") || !el.headroomOverlay.classList.contains("hidden");
+  const wasOpen = isAnyOverlayOpen();
   el.inspectOverlay.classList.add("hidden");
   el.headroomOverlay.classList.add("hidden");
+  el.roomOverlay.classList.add("hidden");
   inspectedRef = null;
+  inspectedDetail = null;
+  roomRundownName = null;
+  roomRundownDetail = null;
   stopArmed = false;
   scene.setInspecting(false);
   if (wasOpen) audio.playInspect(false);
@@ -212,8 +361,8 @@ function renderHeadroomOverlay() {
         <div><strong>${escapeHtml(a.name)}</strong><div class="muted">${escapeHtml(a.provider || "")}</div></div>
         ${bar("5h", a.pct_5h)}
         ${bar("7d", a.pct_7d)}
-        <div style="text-align:right;color:${a.blocked ? "#f87171" : "#34d399"}">
-          ${a.blocked ? "BLOCKED" : Number(a.score || 0).toFixed(2)}
+        <div style="text-align:right;color:${a.blocked ? "#f87171" : a.score === null || a.score === undefined ? "#94a3b8" : "#34d399"}">
+          ${a.blocked ? "BLOCKED" : a.score === null || a.score === undefined ? "n/a" : Number(a.score).toFixed(2)}
         </div>
       </div>`;
   }).join("");
@@ -226,10 +375,18 @@ function renderInspect() {
     closeOverlays();
     return;
   }
-  const { room, member } = found;
+  const { room, member: snapMember } = found;
+  const member = inspectedDetail?.member || snapMember;
+  const fullLines = inspectedDetail?.log_full || member.log_tail || [];
+  const fullPosts = inspectedDetail?.posts || member.recent_posts || [];
+  const fam = member.appearance?.model_family || "other";
+  const famLabel = member.appearance?.model_label || "AGENT";
+
   el.inspRoom.textContent = (room.title || room.room).toUpperCase();
   el.inspUltra.classList.toggle("hidden", !room.ultra);
   el.inspAgent.textContent = member.agent;
+  el.inspFamily.textContent = famLabel;
+  el.inspFamily.className = `family-pill ${fam}`;
   el.inspRole.textContent = [member.role, member.track && `track:${member.track}`, member.lens && `lens:${member.lens}`]
     .filter(Boolean).join(" · ");
   el.inspState.textContent = (member.state || "waiting").toUpperCase();
@@ -238,7 +395,7 @@ function renderInspect() {
   el.inspModel.textContent = member.model || "-";
   el.inspCost.textContent = `$${Number(member.cost_usd || 0).toFixed(2)}`;
   const totTok = (member.input_tokens || 0) + (member.output_tokens || 0);
-  el.inspTokens.textContent = totTok ? totTok.toLocaleString() : "0";
+  el.inspTokens.textContent = totTok ? `${(member.input_tokens || 0).toLocaleString()} in / ${(member.output_tokens || 0).toLocaleString()} out` : "0";
 
   if (member.verdict && member.verdict.status) {
     el.inspVerdictRow.classList.remove("hidden");
@@ -250,33 +407,76 @@ function renderInspect() {
   el.inspDoing.textContent = member.failure_reason || member.doing || `Standing by in ${room.room}`;
   el.directiveInput.placeholder = `Send directive to @${member.agent}...`;
 
-  document.querySelectorAll(".vtab").forEach((btn) => {
+  document.querySelectorAll(".vtab[data-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === inspectedTab);
   });
 
-  if (inspectedTab === "transcript") {
-    const lines = member.log_tail || [];
-    if (!lines.length) {
+  const renderLogHtml = (lines) => lines.map((line) => {
+    let cls = "";
+    if (/ERROR|BLOCKED|FAIL|CHANGES_NEEDED|\bP0\b|\bP1\b/i.test(line)) cls = "err";
+    else if (/PASS|ok\b|green|Resuming/i.test(line)) cls = "ok";
+    else if (/Tool:|\[BOSS|\[NUDGE|bash|Edit|Read/i.test(line)) cls = "tool";
+    return `<div class="log-line ${cls}">${escapeHtml(line)}</div>`;
+  }).join("");
+
+  if (inspectedTab === "rundown") {
+    const sections = [];
+    if (member.verdict && member.verdict.status) {
+      sections.push(`
+        <div class="rundown-section">
+          <h4>Latest Verdict · ${escapeHtml(member.verdict.status)} ${escapeHtml((member.verdict.sha || "").slice(0, 12))}</h4>
+          <div class="rundown-text">${escapeHtml(member.verdict.body || "(no body)")}</div>
+        </div>
+      `);
+    }
+    if (member.failure_reason) {
+      sections.push(`
+        <div class="rundown-section" style="border-color:#ef4444;">
+          <h4>Failure / Block Reason</h4>
+          <div class="rundown-text">${escapeHtml(member.failure_reason)}</div>
+        </div>
+      `);
+    }
+    sections.push(`
+      <div class="rundown-section">
+        <h4>Current Assignment &amp; Room Goal</h4>
+        <div class="rundown-text">${escapeHtml(member.doing || "(idle)")}\nGoal: ${escapeHtml(room.goal || "-")}\nWorkspace: ${escapeHtml(member.workspace || "-")}</div>
+      </div>
+    `);
+    if (fullPosts.length) {
+      const latestPost = fullPosts[0];
+      sections.push(`
+        <div class="rundown-section">
+          <h4>Latest Post (${escapeHtml(latestPost.from)} → ${escapeHtml(latestPost.to)})</h4>
+          <div class="rundown-text">${escapeHtml(latestPost.body)}</div>
+        </div>
+      `);
+    }
+    sections.push(`
+      <div class="rundown-section">
+        <h4>Recent Log Tail (${fullLines.length} lines loaded)</h4>
+        <div>${fullLines.length ? renderLogHtml(fullLines.slice(-30)) : '<div class="muted">(no log lines yet)</div>'}</div>
+      </div>
+    `);
+    el.inspStage.innerHTML = sections.join("");
+    el.inspCounter.textContent = `${fullLines.length} log · ${fullPosts.length} posts`;
+  } else if (inspectedTab === "transcript") {
+    if (!fullLines.length) {
       el.inspStage.innerHTML = `<div class="muted">(No live transcript lines for ${escapeHtml(member.agent)} yet.)</div>`;
     } else {
-      el.inspStage.innerHTML = lines.map((line) => {
-        let cls = "";
-        if (/ERROR|BLOCKED|FAIL|CHANGES_NEEDED/i.test(line)) cls = "err";
-        else if (/PASS|ok|green|Resuming/i.test(line)) cls = "ok";
-        else if (/Tool:|\[BOSS|\[NUDGE/i.test(line)) cls = "tool";
-        return `<div class="log-line ${cls}">${escapeHtml(line)}</div>`;
-      }).join("");
-      el.inspStage.scrollTop = el.inspStage.scrollHeight;
+      const wasAtBottom = (el.inspStage.scrollHeight - el.inspStage.scrollTop - el.inspStage.clientHeight) < 40;
+      const prevTop = el.inspStage.scrollTop;
+      el.inspStage.innerHTML = renderLogHtml(fullLines);
+      el.inspStage.scrollTop = wasAtBottom ? el.inspStage.scrollHeight : prevTop;
     }
-    el.inspCounter.textContent = `${lines.length} lines`;
+    el.inspCounter.textContent = `${fullLines.length} lines`;
   } else if (inspectedTab === "posts") {
-    const posts = member.recent_posts || [];
-    if (!posts.length) {
+    if (!fullPosts.length) {
       el.inspStage.innerHTML = `<div class="muted">No room posts involving ${escapeHtml(member.agent)} yet.</div>`;
       el.inspCounter.textContent = "0 / 0";
     } else {
-      inspectedPostIdx = Math.max(0, Math.min(posts.length - 1, inspectedPostIdx));
-      el.inspStage.innerHTML = posts.map((p, idx) => `
+      inspectedPostIdx = Math.max(0, Math.min(fullPosts.length - 1, inspectedPostIdx));
+      el.inspStage.innerHTML = fullPosts.map((p, idx) => `
         <div class="post-card" style="${idx === inspectedPostIdx ? "border-color:#38bdf8;" : ""}">
           <div class="post-head">
             <span>${escapeHtml(p.from)} → ${escapeHtml(p.to)} ${p.kind !== "msg" ? `[${escapeHtml(p.kind)}]` : ""}</span>
@@ -285,7 +485,7 @@ function renderInspect() {
           <div class="post-body">${escapeHtml(p.body)}</div>
         </div>
       `).join("");
-      el.inspCounter.textContent = `${inspectedPostIdx + 1} / ${posts.length}`;
+      el.inspCounter.textContent = `${inspectedPostIdx + 1} / ${fullPosts.length}`;
     }
   } else {
     el.inspStage.innerHTML = `
@@ -314,22 +514,32 @@ function updateHud(snap) {
   el.hudStats.textContent =
     `${t.rooms || 0} rooms · ${t.working || 0} working · ${t.waiting || 0} idle · ${t.blocked || 0} blocked · $${Number(t.cost_usd || 0).toFixed(2)}`;
 
-  // Populate bay jump dropdown
-  const curVal = el.bayJump.value;
-  el.bayJump.innerHTML = `<option value="">Jump to bay…</option>` +
-    (snap.rooms || []).map((r, i) => `<option value="${i}">${String(i + 1).padStart(2, "0")} · ${escapeHtml(r.title || r.room)}</option>`).join("") +
-    `<option value="kitchen">00 · Break Room (Headroom)</option>`;
-  el.bayJump.value = curVal;
+  const baySig = (snap.rooms || []).map((r) => `${r.room}:${r.title || ""}`).join("|");
+  if (baySig !== lastBaySig) {
+    lastBaySig = baySig;
+    const curVal = el.bayJump.value;
+    el.bayJump.innerHTML = `<option value="">Jump to bay…</option>` +
+      (snap.rooms || []).map((r, i) => `<option value="${i}">${String(i + 1).padStart(2, "0")} · ${escapeHtml(r.title || r.room)}</option>`).join("") +
+      `<option value="kitchen">00 · Break Room (Headroom)</option>`;
+    el.bayJump.value = curVal;
+  }
 
-  // Show helpful empty-floor prompt if live mode has 0 rooms
   const showEmpty = !isDemo && (snap.rooms || []).length === 0;
   el.emptyCard.classList.toggle("hidden", !showEmpty);
-  if (showEmpty && !snap.redis_available) {
-    el.emptyReason.textContent = `Cannot reach Redis (${snap.redis_error || "connection refused"}). Start Redis or jump into the interactive Demo Floor!`;
+  if (showEmpty) {
+    el.emptyReason.textContent = snap.redis_available
+      ? "No live thebees rooms are running in Redis right now. Spin up a swarm or load the interactive 3-room Demo Floor to walk around."
+      : `Cannot reach Redis (${snap.redis_error || "connection refused"}). Start Redis or jump into the interactive Demo Floor!`;
   }
 
   scene.syncSnapshot(snap);
-  if (inspectedRef) renderInspect();
+  if (inspectedRef) {
+    renderInspect();
+    fetchWorkerDetail(inspectedRef.roomName, inspectedRef.agentName);
+  }
+  if (roomRundownName) {
+    fetchRoomDetail(roomRundownName);
+  }
   if (!el.headroomOverlay.classList.contains("hidden")) renderHeadroomOverlay();
 }
 
@@ -397,8 +607,35 @@ function drawMinimap() {
 // UI event wiring
 el.inspClose.addEventListener("click", closeOverlays);
 el.headroomClose.addEventListener("click", closeOverlays);
+el.rrClose.addEventListener("click", closeOverlays);
+el.btnRundown.addEventListener("click", () => openRoomRundown(null));
 
-document.querySelectorAll(".vtab").forEach((btn) => {
+el.btnCopyLog.addEventListener("click", async () => {
+  const text = el.inspStage.innerText || "";
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("COPIED RUNDOWN", 1000);
+  } catch {
+    showToast("COPY UNAVAILABLE", 1000);
+  }
+});
+
+el.rrBroadcastForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!roomRundownName) return;
+  const body = el.rrBroadcastInput.value.trim();
+  if (!body) return;
+  el.rrBroadcastInput.value = "";
+  try {
+    await postAction({ action: "send", room: roomRundownName, to: "all", body });
+    showToast(`BROADCAST SENT TO ${roomRundownName.toUpperCase()}`, 1400);
+    fetchRoomDetail(roomRundownName);
+  } catch (err) {
+    showToast(`Broadcast failed: ${err.message}`, 2000);
+  }
+});
+
+document.querySelectorAll(".vtab[data-tab]").forEach((btn) => {
   btn.addEventListener("click", () => {
     inspectedTab = btn.dataset.tab;
     renderInspect();
@@ -441,6 +678,13 @@ el.actNudge.addEventListener("click", async () => {
 
 el.actRestart.addEventListener("click", async () => {
   if (!inspectedRef) return;
+  if (!restartArmed) {
+    restartArmed = true;
+    el.actRestart.textContent = "Confirm Restart?";
+    return;
+  }
+  restartArmed = false;
+  el.actRestart.textContent = "Restart";
   try {
     await postAction({ action: "restart", room: inspectedRef.roomName, agent: inspectedRef.agentName });
     showToast(`RESTARTED ${inspectedRef.agentName.toUpperCase()}`, 1500);
@@ -454,8 +698,8 @@ el.actUltra.addEventListener("click", async () => {
   const found = findWorker(inspectedRef.roomName, inspectedRef.agentName);
   if (!found) return;
   try {
-    await postAction({ action: "ultra", room: found.room.room, enabled: !found.room.ultra });
-    showToast(found.room.ultra ? "ULTRA COOK OFF" : "★ ULTRA COOK ENGAGED!", 1400);
+    const res = await postAction({ action: "ultra", room: found.room.room, enabled: !found.room.ultra });
+    showToast(res.ultra ? "★ ULTRA COOK ENGAGED!" : "ULTRA COOK OFF", 1400);
   } catch (err) {
     showToast(`Ultra failed: ${err.message}`, 2000);
   }
@@ -469,7 +713,9 @@ el.actStop.addEventListener("click", async () => {
     return;
   }
   stopArmed = false;
+  restartArmed = false;
   el.actStop.textContent = "Stop Worker";
+  el.actRestart.textContent = "Restart";
   try {
     await postAction({ action: "stop", room: inspectedRef.roomName, agent: inspectedRef.agentName });
     showToast(`STOPPED ${inspectedRef.agentName.toUpperCase()}`, 1600);
@@ -515,18 +761,27 @@ el.btnMute.addEventListener("click", () => {
 
 window.addEventListener("keydown", (e) => {
   const inInput = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA");
-  if (e.code === "Escape" && (!el.inspectOverlay.classList.contains("hidden") || !el.headroomOverlay.classList.contains("hidden"))) {
+  if (e.code === "Escape" && isAnyOverlayOpen()) {
     e.preventDefault();
     closeOverlays();
     return;
   }
-  if (!inInput && e.code === "KeyE" && (!el.inspectOverlay.classList.contains("hidden") || !el.headroomOverlay.classList.contains("hidden"))) {
+  if (!inInput && e.code === "KeyR") {
+    e.preventDefault();
+    if (!el.roomOverlay.classList.contains("hidden")) {
+      closeOverlays();
+    } else if (!isAnyOverlayOpen()) {
+      openRoomRundown(null);
+    }
+    return;
+  }
+  if (!inInput && e.code === "KeyE" && isAnyOverlayOpen()) {
     e.preventDefault();
     closeOverlays();
     return;
   }
   if (!inInput && !el.inspectOverlay.classList.contains("hidden")) {
-    const order = ["transcript", "posts", "notes"];
+    const order = ["rundown", "transcript", "posts", "notes"];
     if (e.code === "KeyD" || e.code === "ArrowRight") {
       if (inspectedTab === "posts") {
         inspectedPostIdx += 1;
@@ -579,11 +834,3 @@ async function bootstrap() {
 scene.start();
 setInterval(drawMinimap, 120);
 bootstrap();
-
-// Expose clean debug hook for automated visual QA
-window.__thebeesOffice = {
-  scene,
-  openWorkerInspect,
-  closeOverlays,
-  getSnapshot: () => latestSnapshot,
-};
