@@ -187,7 +187,6 @@ def run_office_command(args) -> int:
         if rc != 0:
             return rc
 
-    _refresh_editable_paths()
     try:
         from thebees_office import server as office_server
     except ModuleNotFoundError:

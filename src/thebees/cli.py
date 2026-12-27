@@ -1665,6 +1665,9 @@ def build_parser():
         "--confirm-timeout", type=float, default=60.0,
         help="seconds to wait for the respawned worker to report ready (default: 60)",
     )
+    options.add_argument(
+        "--workspace", help="override the worker's recorded workspace directory",
+    )
 
     options = command("verdicts", "show verifier verdicts and quorum status for a commit or plan")
     options.add_argument("--sha", help="commit SHA (7-40 hex chars) or plan target id")

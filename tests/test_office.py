@@ -612,7 +612,8 @@ class TestOfficeStateAndServer(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertFalse(any(f.get("body") == "stay-in-demo" for _, f in self.r.xrange(store.k_stream("rootfall"))))
 
-        # Relative workspace on spawn AND restart resolves to absolute server cwd while child runs in safe_cwd
+        # Relative workspace on spawn AND restart resolves to absolute server cwd while child runs in safe_cwd,
+        # and both generated argvs must parse cleanly through the real CLI parser.
         captured = {}
 
         def fake_subproc(cmd, **kwargs):
@@ -620,18 +621,24 @@ class TestOfficeStateAndServer(unittest.TestCase):
             captured["cwd"] = kwargs.get("cwd")
             return mock.Mock(returncode=0, stdout="ok", stderr="")
 
+        def _cli_subargs(cmd):
+            mod_idx = cmd.index("thebees")
+            return cmd[mod_idx + 1:]
+
         sub_dir = Path(self._tmpdir.name) / "rel_ws_parent" / "apps"
         sub_dir.mkdir(parents=True)
         old_cwd = os.getcwd()
         os.chdir(sub_dir.parent)
         try:
+            real_parser = cli.build_parser()
             with mock.patch.object(office_state.subprocess, "run", side_effect=fake_subproc):
                 code, res = office_state.apply_live_action(
                     self.r, "spawn", {"room": "rootfall", "agent": "rel-worker", "workspace": "apps", "brief": "go"},
                 )
             self.assertEqual(code, 200)
-            ws_idx = captured["cmd"].index("--workspace") + 1
-            self.assertEqual(captured["cmd"][ws_idx], os.path.abspath("apps"))
+            parsed_spawn = real_parser.parse_args(_cli_subargs(captured["cmd"]))
+            self.assertEqual(parsed_spawn.cmd, "spawn")
+            self.assertEqual(parsed_spawn.workspace, os.path.abspath("apps"))
             self.assertEqual(captured["cwd"], os.path.dirname(os.path.abspath(sys.executable)) or "/")
 
             # Restart with a recorded relative workspace also passes the resolved absolute --workspace
@@ -642,8 +649,9 @@ class TestOfficeStateAndServer(unittest.TestCase):
                     self.r, "restart", {"room": "rootfall", "agent": "worker-a"},
                 )
             self.assertEqual(code, 200)
-            ws_idx = captured["cmd"].index("--workspace") + 1
-            self.assertEqual(captured["cmd"][ws_idx], os.path.abspath("apps"))
+            parsed_restart = real_parser.parse_args(_cli_subargs(captured["cmd"]))
+            self.assertEqual(parsed_restart.cmd, "restart")
+            self.assertEqual(parsed_restart.workspace, os.path.abspath("apps"))
             self.assertEqual(captured["cwd"], os.path.dirname(os.path.abspath(sys.executable)) or "/")
         finally:
             os.chdir(old_cwd)
