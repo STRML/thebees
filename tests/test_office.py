@@ -222,6 +222,47 @@ class TestOfficeStateAndServer(unittest.TestCase):
             srv.server_close()
             thread.join(timeout=3)
 
+    def test_headroom_envelope_windows_list_is_parsed(self):
+        env = {
+            "accounts": [
+                {
+                    "id": "claude:claude-rush",
+                    "name": "claude-rush",
+                    "subtitle": "",
+                    "kind": "claude",
+                    "vendor": "anthropic",
+                    "score": 1.85,
+                    "blocked": False,
+                    "state": "ok",
+                    "windows": [
+                        {"length_h": 5.0, "used": 18.4, "left_h": 2.1},
+                        {"length_h": 168.0, "used": 42.0, "left_h": 120.0},
+                    ],
+                },
+                {
+                    "id": "codex:default",
+                    "name": "codex",
+                    "subtitle": "pro",
+                    "kind": "codex",
+                    "score": 9.5,
+                    "blocked": True,
+                    "state": "blocked",
+                    "windows": [
+                        {"length_h": 168.0, "used": 91.2, "left_h": 12.0},
+                    ],
+                },
+            ],
+        }
+        summary = office_state._summarize_headroom_envelope(env)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(len(summary["accounts"]), 2)
+        self.assertEqual(summary["accounts"][0]["pct_5h"], 18.4)
+        self.assertEqual(summary["accounts"][0]["pct_7d"], 42.0)
+        self.assertEqual(summary["accounts"][1]["name"], "codex · pro")
+        self.assertIsNone(summary["accounts"][1]["pct_5h"])
+        self.assertEqual(summary["accounts"][1]["pct_7d"], 91.2)
+        self.assertTrue(summary["accounts"][1]["blocked"])
+
     def test_cli_office_parser_and_worker_refusal(self):
         parser = cli.build_parser()
         args = parser.parse_args(["office", "--demo", "--port", "9011", "--no-open"])

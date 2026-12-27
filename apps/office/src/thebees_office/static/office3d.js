@@ -827,7 +827,7 @@ export class OfficeScene {
 
     // Articulated stylized Severance office human seated at desk
     const rig = new OfficeWorkerRig(member);
-    rig.root.position.set(-0.08, 0, 0.62);
+    rig.root.position.set(-0.08, 0, 0.52);
     group.add(rig.root);
 
     // Desk AABB collider (leaves room behind chair to walk close!)

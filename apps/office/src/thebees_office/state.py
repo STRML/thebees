@@ -238,29 +238,74 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
     }
 
 
-def _safe_headroom_summary() -> dict[str, Any]:
-    """Read cached headroom scores without blocking or failing the office UI."""
+_HEADROOM_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
+_HEADROOM_TTL_S = 5.0
+
+
+def _extract_window_pcts(windows: Any) -> tuple[float | None, float | None]:
+    """Extract (5h_used_pct, 7d_used_pct) from headroom.envelope()'s list of window dicts."""
+    pct_5h: float | None = None
+    pct_7d: float | None = None
+    if isinstance(windows, list):
+        for w in windows:
+            if not isinstance(w, dict):
+                continue
+            length_h = _safe_float(w.get("length_h"))
+            used = w.get("used")
+            if used is None:
+                continue
+            pct = round(_safe_float(used), 1)
+            if length_h <= 12.0 and pct_5h is None:
+                pct_5h = pct
+            elif length_h > 12.0 and pct_7d is None:
+                pct_7d = pct
+    elif isinstance(windows, dict):
+        w5 = windows.get("5h")
+        w7 = windows.get("7d")
+        if isinstance(w5, dict) and w5.get("used_pct") is not None:
+            pct_5h = round(_safe_float(w5.get("used_pct")), 1)
+        if isinstance(w7, dict) and w7.get("used_pct") is not None:
+            pct_7d = round(_safe_float(w7.get("used_pct")), 1)
+    return pct_5h, pct_7d
+
+
+def _summarize_headroom_envelope(env: dict[str, Any]) -> dict[str, Any]:
+    accounts = []
+    for acct in (env.get("accounts") or [])[:8]:
+        if not isinstance(acct, dict):
+            continue
+        pct_5h, pct_7d = _extract_window_pcts(acct.get("windows"))
+        label = acct.get("name") or acct.get("id") or "seat"
+        subtitle = acct.get("subtitle") or ""
+        if subtitle and subtitle not in label:
+            label = f"{label} · {subtitle}"
+        accounts.append({
+            "name": label,
+            "provider": acct.get("kind") or acct.get("vendor") or "",
+            "score": round(_safe_float(acct.get("score")), 2),
+            "pct_5h": pct_5h,
+            "pct_7d": pct_7d,
+            "blocked": bool(acct.get("blocked")),
+            "status": acct.get("state") or acct.get("status") or "",
+        })
+    return {"ok": bool(accounts), "accounts": accounts}
+
+
+def _safe_headroom_summary(*, bypass_cache: bool = False) -> dict[str, Any]:
+    """Read cached headroom accounts without blocking or failing the office UI."""
+    now = time.time()
+    if not bypass_cache and _HEADROOM_CACHE["data"] is not None and (now - _HEADROOM_CACHE["at"]) < _HEADROOM_TTL_S:
+        return _HEADROOM_CACHE["data"]
     try:
         from thebees import headroom
 
         cfg = thebees_config.load()
-        rows = headroom.scores(cfg)
-        env = headroom.envelope(cfg, rows, time.time())
-        accounts = []
-        for acct in env.get("accounts", [])[:8]:
-            windows = acct.get("windows") or {}
-            w5 = windows.get("5h") or {}
-            w7 = windows.get("7d") or {}
-            accounts.append({
-                "name": acct.get("name") or acct.get("seat") or "seat",
-                "provider": acct.get("provider") or acct.get("harness") or "",
-                "score": round(_safe_float(acct.get("score")), 2),
-                "pct_5h": round(_safe_float(w5.get("used_pct")), 1) if w5 else None,
-                "pct_7d": round(_safe_float(w7.get("used_pct")), 1) if w7 else None,
-                "blocked": bool(acct.get("blocked")),
-                "status": acct.get("status") or "",
-            })
-        return {"ok": True, "accounts": accounts}
+        rows = headroom.propagate_reserved(cfg, headroom.read_shared(cfg, now))
+        env = headroom.envelope(cfg, rows, now)
+        summary = _summarize_headroom_envelope(env)
+        _HEADROOM_CACHE["at"] = now
+        _HEADROOM_CACHE["data"] = summary
+        return summary
     except Exception:  # noqa: BLE001
         return {"ok": False, "accounts": []}
 

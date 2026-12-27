@@ -415,46 +415,46 @@ export class OfficeWorkerRig {
     const blocked = this.member.state === "blocked" && this.panicTimer <= 0;
     const slacking = this.member.state === "waiting" && this.panicTimer <= 0;
 
-    // 1. Torso posture
-    let targetTorsoX = 0.08;
+    // 1. Torso posture (negative X leans forward toward -Z desk; positive X reclines back)
+    let targetTorsoX = -0.08;
     if (blocked) {
-      targetTorsoX = 0.36; // slumped over desk
+      targetTorsoX = -0.28; // slumped forward over desk
     } else if (slacking) {
-      targetTorsoX = -0.18; // leaning back chilling
+      targetTorsoX = 0.18; // leaning back chilling
     } else if (effectivelyWorking) {
-      targetTorsoX = 0.14 + Math.sin(time * (this.panicTimer > 0 ? 18 : 7) + phase) * 0.025;
+      targetTorsoX = -0.14 - Math.sin(time * (this.panicTimer > 0 ? 18 : 7) + phase) * 0.025;
     }
-    targetTorsoX -= this.recoil * 0.85;
+    targetTorsoX += this.recoil * 0.75;
     this.torsoPivot.rotation.x = THREE.MathUtils.lerp(this.torsoPivot.rotation.x, targetTorsoX, Math.min(1, dt * 9));
 
-    // 2. Arms & Phone prop
+    // 2. Arms & Phone prop (positive X swings -Y arm FORWARD toward -Z keyboard!)
     this.phoneProp.visible = slacking;
     if (this.shockTimer > 0.7) {
-      // Hands up defensively after getting slapped!
-      this.leftArm.shoulder.rotation.set(-2.1, 0, -0.45);
-      this.leftArm.forearm.rotation.set(-0.7, 0, 0);
-      this.rightArm.shoulder.rotation.set(-2.1, 0, 0.45);
-      this.rightArm.forearm.rotation.set(-0.7, 0, 0);
+      // Hands up defensively in the air after getting slapped!
+      this.leftArm.shoulder.rotation.set(2.35, 0, -0.45);
+      this.leftArm.forearm.rotation.set(0.45, 0, 0);
+      this.rightArm.shoulder.rotation.set(2.35, 0, 0.45);
+      this.rightArm.forearm.rotation.set(0.45, 0, 0);
     } else if (blocked) {
-      // Head in hands on desk
-      this.leftArm.shoulder.rotation.set(-1.35, 0.25, -0.15);
-      this.leftArm.forearm.rotation.set(-1.55, 0, 0);
-      this.rightArm.shoulder.rotation.set(-1.35, -0.25, 0.15);
-      this.rightArm.forearm.rotation.set(-1.55, 0, 0);
+      // Elbows forward on desk, hands up by head in despair
+      this.leftArm.shoulder.rotation.set(1.15, -0.22, -0.14);
+      this.leftArm.forearm.rotation.set(1.55, 0, 0);
+      this.rightArm.shoulder.rotation.set(1.15, 0.22, 0.14);
+      this.rightArm.forearm.rotation.set(1.55, 0, 0);
     } else if (slacking) {
-      // Reclined: left arm on armrest, right arm holding glowing phone
-      this.leftArm.shoulder.rotation.set(-0.35, 0, -0.12);
-      this.leftArm.forearm.rotation.set(-0.9, 0, 0);
-      this.rightArm.shoulder.rotation.set(-0.78, -0.28, 0.14);
-      this.rightArm.forearm.rotation.set(-1.15 + Math.sin(time * 2.2 + phase) * 0.05, 0, 0);
+      // Reclined: left arm resting on armrest, right hand holding glowing phone in front of chest
+      this.leftArm.shoulder.rotation.set(0.28, 0, -0.08);
+      this.leftArm.forearm.rotation.set(1.05, 0, 0);
+      this.rightArm.shoulder.rotation.set(0.58, 0.25, 0.10);
+      this.rightArm.forearm.rotation.set(1.38 + Math.sin(time * 2.2 + phase) * 0.05, 0, 0);
     } else {
-      // Active typing (3x speed when panic-typing!)
+      // Active typing right on top of the keyboard & mouse!
       const spd = this.panicTimer > 0 ? 28 : 13;
-      const amp = this.panicTimer > 0 ? 0.16 : 0.08;
-      this.leftArm.shoulder.rotation.set(-0.72 + Math.sin(time * spd + phase) * amp, 0.18, -0.08);
-      this.leftArm.forearm.rotation.set(-1.02 + Math.cos(time * spd + phase) * amp, 0, 0);
-      this.rightArm.shoulder.rotation.set(-0.72 + Math.cos(time * spd + phase + 1.1) * amp, -0.18, 0.08);
-      this.rightArm.forearm.rotation.set(-1.02 + Math.sin(time * spd + phase + 1.1) * amp, 0, 0);
+      const amp = this.panicTimer > 0 ? 0.14 : 0.07;
+      this.leftArm.shoulder.rotation.set(0.46 + Math.sin(time * spd + phase) * amp, -0.14, -0.06);
+      this.leftArm.forearm.rotation.set(1.08 + Math.cos(time * spd + phase) * amp, 0, 0);
+      this.rightArm.shoulder.rotation.set(0.46 + Math.cos(time * spd + phase + 1.1) * amp, 0.14, 0.06);
+      this.rightArm.forearm.rotation.set(1.08 + Math.sin(time * spd + phase + 1.1) * amp, 0, 0);
     }
 
     // 3. Signature Nervous Head-Turn toward boss!
