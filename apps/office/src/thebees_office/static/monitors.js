@@ -559,3 +559,143 @@ export class HeadroomTvDisplay {
     this.texture.needsUpdate = true;
   }
 }
+
+export function createOpenSeatTexture(roomTitle) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 512;
+  canvas.height = 320;
+  const ctx = canvas.getContext("2d");
+
+  const grad = ctx.createLinearGradient(0, 0, 512, 320);
+  grad.addColorStop(0, "#0b2229");
+  grad.addColorStop(1, "#12343f");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 512, 320);
+
+  ctx.strokeStyle = "#2dd4bf";
+  ctx.lineWidth = 4;
+  ctx.setLineDash([12, 8]);
+  ctx.strokeRect(18, 18, 476, 284);
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = "#5eead4";
+  ctx.textAlign = "center";
+  ctx.font = `800 32px "SF Pro Display", system-ui, sans-serif`;
+  ctx.fillText("+ OPEN SEAT", 256, 118);
+
+  ctx.fillStyle = "#e2f5f8";
+  ctx.font = `600 18px "SF Mono", ui-monospace, monospace`;
+  ctx.fillText(truncate((roomTitle || "ROOM").toUpperCase(), 26), 256, 158);
+
+  roundRect(ctx, 118, 194, 276, 48, 10);
+  ctx.fillStyle = "#14b8a6";
+  ctx.fill();
+  ctx.fillStyle = "#042f2e";
+  ctx.font = `800 18px "SF Mono", ui-monospace, monospace`;
+  ctx.fillText("PRESS E TO HIRE WORKER", 256, 224);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+export class KanbanWhiteboardDisplay {
+  constructor() {
+    this.canvas = document.createElement("canvas");
+    this.canvas.width = 1024;
+    this.canvas.height = 576;
+    this.ctx = this.canvas.getContext("2d");
+    this.texture = new THREE.CanvasTexture(this.canvas);
+    this.texture.colorSpace = THREE.SRGBColorSpace;
+    this.texture.anisotropy = 4;
+    this._lastSig = "";
+  }
+
+  update(room) {
+    const members = room.members || [];
+    const sig = `${room.title}|${members.map((m) => `${m.agent}:${m.state}:${m.verdict?.status || ""}:${m.attention?.kind || ""}`).join("|")}`;
+    if (sig === this._lastSig) return;
+    this._lastSig = sig;
+
+    const ctx = this.ctx;
+    const W = this.canvas.width;
+    const H = this.canvas.height;
+
+    // Glossy white dry-erase board surface
+    ctx.fillStyle = "#f8fafc";
+    ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = 4;
+    ctx.strokeRect(4, 4, W - 8, H - 8);
+
+    // Header strip
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(0, 0, W, 64);
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = `800 26px "SF Pro Display", system-ui, sans-serif`;
+    ctx.fillText(`${truncate((room.title || room.room).toUpperCase(), 24)} · TASK & VERDICT BOARD`, 24, 41);
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = `700 16px "SF Mono", ui-monospace, monospace`;
+    ctx.fillText("PRESS E TO OPEN KANBAN", W - 24, 39);
+
+    const cols = [
+      { title: "WORKING", color: "#059669", cardBg: "#d1fae5", items: members.filter((m) => m.state === "working") },
+      { title: "WAITING / Q", color: "#d97706", cardBg: "#fef3c7", items: members.filter((m) => m.state === "waiting") },
+      { title: "BLOCKED", color: "#dc2626", cardBg: "#fee2e2", items: members.filter((m) => m.state === "blocked") },
+      {
+        title: "VERDICTS",
+        color: "#2563eb",
+        cardBg: "#dbeafe",
+        items: members.filter((m) => m.verdict && m.verdict.status),
+      },
+    ];
+
+    const colW = (W - 56) / 4;
+    cols.forEach((col, ci) => {
+      const cx = 16 + ci * (colW + 8);
+      ctx.fillStyle = "#eef2f7";
+      roundRect(ctx, cx, 78, colW, H - 94, 8);
+      ctx.fill();
+
+      ctx.fillStyle = col.color;
+      roundRect(ctx, cx, 78, colW, 38, 8);
+      ctx.fill();
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#ffffff";
+      ctx.font = `800 16px "SF Mono", ui-monospace, monospace`;
+      ctx.fillText(`${col.title} (${col.items.length})`, cx + colW / 2, 103);
+
+      col.items.slice(0, 5).forEach((m, ri) => {
+        const cy = 126 + ri * 84;
+        const isAlert = m.attention?.kind === "blocked" || m.verdict?.status === "CHANGES_NEEDED";
+        roundRect(ctx, cx + 10, cy, colW - 20, 74, 6);
+        ctx.fillStyle = isAlert ? "#fecaca" : col.cardBg;
+        ctx.fill();
+        ctx.strokeStyle = isAlert ? "#dc2626" : "rgba(15,23,42,0.16)";
+        ctx.lineWidth = isAlert ? 2.5 : 1;
+        ctx.stroke();
+
+        ctx.textAlign = "left";
+        ctx.fillStyle = "#0f172a";
+        ctx.font = `800 16px "SF Pro Display", system-ui, sans-serif`;
+        ctx.fillText(truncate(m.agent, 18), cx + 18, cy + 25);
+
+        ctx.fillStyle = "#334155";
+        ctx.font = `600 12px "SF Mono", ui-monospace, monospace`;
+        const sub = ci === 3
+          ? `${m.verdict?.status || ""} ${(m.verdict?.sha || "").slice(0, 7)}`
+          : (m.attention?.label || m.appearance?.model_label || m.role);
+        ctx.fillText(truncate(sub, 24), cx + 18, cy + 45);
+
+        ctx.fillStyle = "#475569";
+        ctx.font = `500 12px "SF Pro Display", system-ui, sans-serif`;
+        ctx.fillText(truncate(m.failure_reason || m.doing || "", 26), cx + 18, cy + 63);
+      });
+    });
+
+    this.texture.needsUpdate = true;
+  }
+}

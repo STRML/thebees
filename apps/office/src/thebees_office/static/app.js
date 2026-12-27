@@ -21,6 +21,7 @@ const el = {
   connDot: document.getElementById("conn-dot"),
   modeBadge: document.getElementById("mode-badge"),
   hudStats: document.getElementById("hud-stats"),
+  btnAttention: document.getElementById("btn-attention"),
   bayJump: document.getElementById("bay-jump"),
   btnRundown: document.getElementById("btn-rundown"),
   btnModeToggle: document.getElementById("btn-mode-toggle"),
@@ -78,15 +79,47 @@ const el = {
   rrMeta: document.getElementById("rr-meta"),
   rrBroadcastForm: document.getElementById("rr-broadcast-form"),
   rrBroadcastInput: document.getElementById("rr-broadcast-input"),
+  rrHireBtn: document.getElementById("rr-hire-btn"),
+
+  voiceBar: document.getElementById("voice-bar"),
+  voiceDot: document.getElementById("voice-dot"),
+  voiceStatus: document.getElementById("voice-status"),
+  voiceForm: document.getElementById("voice-form"),
+  voiceInput: document.getElementById("voice-input"),
+  voiceCancel: document.getElementById("voice-cancel"),
+
+  hireOverlay: document.getElementById("hire-overlay"),
+  hireRoomPill: document.getElementById("hire-room-pill"),
+  hireClose: document.getElementById("hire-close"),
+  hireForm: document.getElementById("hire-form"),
+  hireAgent: document.getElementById("hire-agent"),
+  hireRole: document.getElementById("hire-role"),
+  hireLens: document.getElementById("hire-lens"),
+  hireTrack: document.getElementById("hire-track"),
+  hireWorkspace: document.getElementById("hire-workspace"),
+  hireBrief: document.getElementById("hire-brief"),
+  hireSubmit: document.getElementById("hire-submit"),
+
+  kanbanOverlay: document.getElementById("kanban-overlay"),
+  kbRoom: document.getElementById("kb-room"),
+  kbCols: document.getElementById("kb-cols"),
+  kbClose: document.getElementById("kb-close"),
 };
 
 let latestSnapshot = null;
-let inspectedRef = null; // { roomName, agentName }
-let inspectedDetail = null; // full rundown fetched from /api/worker
-let inspectedTab = "rundown"; // rundown | transcript | posts | notes
+let inspectedRef = null;
+let inspectedDetail = null;
+let inspectedTab = "rundown";
 let inspectedPostIdx = 0;
 let roomRundownName = null;
 let roomRundownDetail = null;
+let hireRoomName = null;
+let kanbanRoomName = null;
+let attentionCursor = 0;
+let pendingSlapAction = null; // { kind: "nudge"|"restart", room, agent, expiresAt }
+let voiceTarget = null; // { room, agent }
+let speechRec = null;
+let speechActive = false;
 let stopArmed = false;
 let restartArmed = false;
 let lastBaySig = "";
@@ -147,6 +180,10 @@ const scene = new OfficeScene(el.canvas, audio, {
       openWorkerInspect(target.data.room.room, target.data.member.agent);
     } else if (target.type === "room") {
       openRoomRundown(target.data.room.room);
+    } else if (target.type === "hire") {
+      openHireModal(target.data.room.room);
+    } else if (target.type === "kanban") {
+      openKanbanModal(target.data.room.room);
     } else if (target.type === "headroom") {
       openHeadroomOverlay();
     } else if (target.type === "coffee") {
@@ -156,6 +193,30 @@ const scene = new OfficeScene(el.canvas, audio, {
   },
   async onSlapWorker(room, member) {
     const quip = SLAP_LINES[Math.floor(Math.random() * SLAP_LINES.length)];
+    if (!room.archived && member.state === "blocked") {
+      pendingSlapAction = { kind: "restart", room: room.room, agent: member.agent, expiresAt: Date.now() + 5000 };
+      showToast(`${quip} (${member.agent} BLOCKED) · Press G to Restart`, 4800);
+      return;
+    }
+    if (!room.archived && member.state === "waiting") {
+      if (slapNudgeEnabled) {
+        showToast(`${quip} · NUDGING @${member.agent.toUpperCase()}`, 1400);
+        try {
+          await postAction({
+            action: "nudge",
+            room: room.room,
+            agent: member.agent,
+            body: `Boss dropped by your desk: ${quip}`,
+          });
+        } catch (err) {
+          showToast(`Nudge failed: ${err.message}`, 1800);
+        }
+        return;
+      }
+      pendingSlapAction = { kind: "nudge", room: room.room, agent: member.agent, expiresAt: Date.now() + 5000 };
+      showToast(`${quip} (${member.agent} IDLE) · Press G to Nudge`, 4800);
+      return;
+    }
     showToast(`${quip} (${member.agent})`, 1100);
     if (slapNudgeEnabled && !room.archived && member.state !== "retired") {
       try {
@@ -177,6 +238,9 @@ function isAnyOverlayOpen() {
     !el.inspectOverlay.classList.contains("hidden")
     || !el.headroomOverlay.classList.contains("hidden")
     || !el.roomOverlay.classList.contains("hidden")
+    || !el.hireOverlay.classList.contains("hidden")
+    || !el.kanbanOverlay.classList.contains("hidden")
+    || !el.voiceBar.classList.contains("hidden")
   );
 }
 
@@ -204,9 +268,11 @@ async function fetchWorkerDetail(roomName, agentName) {
   }
 }
 
-function openWorkerInspect(roomName, agentName) {
+function openWorkerInspect(roomName, agentName, prefillDirective = "") {
   el.roomOverlay.classList.add("hidden");
+  el.kanbanOverlay.classList.add("hidden");
   roomRundownName = null;
+  kanbanRoomName = null;
   inspectedRef = { roomName, agentName };
   inspectedDetail = null;
   inspectedTab = "rundown";
@@ -219,8 +285,189 @@ function openWorkerInspect(roomName, agentName) {
   audio.playInspect(true);
   el.interactPrompt.classList.add("hidden");
   el.inspectOverlay.classList.remove("hidden");
+  if (prefillDirective) {
+    el.directiveInput.value = prefillDirective;
+    setTimeout(() => el.directiveInput.focus(), 40);
+  }
   renderInspect();
   fetchWorkerDetail(roomName, agentName);
+}
+
+function jumpToNextAttention() {
+  const queue = latestSnapshot?.attention_queue || [];
+  if (!queue.length) {
+    showToast("ALL CLEAR · NO URGENT ALERTS", 1200);
+    return;
+  }
+  const item = queue[attentionCursor % queue.length];
+  attentionCursor = (attentionCursor + 1) % queue.length;
+  closeOverlays();
+  scene.glideToWorker(item.room, item.agent);
+  showToast(`! ${item.label}: ${item.agent} (${item.room_title})`, 2200);
+}
+
+function openHireModal(roomName) {
+  const target = roomName || nearestRoomName();
+  if (!target) {
+    showToast("NO ACTIVE ROOM TO HIRE INTO", 1200);
+    return;
+  }
+  closeOverlays();
+  hireRoomName = target;
+  el.hireRoomPill.textContent = `OPEN SEAT · ${target.toUpperCase()}`;
+  el.hireAgent.value = "";
+  el.hireTrack.value = "";
+  el.hireWorkspace.value = "";
+  el.hireBrief.value = "";
+  el.hireLens.value = "";
+  el.hireRole.value = "worker";
+  scene.setInspecting(true);
+  audio.playInspect(true);
+  el.interactPrompt.classList.add("hidden");
+  el.hireOverlay.classList.remove("hidden");
+  setTimeout(() => el.hireAgent.focus(), 40);
+}
+
+function openKanbanModal(roomName) {
+  const target = roomName || nearestRoomName();
+  if (!target) return;
+  closeOverlays();
+  kanbanRoomName = target;
+  scene.setInspecting(true);
+  audio.playInspect(true);
+  el.interactPrompt.classList.add("hidden");
+  el.kanbanOverlay.classList.remove("hidden");
+  renderKanbanModal();
+}
+
+function renderKanbanModal() {
+  const rm = (latestSnapshot?.rooms || []).find((r) => r.room === kanbanRoomName);
+  if (!rm) return;
+  el.kbRoom.textContent = `${(rm.title || rm.room).toUpperCase()} · KANBAN`;
+  const members = rm.members || [];
+  const writers = members.filter((m) => m.role !== "coordinator" && m.role !== "verifier" && m.role !== "verifier-lite");
+  const primaryWriter = writers[0]?.agent || members[0]?.agent || "";
+
+  const cols = [
+    { title: "WORKING", color: "#34d399", items: members.filter((m) => m.state === "working"), isVerdict: false },
+    { title: "WAITING / Q", color: "#fbbf24", items: members.filter((m) => m.state === "waiting"), isVerdict: false },
+    { title: "BLOCKED", color: "#f87171", items: members.filter((m) => m.state === "blocked"), isVerdict: false },
+    { title: "VERDICTS", color: "#60a5fa", items: members.filter((m) => m.verdict && m.verdict.status), isVerdict: true },
+  ];
+
+  el.kbCols.innerHTML = cols.map((col) => `
+    <div class="kb-col">
+      <div class="kb-col-head" style="color:${col.color}">
+        <span>${col.title}</span>
+        <span>${col.items.length}</span>
+      </div>
+      ${col.items.length ? col.items.map((m) => {
+        const isAlert = m.state === "blocked" || m.verdict?.status === "CHANGES_NEEDED";
+        const fam = m.appearance?.model_family || "other";
+        const famLabel = m.appearance?.model_label || "AGENT";
+        const sub = col.isVerdict
+          ? `${m.verdict.status} ${(m.verdict.sha || "").slice(0, 7)} · ${(m.verdict.body || "").slice(0, 80)}`
+          : (m.attention?.reason || m.doing || m.role);
+        return `
+          <div class="kb-card ${isAlert ? "alert" : ""}" data-agent="${escapeHtml(m.agent)}" data-verdict="${col.isVerdict && m.verdict?.status === "CHANGES_NEEDED" ? "1" : "0"}">
+            <div class="kb-card-title">
+              <span>${escapeHtml(m.agent)}</span>
+              <span class="family-pill ${escapeHtml(fam)}">${escapeHtml(famLabel)}</span>
+            </div>
+            <div class="kb-card-sub">${escapeHtml(sub)}</div>
+          </div>`;
+      }).join("") : '<div class="muted" style="font-size:12px;">None</div>'}
+    </div>
+  `).join("");
+
+  el.kbCols.querySelectorAll(".kb-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      const ag = card.dataset.agent;
+      const isChanges = card.dataset.verdict === "1";
+      const member = members.find((x) => x.agent === ag);
+      if (isChanges && primaryWriter && primaryWriter !== ag) {
+        const prefill = `Address CHANGES_NEEDED from @${ag}: ${(member?.verdict?.body || "").slice(0, 180)}`;
+        scene.glideToWorker(rm.room, primaryWriter);
+        openWorkerInspect(rm.room, primaryWriter, prefill);
+      } else {
+        scene.glideToWorker(rm.room, ag);
+        openWorkerInspect(rm.room, ag);
+      }
+    });
+  });
+}
+
+function startPushToTalk() {
+  if (speechActive) return;
+  let target = null;
+  if (inspectedRef) {
+    target = { room: inspectedRef.roomName, agent: inspectedRef.agentName };
+  } else if (scene.activeTarget?.type === "worker") {
+    target = { room: scene.activeTarget.data.room.room, agent: scene.activeTarget.data.member.agent };
+  } else {
+    // Pick nearest desk within 4m
+    let best = null;
+    let bestDist = 4.2;
+    for (const d of scene.desks.values()) {
+      const dist = Math.hypot(d.worldPos.x - scene.playerPos.x, d.worldPos.z - scene.playerPos.z);
+      if (dist < bestDist) { bestDist = dist; best = d; }
+    }
+    if (best) target = { room: best.room.room, agent: best.member.agent };
+  }
+  if (!target) {
+    showToast("WALK NEAR A WORKER TO TALK (HOLD V)", 1300);
+    return;
+  }
+
+  voiceTarget = target;
+  scene.setInspecting(true);
+  el.voiceBar.classList.remove("hidden");
+  el.voiceInput.value = "";
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    el.voiceDot.classList.add("idle");
+    el.voiceStatus.textContent = `Quick directive to @${target.agent} (Speech API unavailable — type & Enter):`;
+    el.voiceInput.focus();
+    return;
+  }
+  speechActive = true;
+  el.voiceDot.classList.remove("idle");
+  el.voiceStatus.textContent = `🎙 Listening to @${target.agent}... (release V to review & send)`;
+  speechRec = new SR();
+  speechRec.lang = "en-US";
+  speechRec.interimResults = true;
+  speechRec.continuous = true;
+  speechRec.onresult = (ev) => {
+    let text = "";
+    for (let i = 0; i < ev.results.length; i++) {
+      text += ev.results[i][0].transcript;
+    }
+    el.voiceInput.value = text.trim();
+  };
+  speechRec.onerror = () => {
+    el.voiceDot.classList.add("idle");
+    el.voiceStatus.textContent = `Mic fallback for @${target.agent} — edit & press Enter:`;
+    speechActive = false;
+  };
+  try {
+    speechRec.start();
+  } catch {
+    speechActive = false;
+    el.voiceDot.classList.add("idle");
+    el.voiceInput.focus();
+  }
+}
+
+function stopPushToTalk() {
+  if (!speechActive) return;
+  speechActive = false;
+  try { speechRec?.stop(); } catch {}
+  speechRec = null;
+  el.voiceDot.classList.add("idle");
+  if (voiceTarget) {
+    el.voiceStatus.textContent = `Review directive for @${voiceTarget.agent} — press Enter to send or Esc to cancel:`;
+    el.voiceInput.focus();
+  }
 }
 
 function nearestRoomName() {
@@ -323,11 +570,19 @@ function closeOverlays() {
   el.inspectOverlay.classList.add("hidden");
   el.headroomOverlay.classList.add("hidden");
   el.roomOverlay.classList.add("hidden");
+  el.hireOverlay.classList.add("hidden");
+  el.kanbanOverlay.classList.add("hidden");
+  el.voiceBar.classList.add("hidden");
+  if (speechActive) stopPushToTalk();
   inspectedRef = null;
   inspectedDetail = null;
   roomRundownName = null;
   roomRundownDetail = null;
+  hireRoomName = null;
+  kanbanRoomName = null;
+  voiceTarget = null;
   stopArmed = false;
+  restartArmed = false;
   scene.setInspecting(false);
   if (wasOpen) audio.playInspect(false);
 }
@@ -514,6 +769,12 @@ function updateHud(snap) {
   el.hudStats.textContent =
     `${t.rooms || 0} rooms · ${t.working || 0} working · ${t.waiting || 0} idle · ${t.blocked || 0} blocked · $${Number(t.cost_usd || 0).toFixed(2)}`;
 
+  const attQueue = snap.attention_queue || [];
+  el.btnAttention.classList.toggle("hidden", attQueue.length === 0);
+  if (attQueue.length > 0) {
+    el.btnAttention.textContent = `! ${attQueue.length} Need You [N]`;
+  }
+
   const baySig = (snap.rooms || []).map((r) => `${r.room}:${r.title || ""}`).join("|");
   if (baySig !== lastBaySig) {
     lastBaySig = baySig;
@@ -539,6 +800,9 @@ function updateHud(snap) {
   }
   if (roomRundownName) {
     fetchRoomDetail(roomRundownName);
+  }
+  if (kanbanRoomName) {
+    renderKanbanModal();
   }
   if (!el.headroomOverlay.classList.contains("hidden")) renderHeadroomOverlay();
 }
@@ -608,7 +872,55 @@ function drawMinimap() {
 el.inspClose.addEventListener("click", closeOverlays);
 el.headroomClose.addEventListener("click", closeOverlays);
 el.rrClose.addEventListener("click", closeOverlays);
+el.hireClose.addEventListener("click", closeOverlays);
+el.kbClose.addEventListener("click", closeOverlays);
+el.voiceCancel.addEventListener("click", closeOverlays);
 el.btnRundown.addEventListener("click", () => openRoomRundown(null));
+el.btnAttention.addEventListener("click", jumpToNextAttention);
+el.rrHireBtn.addEventListener("click", () => openHireModal(roomRundownName));
+
+el.voiceForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!voiceTarget) return;
+  const body = el.voiceInput.value.trim();
+  if (!body) return;
+  const target = voiceTarget;
+  closeOverlays();
+  try {
+    await postAction({ action: "send", room: target.room, agent: target.agent, to: `@${target.agent}`, body });
+    showToast(`🎙 SENT TO @${target.agent.toUpperCase()}`, 1500);
+  } catch (err) {
+    showToast(`Send failed: ${err.message}`, 2000);
+  }
+});
+
+el.hireForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!hireRoomName) return;
+  el.hireSubmit.disabled = true;
+  el.hireSubmit.textContent = "Spawning...";
+  try {
+    const res = await postAction({
+      action: "spawn",
+      room: hireRoomName,
+      agent: el.hireAgent.value.trim(),
+      role: el.hireRole.value,
+      lens: el.hireLens.value,
+      track: el.hireTrack.value.trim(),
+      workspace: el.hireWorkspace.value.trim(),
+      brief: el.hireBrief.value.trim(),
+    });
+    const spawned = res.spawned || el.hireAgent.value.trim();
+    const room = hireRoomName;
+    closeOverlays();
+    showToast(`HIRED ${spawned.toUpperCase()} IN ${room.toUpperCase()}!`, 1800);
+  } catch (err) {
+    showToast(`Spawn failed: ${err.message}`, 2600);
+  } finally {
+    el.hireSubmit.disabled = false;
+    el.hireSubmit.textContent = "Spawn at Desk";
+  }
+});
 
 el.btnCopyLog.addEventListener("click", async () => {
   const text = el.inspStage.innerText || "";
@@ -775,6 +1087,25 @@ window.addEventListener("keydown", (e) => {
     }
     return;
   }
+  if (!inInput && e.code === "KeyN" && !isAnyOverlayOpen()) {
+    e.preventDefault();
+    jumpToNextAttention();
+    return;
+  }
+  if (!inInput && e.code === "KeyV" && !e.repeat && el.voiceBar.classList.contains("hidden")) {
+    e.preventDefault();
+    startPushToTalk();
+    return;
+  }
+  if (!inInput && e.code === "KeyG" && pendingSlapAction && Date.now() < pendingSlapAction.expiresAt) {
+    e.preventDefault();
+    const act = pendingSlapAction;
+    pendingSlapAction = null;
+    postAction({ action: act.kind, room: act.room, agent: act.agent })
+      .then(() => showToast(`${act.kind === "restart" ? "RESTARTED" : "NUDGED"} ${act.agent.toUpperCase()}`, 1500))
+      .catch((err) => showToast(`${act.kind} failed: ${err.message}`, 2200));
+    return;
+  }
   if (!inInput && e.code === "KeyE" && isAnyOverlayOpen()) {
     e.preventDefault();
     closeOverlays();
@@ -806,6 +1137,12 @@ window.addEventListener("keydown", (e) => {
   } else if (!inInput && e.code === "KeyM") {
     const muted = audio.toggleMute();
     el.btnMute.textContent = muted ? "SFX Off" : "SFX On";
+  }
+});
+
+window.addEventListener("keyup", (e) => {
+  if (e.code === "KeyV" && speechActive) {
+    stopPushToTalk();
   }
 });
 

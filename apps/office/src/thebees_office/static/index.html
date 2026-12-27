@@ -22,6 +22,7 @@
     </div>
     <div class="hud-stats" id="hud-stats">0 rooms · 0 workers</div>
     <div class="hud-actions">
+      <button id="btn-attention" class="hud-btn attention-btn hidden" type="button" title="Jump to next worker needing you (N)">! 0 Need You [N]</button>
       <select id="bay-jump" title="Jump to room bay (keys 1-9)">
         <option value="">Jump to bay…</option>
       </select>
@@ -35,7 +36,7 @@
   <!-- Click-to-walk banner when pointer not locked -->
   <div id="walk-banner" class="walk-banner">
     <span>Click anywhere in the hallway to walk (WASD + Mouse)</span>
-    <span class="banner-keys">E Inspect · R Room Rundown · F / Click Throw Hands · 1–9 Jump Bay · Tab Map</span>
+    <span class="banner-keys">E Inspect · N Next Alert · Hold V Talk · R Rundown · F/Click Slap · 1–9 Bay · Tab Map</span>
   </div>
 
   <!-- Empty live office helper card -->
@@ -52,7 +53,20 @@
       <span id="prompt-label">Inspect / Worker</span>
     </div>
     <div class="prompt-sub" id="prompt-sub">worker · WORKING</div>
-    <div class="prompt-hint" id="prompt-slap-hint"><kbd>F</kbd> or <kbd>Click</kbd> Throw Hands</div>
+    <div class="prompt-hint" id="prompt-slap-hint"><kbd>Hold V</kbd> Talk · <kbd>F</kbd>/<kbd>Click</kbd> Throw Hands</div>
+  </div>
+
+  <!-- Push-to-Talk Voice / Quick Directive Bar (Hold V) -->
+  <div id="voice-bar" class="voice-bar hidden">
+    <div class="voice-head">
+      <span class="voice-dot" id="voice-dot"></span>
+      <span id="voice-status">Listening for @worker...</span>
+    </div>
+    <form id="voice-form" class="directive-form">
+      <input id="voice-input" type="text" placeholder="Speak or type directive..." autocomplete="off" />
+      <button type="submit" class="primary-btn">Send</button>
+      <button id="voice-cancel" class="act-btn" type="button">Cancel</button>
+    </form>
   </div>
 
   <!-- Comic slap reaction floating toast -->
@@ -151,6 +165,7 @@
           <span class="ultra-pill hidden" id="rr-ultra">★ ULTRA COOK</span>
         </div>
         <div class="inspect-top-right">
+          <button id="rr-hire-btn" class="hud-btn" type="button">+ Hire Worker</button>
           <span class="feed-online"><span class="feed-dot"></span>FULL RUNDOWN</span>
           <button id="rr-close" class="icon-close" type="button">✕</button>
         </div>
@@ -168,6 +183,84 @@
         <div class="inspect-footer-meta">
           <span id="rr-meta">0 workers · $0.00</span>
           <span>Click any worker to open full inspect · <kbd>R</kbd> or <kbd>Esc</kbd> Back</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hire Worker / Spawn Modal (E at Open Seat) -->
+  <div id="hire-overlay" class="inspect-overlay hidden" role="dialog" aria-modal="true">
+    <div class="inspect-card hire-card">
+      <div class="inspect-topbar">
+        <div class="inspect-top-left">
+          <span class="room-pill" id="hire-room-pill">OPEN SEAT</span>
+        </div>
+        <div class="inspect-top-right">
+          <span class="feed-online"><span class="feed-dot"></span>HIRE WORKER</span>
+          <button id="hire-close" class="icon-close" type="button">✕</button>
+        </div>
+      </div>
+      <form id="hire-form" class="hire-form">
+        <div class="hire-grid">
+          <label>Agent ID <input id="hire-agent" type="text" required placeholder="e.g. api-fix-1" autocomplete="off" /></label>
+          <label>Role
+            <select id="hire-role">
+              <option value="worker">worker (standard)</option>
+              <option value="deep">deep (complex)</option>
+              <option value="simple">simple (fast/cheap)</option>
+              <option value="verifier">verifier (read-only)</option>
+              <option value="verifier-lite">verifier-lite (read-only)</option>
+            </select>
+          </label>
+          <label>Verifier Lens (optional)
+            <select id="hire-lens">
+              <option value="">None (writer)</option>
+              <option value="executor">executor</option>
+              <option value="chaos">chaos</option>
+              <option value="deslop">deslop</option>
+              <option value="pentester">pentester</option>
+              <option value="state">state</option>
+              <option value="grounder">grounder</option>
+              <option value="architect">architect</option>
+              <option value="skeptic">skeptic</option>
+              <option value="simplifier">simplifier</option>
+              <option value="cartographer">cartographer</option>
+              <option value="operator">operator</option>
+            </select>
+          </label>
+          <label>Track (optional) <input id="hire-track" type="text" placeholder="e.g. backend" autocomplete="off" /></label>
+        </div>
+        <label>Workspace path (optional, defaults to current directory)
+          <input id="hire-workspace" type="text" placeholder="/path/to/worktree" autocomplete="off" />
+        </label>
+        <label>Brief / Assignment
+          <textarea id="hire-brief" rows="4" required placeholder="Describe what this agent owns and what done looks like..."></textarea>
+        </label>
+        <div class="hire-actions">
+          <span class="muted" id="hire-hint">Spawns via <code>thebees spawn</code> with headroom seat routing.</span>
+          <button type="submit" class="primary-btn" id="hire-submit">Spawn at Desk</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Bay Kanban Whiteboard Overlay (E at Wall Whiteboard) -->
+  <div id="kanban-overlay" class="inspect-overlay hidden" role="dialog" aria-modal="true">
+    <div class="inspect-card kanban-card">
+      <div class="inspect-topbar">
+        <div class="inspect-top-left">
+          <span class="room-pill" id="kb-room">KANBAN BOARD</span>
+        </div>
+        <div class="inspect-top-right">
+          <span class="feed-online"><span class="feed-dot"></span>TRACKS &amp; VERDICTS</span>
+          <button id="kb-close" class="icon-close" type="button">✕</button>
+        </div>
+      </div>
+      <div class="kanban-cols" id="kb-cols"></div>
+      <div class="inspect-cream-footer">
+        <div class="inspect-footer-meta">
+          <span>Click any card to jump to that worker (CHANGES_NEEDED pre-fills a fix directive)</span>
+          <span><kbd>E</kbd> or <kbd>Esc</kbd> Back</span>
         </div>
       </div>
     </div>

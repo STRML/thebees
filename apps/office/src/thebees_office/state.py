@@ -21,6 +21,11 @@ MAX_RUNDOWN_POSTS = 80
 MAX_LOG_LINES = 40
 MAX_RUNDOWN_LOG_LINES = 400
 MAX_BODY_CHARS = 4000
+ALLOWED_SPAWN_ROLES = frozenset({"worker", "deep", "simple", "verifier", "verifier-lite"})
+ALLOWED_SPAWN_LENSES = frozenset({
+    "executor", "state", "grounder", "cartographer", "pentester",
+    "simplifier", "architect", "operator", "skeptic", "deslop", "chaos",
+})
 
 SKIN_TONES = ("#f1c7a6", "#e0ac84", "#c68b61", "#9b6441", "#70422b", "#f6d6be")
 HAIR_TONES = ("#1a1817", "#3b281c", "#6c4a2e", "#9e7744", "#2a2b30", "#7b2e26", "#c9b38c")
@@ -182,6 +187,55 @@ def _member_posts(posts: list[dict[str, Any]], agent: str) -> list[dict[str, Any
     return out
 
 
+def _member_attention(member: dict[str, Any], room_posts: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Determine whether this worker needs boss attention (blocked, CHANGES_NEEDED, or unanswered question)."""
+    agent = member["agent"]
+    if member.get("state") == "blocked":
+        reason = member.get("failure_reason") or member.get("doing") or "Worker is blocked"
+        return {"priority": 1, "kind": "blocked", "label": "BLOCKED", "reason": reason[:140]}
+    verdict = member.get("verdict") or {}
+    if verdict.get("status") == "CHANGES_NEEDED":
+        reason = verdict.get("body") or f"CHANGES_NEEDED on {(verdict.get('sha') or '')[:7]}"
+        return {"priority": 2, "kind": "changes_needed", "label": "CHANGES NEEDED", "reason": reason[:140]}
+    for idx in range(len(room_posts) - 1, -1, -1):
+        p = room_posts[idx]
+        if p.get("from") == agent and p.get("kind") == "question":
+            replied = False
+            for later in room_posts[idx + 1:]:
+                if later.get("from") == agent:
+                    continue
+                to_tokens = {tok.strip().lstrip("@") for tok in later.get("to", "").split(",") if tok.strip()}
+                if agent in to_tokens or "all" in to_tokens:
+                    replied = True
+                    break
+            if not replied:
+                return {
+                    "priority": 3,
+                    "kind": "question",
+                    "label": "QUESTION",
+                    "reason": (p.get("body") or "Waiting on your answer")[:140],
+                }
+            break
+    return None
+
+
+def _collect_attention_queue(rooms: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    queue: list[dict[str, Any]] = []
+    for rm in rooms:
+        for m in rm.get("members") or []:
+            att = m.get("attention")
+            if att:
+                queue.append({
+                    "room": rm["room"],
+                    "room_title": rm.get("title") or rm["room"],
+                    "agent": m["agent"],
+                    "state": m.get("state", ""),
+                    **att,
+                })
+    queue.sort(key=lambda item: (item["priority"], item["room"], item["agent"]))
+    return queue
+
+
 def _task_progress(members: list[dict[str, Any]]) -> dict[str, int]:
     actionable = [
         m for m in members
@@ -240,7 +294,7 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
         total_tokens += in_tok + out_tok
         log_lines = [] if archive_id else _read_member_log(room_name, agent_name)
         notes = "" if archive_id else _read_member_notes(r, room_name, agent_name)
-        members_list.append({
+        member_dict = {
             "agent": agent_name,
             "role": role,
             "track": info.get("track", "") or "",
@@ -270,7 +324,9 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
             "log_tail": log_lines,
             "notes": notes,
             "recent_posts": _member_posts(posts, agent_name),
-        })
+        }
+        member_dict["attention"] = None if archive_id else _member_attention(member_dict, posts)
+        members_list.append(member_dict)
 
     members_list.sort(
         key=lambda m: (
@@ -439,6 +495,7 @@ def build_live_snapshot(
         "ts_ms": int(time.time() * 1000),
         "focus_room": resolved_filter or "",
         "totals": totals,
+        "attention_queue": _collect_attention_queue(rooms),
         "rooms": rooms,
         "archived_rooms": archived_rooms,
         "headroom": _safe_headroom_summary() if include_headroom else {"ok": False, "accounts": []},
@@ -795,6 +852,7 @@ class DemoFloor:
     ) -> dict[str, Any]:
         for m in members:
             m["recent_posts"] = _member_posts(posts, m["agent"])
+            m["attention"] = _member_attention(m, posts)
         counts = {
             "working": sum(1 for m in members if m["state"] == "working"),
             "waiting": sum(1 for m in members if m["state"] == "waiting"),
@@ -830,6 +888,7 @@ class DemoFloor:
         posts = rm["posts"]
         for m in members:
             m["recent_posts"] = _member_posts(posts, m["agent"])
+            m["attention"] = _member_attention(m, posts)
             is_coord = m["role"] == "coordinator"
             m["appearance"] = _appearance_for(
                 rm["room"],
@@ -884,6 +943,7 @@ class DemoFloor:
                 "ts_ms": int(time.time() * 1000),
                 "focus_room": focus_room,
                 "totals": totals,
+                "attention_queue": _collect_attention_queue(rooms),
                 "rooms": rooms,
                 "archived_rooms": copy.deepcopy(self._archived),
                 "headroom": {
@@ -941,6 +1001,77 @@ class DemoFloor:
                 rm["ultra"] = (not rm["ultra"]) if raw_enabled is None else raw_enabled
                 self._recompute(rm)
                 return 200, {"ok": True, "room": room_name, "ultra": rm["ultra"]}
+
+            if action == "spawn":
+                agent_id = _valid_path_id(str(payload.get("agent", "")))
+                if not agent_id or agent_id == "all":
+                    return 400, {"ok": False, "error": "invalid agent id for spawn"}
+                if any(m["agent"] == agent_id for m in rm["members"]):
+                    return 409, {"ok": False, "error": f"worker '{agent_id}' already exists in '{room_name}'"}
+                role = str(payload.get("role") or "worker").strip()
+                if role not in ALLOWED_SPAWN_ROLES:
+                    return 400, {"ok": False, "error": f"unsupported role {role!r}"}
+                lens = str(payload.get("lens") or "").strip()
+                if lens and lens not in ALLOWED_SPAWN_LENSES:
+                    return 400, {"ok": False, "error": f"unknown lens {lens!r}"}
+                raw_brief = payload.get("brief")
+                if not isinstance(raw_brief, str) or not raw_brief.strip():
+                    return 400, {"ok": False, "error": "brief is required to hire a worker"}
+                brief = raw_brief.strip()[:MAX_BODY_CHARS]
+                track = str(payload.get("track") or lens or role).strip()[:80]
+                demo_seats = (
+                    ("claude", "claude-sonnet-4-6"),
+                    ("codex", "gpt-5.4"),
+                    ("agy", "gemini-3-pro"),
+                    ("omp", "deepseek-v4"),
+                )
+                harness, model = demo_seats[len(rm["members"]) % len(demo_seats)]
+                stamp = time.strftime("%H:%M:%S")
+                rm["members"].append({
+                    "agent": agent_id,
+                    "role": role,
+                    "track": track,
+                    "harness": harness,
+                    "model": model,
+                    "effort": "high",
+                    "lens": lens,
+                    "workspace": str(payload.get("workspace") or f"/workspace/{room_name}/{agent_id}")[:240],
+                    "state": "working",
+                    "present": True,
+                    "doing": f"Just hired: {brief[:72]}",
+                    "cost_usd": 0.0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "failure_kind": "",
+                    "failure_reason": "",
+                    "groups": [track] if track else [],
+                    "verdict": None,
+                    "appearance": _appearance_for(
+                        room_name, agent_id, coordinator=False, ultra=rm["ultra"], model=model, harness=harness,
+                    ),
+                    "log_tail": [
+                        f"[{stamp}] Spawned from office Open Seat ({harness}/{model})",
+                        f"[{stamp}] Brief: {brief[:140]}",
+                        f"[{stamp}] Reading workspace and getting started...",
+                    ],
+                    "notes": brief[:400],
+                    "recent_posts": [],
+                })
+                rm["posts"].append({
+                    "id": self._next_id(),
+                    "from": "boss",
+                    "to": f"@{agent_id}",
+                    "cc": "",
+                    "kind": "msg",
+                    "topic": "hire",
+                    "sha": "",
+                    "status": "",
+                    "body": brief,
+                    "ts_ms": int(time.time() * 1000),
+                })
+                rm["posts"] = rm["posts"][-MAX_RUNDOWN_POSTS:]
+                self._recompute(rm)
+                return 200, {"ok": True, "room": room_name, "spawned": agent_id}
 
             member = next((m for m in rm["members"] if m["agent"] == agent_name), None)
             if member is None and action in ("nudge", "stop", "restart"):
@@ -1179,6 +1310,50 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
         except OSError as exc:
             return 200, {"ok": True, "room": room, "stopped": agent, "id": receipt, "warning": str(exc)}
         return 200, {"ok": True, "room": room, "stopped": agent, "id": receipt}
+
+    if action == "spawn":
+        if not agent or agent == "all":
+            return 400, {"ok": False, "error": "invalid agent id for spawn"}
+        role = str(payload.get("role") or "worker").strip()
+        if role not in ALLOWED_SPAWN_ROLES:
+            return 400, {"ok": False, "error": f"unsupported role {role!r}"}
+        lens = str(payload.get("lens") or "").strip()
+        if lens and lens not in ALLOWED_SPAWN_LENSES:
+            return 400, {"ok": False, "error": f"unknown lens {lens!r}"}
+        raw_brief = payload.get("brief")
+        if not isinstance(raw_brief, str) or not raw_brief.strip():
+            return 400, {"ok": False, "error": "brief is required to hire a worker"}
+        brief = raw_brief.strip()[:MAX_BODY_CHARS]
+        track = str(payload.get("track") or "").strip()[:80]
+        if track.startswith("-"):
+            return 400, {"ok": False, "error": "track cannot start with '-'"}
+        workspace = str(payload.get("workspace") or "").strip()
+        if workspace:
+            if workspace.startswith("-") or not os.path.isdir(workspace):
+                return 400, {"ok": False, "error": f"workspace directory not found: {workspace!r}"}
+        cmd = [
+            sys.executable, "-m", "thebees", "--room", room,
+            "spawn", "--as", agent, "--role", role, "--from", sender, "--brief", "-",
+        ]
+        if lens:
+            cmd.extend(["--lens", lens])
+        if track:
+            cmd.extend(["--track", track])
+        if workspace:
+            cmd.extend(["--workspace", workspace])
+        child_env = dict(os.environ)
+        if redis_url:
+            child_env["THEBEES_REDIS_URL"] = redis_url
+        try:
+            proc = subprocess.run(
+                cmd, input=brief, capture_output=True, text=True, timeout=60, check=False, env=child_env,
+            )
+        except subprocess.TimeoutExpired:
+            return 504, {"ok": False, "error": f"spawn timed out for {agent}"}
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            return 409, {"ok": False, "error": err[:400]}
+        return 200, {"ok": True, "room": room, "spawned": agent, "detail": (proc.stdout or "").strip()[:300]}
 
     if action == "restart":
         if not agent:

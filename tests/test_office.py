@@ -132,6 +132,28 @@ class TestOfficeStateAndServer(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(res["ultra"])
 
+        # Spawn from Open Seat desk adds a live working member
+        code, res = floor.apply_action(
+            "spawn",
+            {"room": "rootfall", "agent": "ui-polish", "role": "worker", "track": "ui", "brief": "Polish hover states"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["spawned"], "ui-polish")
+        snap3 = floor.snapshot()
+        r_after = next(r for r in snap3["rooms"] if r["room"] == "rootfall")
+        self.assertTrue(any(m["agent"] == "ui-polish" and m["state"] == "working" for m in r_after["members"]))
+        # Attention queue prioritizes blocked > changes_needed > question
+        att = snap3["attention_queue"]
+        self.assertGreaterEqual(len(att), 2)
+        self.assertEqual(att[0]["kind"], "blocked")
+        self.assertTrue(all(att[i]["priority"] <= att[i + 1]["priority"] for i in range(len(att) - 1)))
+
+        # Duplicate spawn & invalid lens rejected
+        code, _ = floor.apply_action("spawn", {"room": "rootfall", "agent": "ui-polish", "brief": "dup"})
+        self.assertEqual(code, 409)
+        code, _ = floor.apply_action("spawn", {"room": "rootfall", "agent": "bad-lens", "lens": "../etc/passwd", "brief": "x"})
+        self.assertEqual(code, 400)
+
     def test_http_server_csrf_static_sse_and_live_actions(self):
         self._seed_room("beta")
         runtime = office_server.OfficeRuntime(
@@ -285,6 +307,12 @@ class TestOfficeStateAndServer(unittest.TestCase):
                 {"action": "ultra", "room": "beta", "enabled": "false"},
                 {"action": "set_mode", "mode": "bogus"},
                 {"action": "done", "room": "beta"},
+                {"action": "spawn", "room": "beta", "agent": "--help", "brief": "x"},
+                {"action": "spawn", "room": "beta", "agent": "new-w", "role": "root", "brief": "x"},
+                {"action": "spawn", "room": "beta", "agent": "new-w", "lens": "/etc/passwd", "brief": "x"},
+                {"action": "spawn", "room": "beta", "agent": "new-w", "track": "--evil", "brief": "x"},
+                {"action": "spawn", "room": "beta", "agent": "new-w", "workspace": "/nonexistent/office-path", "brief": "x"},
+                {"action": "spawn", "room": "beta", "agent": "new-w", "brief": "   "},
             ):
                 bad_raw = json.dumps(bad_payload).encode("utf-8")
                 conn.request(

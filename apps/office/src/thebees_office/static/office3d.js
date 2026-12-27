@@ -5,8 +5,10 @@ import { OfficeWorkerRig } from "./characters.js";
 import {
   BayShowcaseDisplay,
   HeadroomTvDisplay,
+  KanbanWhiteboardDisplay,
   WorkerMonitorDisplay,
   createCarpetTexture,
+  createOpenSeatTexture,
   createSignTexture,
   createWallPanelTexture,
 } from "./monitors.js";
@@ -128,6 +130,7 @@ export class OfficeScene {
     this.swingTimer = 0;
     this.swingSide = 1;
     this.cameraPunch = 0;
+    this._glide = null; // { startPos, endPos, startYaw, endYaw, startPitch, endPitch, t, dur }
 
     this.activeTarget = null;
     this._clock = new THREE.Clock();
@@ -280,6 +283,7 @@ export class OfficeScene {
   teleportToBay(index) {
     const tp = this.bayTeleports[index];
     if (!tp) return false;
+    this._glide = null;
     this.playerPos.copy(tp.pos);
     this.yaw = tp.yaw;
     this.pitch = -0.04;
@@ -287,9 +291,37 @@ export class OfficeScene {
   }
 
   teleportToKitchenette() {
+    this._glide = null;
     this.playerPos.set(0, EYE_Y, 4.4);
-    this.yaw = Math.PI; // face south toward Headroom TV & kitchenette
+    this.yaw = Math.PI;
     this.pitch = -0.04;
+  }
+
+  glideToWorker(roomName, agentName) {
+    const desk = this.desks.get(`${roomName}::${agentName}`);
+    if (!desk) {
+      const bay = this.bays.get(roomName);
+      if (!bay) return false;
+      const idx = this.bayTeleports.findIndex((t) => t.room === roomName);
+      return idx >= 0 ? this.teleportToBay(idx) : false;
+    }
+    const bay = this.bays.get(roomName);
+    const dirZ = bay ? (Math.sign(bay.centerZ - desk.worldPos.z) || 1) : 1;
+    const endPos = new THREE.Vector3(desk.worldPos.x + 0.22, EYE_Y, desk.worldPos.z + dirZ * 1.48);
+    const endYaw = Math.atan2(-(desk.worldPos.x - endPos.x), -(desk.worldPos.z - endPos.z));
+    // Shortest angular delta for smooth glide
+    let dyaw = ((endYaw - this.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+    this._glide = {
+      startPos: this.playerPos.clone(),
+      endPos,
+      startYaw: this.yaw,
+      endYaw: this.yaw + dyaw,
+      startPitch: this.pitch,
+      endPitch: -0.14,
+      t: 0,
+      dur: 0.42,
+    };
+    return true;
   }
 
   _addBox(w, h, d, x, y, z, material, { collide = false, shadow = false, parent = this.worldGroup } = {}) {
@@ -362,11 +394,11 @@ export class OfficeScene {
       }
     }
 
-    // Live-update monitor textures, showcase walls, worker rigs, and Headroom TV without moving camera!
     for (const room of rooms) {
       const bay = this.bays.get(room.room);
       if (bay) {
         bay.showcase.update(room);
+        bay.kanban?.update(room);
       }
       for (const member of room.members || []) {
         const key = `${room.room}::${member.agent}`;
@@ -376,7 +408,6 @@ export class OfficeScene {
           desk.member = member;
           desk.monitor.update(room, member);
           desk.rig.applyMemberState(member);
-          // Update PC LED & blocked warning beacon
           const ledCol =
             member.state === "working" ? "#22c55e"
             : member.state === "blocked" ? "#ef4444"
@@ -385,7 +416,17 @@ export class OfficeScene {
           desk.ledMat.color.set(ledCol);
           desk.ledMat.emissive.set(ledCol);
           desk.beacon.visible = member.state === "blocked";
-          desk.interactable.sub = `${member.lens ? `lens:${member.lens}` : member.role} · ${member.state.toUpperCase()}`;
+          const att = member.attention;
+          if (desk.attentionBeam) {
+            desk.attentionBeam.visible = Boolean(att);
+            if (att) {
+              const bCol = att.kind === "blocked" ? "#ef4444" : att.kind === "changes_needed" ? "#f97316" : "#38bdf8";
+              desk.attentionBeamMat.color.set(bCol);
+              desk.attentionBeamMat.emissive.set(bCol);
+            }
+          }
+          const attTag = att ? ` · ! ${att.label}` : "";
+          desk.interactable.sub = `${member.lens ? `lens:${member.lens}` : member.role} · ${member.state.toUpperCase()}${attTag}`;
           desk.interactable.data = { room, member };
         }
       }
@@ -595,8 +636,8 @@ export class OfficeScene {
     const minZ = centerZ - BAY_SPAN / 2;
     const maxZ = centerZ + BAY_SPAN / 2;
 
-    // Teleport point right at the doorway looking straight into the bay toward the showcase wall!
     this.bayTeleports.push({
+      room: room.room,
       label: `${String(bayIdx + 1).padStart(2, "0")} ${room.title || room.room}`,
       pos: new THREE.Vector3(side * (HALL_HALF_W - 0.3), EYE_Y, centerZ),
       yaw: side === -1 ? Math.PI / 2 : -Math.PI / 2,
@@ -677,12 +718,36 @@ export class OfficeScene {
     screenMesh.rotation.y = side === -1 ? Math.PI / 2 : -Math.PI / 2;
     this.worldGroup.add(screenMesh);
 
+    // Bay Kanban Whiteboard mounted on inner glass-side wall next to entrance
+    const kanban = new KanbanWhiteboardDisplay();
+    kanban.update(room);
+    const wbX = innerX + side * 0.16;
+    const wbZ = centerZ - DOOR_HALF_W - 1.55;
+    this._addBox(0.08, 1.34, 2.24, wbX, 1.72, wbZ, this.mats.dividerTrim);
+    const wbMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.14, 1.22),
+      new THREE.MeshBasicMaterial({ map: kanban.texture }),
+    );
+    wbMesh.position.set(wbX + side * 0.05, 1.72, wbZ);
+    wbMesh.rotation.y = side === -1 ? -Math.PI / 2 : Math.PI / 2;
+    this.worldGroup.add(wbMesh);
+
+    this.interactables.push({
+      type: "kanban",
+      id: `kanban::${room.room}`,
+      pos: new THREE.Vector3(wbX + side * 0.85, 1.6, wbZ),
+      label: `Kanban Board / ${room.title || room.room}`,
+      sub: "Tracks, blockers & verifier verdicts",
+      data: { room },
+    });
+
     this.bays.set(room.room, {
       room,
       side,
       centerZ,
       midX,
       showcase,
+      kanban,
       light: bayLight,
     });
 
@@ -695,24 +760,93 @@ export class OfficeScene {
       data: { room },
     });
 
-    // Place cubicles along North & South walls of the bay facing the walls,
-    // so the player walks down the center aisle right behind every employee's chair!
     const members = room.members || [];
-    const maxSlots = Math.min(members.length, 8);
-    const perWall = Math.ceil(maxSlots / 2);
+    const hasOpenSeat = !room.archived && members.length < 8;
+    const totalSlots = Math.min(members.length + (hasOpenSeat ? 1 : 0), 8);
+    const perWall = Math.ceil(totalSlots / 2);
     const spacing = Math.min(2.25, (BAY_DEPTH - 2.6) / Math.max(1, perWall));
     const startOffset = 2.0;
 
-    for (let i = 0; i < maxSlots; i++) {
-      const m = members[i];
-      const wallSide = i % 2 === 0 ? -1 : 1; // -1 north wall, +1 south wall
+    for (let i = 0; i < totalSlots; i++) {
+      const wallSide = i % 2 === 0 ? -1 : 1;
       const col = Math.floor(i / 2);
       const deskX = innerX + side * (startOffset + col * spacing);
       const deskZ = centerZ + wallSide * (BAY_SPAN / 2 - 0.95);
-      // Facing wall: north wall (-1) -> worker faces -Z (rotY = 0); south wall (+1) -> faces +Z (rotY = Math.PI)
       const rotY = wallSide === -1 ? 0 : Math.PI;
-      this._buildCubicle(room, m, deskX, deskZ, rotY);
+      if (i < members.length) {
+        this._buildCubicle(room, members[i], deskX, deskZ, rotY);
+      } else {
+        this._buildOpenSeatCubicle(room, deskX, deskZ, rotY);
+      }
     }
+  }
+
+  _buildOpenSeatCubicle(room, x, z, rotY) {
+    const group = new THREE.Group();
+    group.position.set(x, 0, z);
+    group.rotation.y = rotY;
+    this.worldGroup.add(group);
+
+    const partH = 1.38;
+    const partW = 1.76;
+    const partD = 1.05;
+    const backDiv = new THREE.Mesh(new THREE.BoxGeometry(partW, partH, 0.07), this.mats.divider);
+    backDiv.position.set(0, partH / 2, -0.52);
+    group.add(backDiv);
+    const backCap = new THREE.Mesh(new THREE.BoxGeometry(partW + 0.02, 0.04, 0.085), this.mats.dividerTrim);
+    backCap.position.set(0, partH + 0.01, -0.52);
+    group.add(backCap);
+
+    for (const s of [-1, 1]) {
+      const sideDiv = new THREE.Mesh(new THREE.BoxGeometry(0.07, partH, partD), this.mats.divider);
+      sideDiv.position.set(s * (partW / 2 - 0.03), partH / 2, -0.52 + partD / 2);
+      group.add(sideDiv);
+    }
+
+    const plateTex = createSignTexture("+ OPEN SEAT", {
+      bg: "#0b292e", fg: "#5eead4", subtext: "Press E to hire worker", accent: "#14b8a6", width: 384, height: 88,
+    });
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(0.82, 0.19, 0.03), [
+      this.mats.blackMetal, this.mats.blackMetal,
+      this.mats.blackMetal, this.mats.blackMetal,
+      new THREE.MeshBasicMaterial({ map: plateTex }),
+      new THREE.MeshBasicMaterial({ map: plateTex }),
+    ]);
+    plate.position.set(0, partH + 0.20, -0.52);
+    group.add(plate);
+
+    const desk = new THREE.Mesh(new THREE.BoxGeometry(1.64, 0.055, 0.80), this.mats.deskTop);
+    desk.position.set(0, 0.74, -0.09);
+    group.add(desk);
+
+    const openTex = createOpenSeatTexture(room.title || room.room);
+    const bezel = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.54, 0.032), this.mats.blackMetal);
+    bezel.position.set(-0.08, 1.09, -0.28);
+    group.add(bezel);
+    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.81, 0.49), new THREE.MeshBasicMaterial({ map: openTex }));
+    screen.position.set(-0.08, 1.09, -0.262);
+    group.add(screen);
+
+    const cosR = Math.cos(rotY);
+    const sinR = Math.sin(rotY);
+    const deskWorldX = x + (-0.09) * sinR;
+    const deskWorldZ = z + (-0.09) * cosR;
+    this.colliders.push({
+      minX: deskWorldX - 0.88,
+      maxX: deskWorldX + 0.88,
+      minZ: deskWorldZ - 0.56,
+      maxZ: deskWorldZ + 0.56,
+    });
+
+    const worldPos = new THREE.Vector3(-0.08, 1.1, 0.55).applyAxisAngle(new THREE.Vector3(0, 1, 0), rotY).add(new THREE.Vector3(x, 0, z));
+    this.interactables.push({
+      type: "hire",
+      id: `hire::${room.room}`,
+      pos: worldPos,
+      label: `Hire Worker / ${room.title || room.room}`,
+      sub: "Spawn a new thebees worker at this desk",
+      data: { room },
+    });
   }
 
   _buildCubicle(room, member, x, z, rotY) {
@@ -840,7 +974,6 @@ export class OfficeScene {
       group.add(note);
     }
 
-    // Red warning beacon mounted on partition top (visible when blocked!)
     const beacon = new THREE.Mesh(
       new THREE.CylinderGeometry(0.065, 0.075, 0.11, 12),
       new THREE.MeshStandardMaterial({ color: "#ef4444", emissive: "#ef4444", emissiveIntensity: 2.2 }),
@@ -848,6 +981,26 @@ export class OfficeScene {
     beacon.position.set(0.68, partH + 0.09, -0.52);
     beacon.visible = member.state === "blocked";
     group.add(beacon);
+
+    // Spatial Attention Beam rising above cubicle when worker is blocked, CHANGES_NEEDED, or asking a question
+    const att = member.attention;
+    const initAttCol = att?.kind === "blocked" ? "#ef4444" : att?.kind === "changes_needed" ? "#f97316" : "#38bdf8";
+    const attentionBeamMat = new THREE.MeshStandardMaterial({
+      color: initAttCol,
+      emissive: initAttCol,
+      emissiveIntensity: 1.6,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+    });
+    const attentionBeam = new THREE.Group();
+    const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.18, 1.7, 10, 1, true), attentionBeamMat);
+    pillar.position.set(-0.08, 2.35, 0.12);
+    const diamond = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), attentionBeamMat);
+    diamond.position.set(-0.08, 2.25, 0.12);
+    attentionBeam.add(pillar, diamond);
+    attentionBeam.visible = Boolean(att);
+    group.add(attentionBeam);
 
     // Articulated stylized Severance office human seated at desk
     const rig = new OfficeWorkerRig(member);
@@ -885,6 +1038,8 @@ export class OfficeScene {
       rig,
       ledMat,
       beacon,
+      attentionBeam,
+      attentionBeamMat,
       worldPos: worldInteractPos,
       interactable,
     });
@@ -969,6 +1124,19 @@ export class OfficeScene {
 
   _updateMovement(dt) {
     if (this.inspecting) return;
+
+    if (this._glide) {
+      this._glide.t += dt;
+      const u = Math.min(1, this._glide.t / this._glide.dur);
+      const ease = 1 - Math.pow(1 - u, 3);
+      this.playerPos.lerpVectors(this._glide.startPos, this._glide.endPos, ease);
+      this.yaw = THREE.MathUtils.lerp(this._glide.startYaw, this._glide.endYaw, ease);
+      this.pitch = THREE.MathUtils.lerp(this._glide.startPitch, this._glide.endPitch, ease);
+      this.camera.position.copy(this.playerPos);
+      this.camera.rotation.set(this.pitch, this.yaw, 0, "YXZ");
+      if (u >= 1) this._glide = null;
+      return;
+    }
 
     let fwd = 0;
     let strafe = 0;
@@ -1128,11 +1296,18 @@ export class OfficeScene {
       this._updateTargetPrompt();
       this._updateParticles(dt);
 
-      // Animate every worker rig (head-turn toward boss, typing, panic, chair spin) + blocked beacons
       for (const desk of this.desks.values()) {
         desk.rig.update(dt, elapsed, this.playerPos);
         if (desk.beacon.visible) {
           desk.beacon.material.emissiveIntensity = 1.1 + Math.abs(Math.sin(elapsed * 6.5)) * 2.1;
+        }
+        if (desk.attentionBeam?.visible) {
+          const d = desk.attentionBeam.children[1];
+          if (d) {
+            d.rotation.y = elapsed * 2.2;
+            d.position.y = 2.22 + Math.sin(elapsed * 3.5) * 0.10;
+          }
+          desk.attentionBeamMat.opacity = 0.24 + Math.abs(Math.sin(elapsed * 3.0)) * 0.24;
         }
       }
 
