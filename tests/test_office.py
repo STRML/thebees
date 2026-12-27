@@ -746,6 +746,7 @@ import {{ pathToFileURL }} from "node:url";
 let failNextFillRect = false;
 function makeCanvas() {{
   const calls = [];
+  let imgBuf = null;
   const ctx = {{
     calls,
     save() {{}}, restore() {{}}, beginPath() {{}}, closePath() {{}}, rect() {{}}, clip() {{}},
@@ -758,8 +759,11 @@ function makeCanvas() {{
     fillText(t) {{ calls.push(["fillText", String(t)]); }},
     measureText(t) {{ return {{ width: String(t).length * 10 }}; }},
     createLinearGradient() {{ return {{ addColorStop() {{}} }}; }},
+    createImageData(w, h) {{ return {{ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }}; }},
+    getImageData(x, y, w, h) {{ return imgBuf || {{ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }}; }},
+    putImageData(im) {{ imgBuf = im; }},
   }};
-  return {{ width: 0, height: 0, getContext: () => ctx, _ctx: ctx }};
+  return {{ width: 0, height: 0, getContext: () => ctx, _ctx: ctx, _setImg: (im) => {{ imgBuf = im; }}, _getImg: () => imgBuf }};
 }}
 globalThis.document = {{ createElement: () => makeCanvas() }};
 
@@ -817,11 +821,33 @@ kb.canvas._ctx.calls.length = 0;
 kb.update(kbRoom({{ agent: "w1", state: "blocked", doing: "a", failure_reason: "oom", verdict: {{ status: "PASS", sha: "2222222" }} }}), {{ immediate: true }});
 assert.ok(kb.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("2222222")));
 
-// 5. Real OfficeScene.prototype.start() frame loop drains queued displays, and _clearWorld() disposes InstancedMesh buffers
+// 5. Real OfficeScene.prototype.start() frame loop drains queued displays, runs _updateInteriorLights, and _clearWorld() disposes InstancedMesh buffers
 const THREE = await import(pathToFileURL({str(static_dir / "vendor" / "three.module.min.js")!r}).href);
+const {{ heightCanvasToNormalCanvas }} = await import(pathToFileURL({str(static_dir / "pbr.js")!r}).href);
 const {{ OfficeScene }} = await import(pathToFileURL({str(static_dir / "office3d.js")!r}).href);
 
-// 5a. Exercise real OfficeScene.prototype._clearWorld() with a real THREE.InstancedMesh + shared geometry/material
+// 5a. Normal-map tangent sign test: height increasing along +x -> R < 128; height increasing downward (+canvas y, i.e. -v) -> G > 128 (+v normal)
+const rampX = makeCanvas();
+rampX.width = 4; rampX.height = 4;
+const rxData = new Uint8ClampedArray(4 * 4 * 4);
+for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {{ const v = x * 60; const i = (y * 4 + x) * 4; rxData[i] = rxData[i+1] = rxData[i+2] = v; rxData[i+3] = 255; }}
+rampX._setImg({{ width: 4, height: 4, data: rxData }});
+const normX = heightCanvasToNormalCanvas(rampX, 2.0)._getImg().data;
+const pxX = (1 * 4 + 1) * 4;
+assert.ok(normX[pxX] < 120, `expected R < 120 for +X ramp, got ${{normX[pxX]}}`);
+assert.equal(normX[pxX + 1], 128, `expected flat G=128 for +X ramp, got ${{normX[pxX + 1]}}`);
+
+const rampY = makeCanvas();
+rampY.width = 4; rampY.height = 4;
+const ryData = new Uint8ClampedArray(4 * 4 * 4);
+for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {{ const v = y * 60; const i = (y * 4 + x) * 4; ryData[i] = ryData[i+1] = ryData[i+2] = v; ryData[i+3] = 255; }}
+rampY._setImg({{ width: 4, height: 4, data: ryData }});
+const normY = heightCanvasToNormalCanvas(rampY, 2.0)._getImg().data;
+const pxY = (1 * 4 + 1) * 4;
+assert.equal(normY[pxY], 128, `expected flat R=128 for +Y ramp, got ${{normY[pxY]}}`);
+assert.ok(normY[pxY + 1] > 136, `expected G > 136 (+v outward normal) for downward canvas ramp, got ${{normY[pxY + 1]}}`);
+
+// 5b. Exercise real OfficeScene.prototype._clearWorld() with a real THREE.InstancedMesh + shared geometry/material
 const sharedGeo = new THREE.BoxGeometry(1, 1, 1);
 sharedGeo.userData.shared = true;
 const sharedMat = new THREE.MeshBasicMaterial();
@@ -839,26 +865,49 @@ const fakeClearScene = {{
   _pbrTextures: new Set(),
   sharedMats: new Set([sharedMat]),
   colliders: [], desks: new Map(), bays: new Map(), interactables: [], bayTeleports: [],
+  _hallTroffers: [{{ x: 0, z: 0 }}], _bayTroffers: [{{ x: -5, z: -5, ultra: false, warm: false }}],
+  _activeHallTroffer: {{ x: 0, z: 0 }}, _activeBayTroffer: {{ x: -5, z: -5, ultra: false, warm: false }},
 }};
 OfficeScene.prototype._clearWorld.call(fakeClearScene);
 assert.equal(imDisposed, 1, "_clearWorld must call dispose() on removed InstancedMesh");
 assert.equal(geoDisposed, 0, "_clearWorld must not dispose shared geometry");
 assert.equal(matDisposed, 0, "_clearWorld must not dispose shared material");
+assert.equal(fakeClearScene._activeHallTroffer, null, "_clearWorld must reset _activeHallTroffer");
+assert.equal(fakeClearScene._activeBayTroffer, null, "_clearWorld must reset _activeBayTroffer");
 
-// 5b. Exercise real OfficeScene.prototype.start() tick callback to prove the frame loop drains queued displays
+// 5c. Exercise real OfficeScene.prototype.start() + real _updateInteriorLights + _snapSpotToTroffer across
+//     display drain, troffer crossing, same-index ultra rebuild, and nearby animated worker shadow refresh
 let scheduledTick = null;
 globalThis.requestAnimationFrame = (fn) => {{ scheduledTick = fn; return 1; }};
 const tvLoop = new HeadroomTvDisplay({{ x: 0, y: 0, z: 4 }});
 tvLoop.update({{ accounts: [] }}, {{ working: 1, cost_usd: 1.0 }}, {{ immediate: true }});
 tvLoop.canvas._ctx.calls.length = 0;
-tvLoop.update({{ accounts: [] }}, {{ working: 1, cost_usd: 2.0 }}); // queued (not immediate)
+tvLoop.update({{ accounts: [] }}, {{ working: 1, cost_usd: 2.0 }});
 assert.equal(tvLoop.canvas._ctx.calls.length, 0);
 
+const hallSpot = new THREE.SpotLight("#edf5ff", 28, 18, 1.04, 0.72, 1.72);
+const baySpot = new THREE.SpotLight("#f2f7ff", 28, 19, 1.08, 0.72, 1.68);
+const accentLight = new THREE.PointLight("#dcebff", 2.2, 15, 1.75);
+const fakeDesk = {{
+  worldPos: new THREE.Vector3(0, 1.1, 1.0),
+  member: {{ state: "working" }},
+  rig: {{ spinVel: 0, update() {{}} }},
+  attentionBeam: null,
+}};
 const fakeLoopScene = {{
   _running: true,
-  _clock: {{ getDelta: () => 0.016, elapsedTime: 1.0 }},
+  _clock: {{ getDelta: () => 0.20, elapsedTime: 1.0 }},
   playerPos: new THREE.Vector3(0, 1.62, 0),
-  desks: new Map(),
+  desks: new Map([["r1::w1", fakeDesk]]),
+  bays: new Map(),
+  hallSpot,
+  baySpot,
+  bayAccentLight: accentLight,
+  _hallTroffers: [{{ x: 0, z: 0 }}, {{ x: 0, z: -8 }}],
+  _bayTroffers: [{{ x: -4, z: 0, ultra: false, warm: false }}, {{ x: -4, z: -8, ultra: true, warm: false }}],
+  _activeHallTroffer: null,
+  _activeBayTroffer: null,
+  _shadowAnimTimer: 0,
   _beaconMat: {{ emissiveIntensity: 1 }},
   _attentionBeamMat: {{ opacity: 0.3 }},
   _chairSwivelNeedsUpload: false,
@@ -871,15 +920,47 @@ const fakeLoopScene = {{
   _updateFirstPersonHands() {{}},
   _updateTargetPrompt() {{}},
   _updateParticles() {{}},
-  _updateBayAccentLight() {{}},
+  _snapSpotToTroffer: OfficeScene.prototype._snapSpotToTroffer,
+  _updateInteriorLights: OfficeScene.prototype._updateInteriorLights,
 }};
 OfficeScene.prototype.start.call(fakeLoopScene);
 assert.ok(typeof scheduledTick === "function");
-fakeLoopScene._running = false;
 assert.ok(
   tvLoop.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("$2.00 SPENT")),
   "OfficeScene.start() frame loop must drain queued HeadroomTvDisplay updates",
 );
+assert.equal(hallSpot.position.z, 0, "hallSpot must snap to nearest troffer at z=0");
+assert.equal(baySpot.position.z, 0, "baySpot must snap to nearest bay troffer at z=0");
+assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, true, "troffer snap + animated worker must dirty shadowMap");
+
+// Cross to second troffer -> both spots move and dirty shadowMap + baySpot switches to ultra amber
+fakeLoopScene.renderer.shadowMap.needsUpdate = false;
+fakeLoopScene._shadowAnimTimer = 0;
+fakeLoopScene.desks.clear();
+fakeLoopScene.playerPos.set(0, 1.62, -7.8);
+scheduledTick();
+assert.equal(hallSpot.position.z, -8, "hallSpot must follow player to troffer at z=-8");
+assert.equal(baySpot.position.z, -8, "baySpot must follow player to ultra bay troffer at z=-8");
+assert.equal(baySpot.color.getHexString(), "ff9e4a", "baySpot must adopt ultra amber color");
+assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, true, "fixture crossing must dirty shadowMap");
+
+// Same-position rebuild where ultra flips on -> new troffer object triggers re-snap & color update
+fakeLoopScene.renderer.shadowMap.needsUpdate = false;
+fakeLoopScene._bayTroffers = [{{ x: -4, z: -8, ultra: false, warm: true }}];
+fakeLoopScene._activeBayTroffer = null;
+scheduledTick();
+assert.equal(baySpot.color.getHexString(), "ffebd2", "same-index rebuild must re-apply lounge warm color");
+assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, true, "same-index rebuild must dirty shadowMap");
+
+// Stationary animated worker stays bounded on 1 tick (0.05s clamp) and refreshes shadows within 0.16s (4 ticks)
+fakeLoopScene.renderer.shadowMap.needsUpdate = false;
+fakeLoopScene._shadowAnimTimer = 0;
+fakeLoopScene.desks.set("r1::w1", {{ ...fakeDesk, worldPos: new THREE.Vector3(0, 1.1, -7.0) }});
+scheduledTick();
+assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, false, "shadow refresh must stay bounded across single frame");
+for (let k = 0; k < 3; k++) scheduledTick();
+assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, true, "nearby animated worker must refresh shadowMap within bounded interval");
+fakeLoopScene._running = false;
 """
         proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=20)
         self.assertEqual(proc.returncode, 0, f"JS behavioral ratchet failed:\n{proc.stderr}\n{proc.stdout}")

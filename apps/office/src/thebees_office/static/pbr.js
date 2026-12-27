@@ -13,10 +13,7 @@ function makeCanvasTexture(canvas, { srgb = false, wrapS = THREE.RepeatWrapping,
   return tex;
 }
 
-/**
- * Convert a procedural grayscale height canvas into a true tangent-space RGB normal map via 3x3 Sobel.
- */
-function heightCanvasToNormalCanvas(heightCanvas, strength = 2.0) {
+export function heightCanvasToNormalCanvas(heightCanvas, strength) {
   const w = heightCanvas.width;
   const h = heightCanvas.height;
   const src = heightCanvas.getContext("2d").getImageData(0, 0, w, h).data;
@@ -44,6 +41,7 @@ function heightCanvasToNormalCanvas(heightCanvas, strength = 2.0) {
       const b = sample(x, y + 1);
       const br = sample(x + 1, y + 1);
 
+      // Canvas y increases downward while CanvasTexture.flipY flips v upward, so outward +v normal uses +dy.
       const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
       const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
       const dz = 1.0;
@@ -51,7 +49,7 @@ function heightCanvasToNormalCanvas(heightCanvas, strength = 2.0) {
 
       const idx = (y * w + x) * 4;
       dst[idx] = Math.round((-dx * invLen * 0.5 + 0.5) * 255);
-      dst[idx + 1] = Math.round((-dy * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 1] = Math.round((dy * invLen * 0.5 + 0.5) * 255);
       dst[idx + 2] = Math.round((dz * invLen * 0.5 + 0.5) * 255);
       dst[idx + 3] = 255;
     }
@@ -102,7 +100,6 @@ export function createOfficeEnvironment(renderer) {
   floorBounce.position.y = -4.4;
   envScene.add(floorBounce);
 
-  // High-dynamic-range overhead ceiling troffer light strips for crisp glass & metal reflections
   const stripGeo = new THREE.PlaneGeometry(3.2, 1.4);
   const stripMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(5.2, 5.5, 6.1) });
   const warmMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(4.2, 3.2, 2.2) });
@@ -115,7 +112,6 @@ export function createOfficeEnvironment(renderer) {
     }
   }
 
-  // Cool architectural skylight band + warm oak/tungsten bounce band
   const winBand = new THREE.Mesh(
     new THREE.PlaneGeometry(18, 2.4),
     new THREE.MeshBasicMaterial({ color: new THREE.Color(2.4, 2.8, 3.3) }),
@@ -488,8 +484,7 @@ function createContactShadowTexture() {
 }
 
 function createCreviceAOTexture() {
-  // Linear cosine-falloff strip: dark along v=0 (wall/baseboard seam), smooth fade to transparent at v=1
-  const W = 16;
+  const W = 1;
   const H = 64;
   const c = document.createElement("canvas");
   c.width = W;
@@ -509,7 +504,6 @@ function createCreviceAOTexture() {
 }
 
 function createLightShaftTexture() {
-  // Whisper-soft volumetric light cone tapering downward and outward from recessed troffers
   const W = 128;
   const H = 128;
   const c = document.createElement("canvas");
