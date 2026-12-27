@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="office-token" content="__OFFICE_CSRF_TOKEN__" />
+  <title>thebees Office — 3D Floor</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <canvas id="office-canvas"></canvas>
+
+  <!-- Subtle crosshair when walking -->
+  <div id="crosshair" class="crosshair hidden"></div>
+
+  <!-- Top-left Lumon/Studio HUD -->
+  <header class="hud-top">
+    <div class="hud-brand">
+      <span class="pulse-dot" id="conn-dot"></span>
+      <span class="brand-title">THEBEES FLOOR 01</span>
+      <span class="mode-badge" id="mode-badge">CONNECTING</span>
+    </div>
+    <div class="hud-stats" id="hud-stats">0 rooms · 0 workers</div>
+    <div class="hud-actions">
+      <select id="bay-jump" title="Jump to room bay (keys 1-9)">
+        <option value="">Jump to bay…</option>
+      </select>
+      <button id="btn-mode-toggle" class="hud-btn" type="button">Demo Floor</button>
+      <button id="btn-minimap" class="hud-btn" type="button" title="Toggle floor map (Tab)">Map</button>
+      <button id="btn-mute" class="hud-btn" type="button" title="Mute audio (M)">SFX On</button>
+    </div>
+  </header>
+
+  <!-- Click-to-walk banner when pointer not locked -->
+  <div id="walk-banner" class="walk-banner">
+    <span>Click anywhere in the hallway to walk (WASD + Mouse)</span>
+    <span class="banner-keys">E Inspect · F / Click Throw Hands · 1–9 Jump Bay · Tab Map</span>
+  </div>
+
+  <!-- Empty live office helper card -->
+  <div id="empty-card" class="empty-card hidden">
+    <h2>Quiet Floor — Zero Active Swarms</h2>
+    <p id="empty-reason">No live <code>thebees</code> rooms are running in Redis right now. Spin up a swarm or load the interactive 3-room Demo Floor to walk around.</p>
+    <button id="btn-empty-demo" class="primary-btn" type="button">Load Interactive Demo Floor</button>
+  </div>
+
+  <!-- Bottom-center Studio-Hub proximity interact prompt -->
+  <div id="interact-prompt" class="interact-prompt hidden">
+    <div class="prompt-main">
+      <kbd>E</kbd>
+      <span id="prompt-label">Inspect / Worker</span>
+    </div>
+    <div class="prompt-sub" id="prompt-sub">worker · WORKING</div>
+    <div class="prompt-hint" id="prompt-slap-hint"><kbd>F</kbd> or <kbd>Click</kbd> Throw Hands</div>
+  </div>
+
+  <!-- Comic slap reaction floating toast -->
+  <div id="slap-toast" class="slap-toast hidden">BACK TO WORK!</div>
+
+  <!-- Overhead 2D Floor Minimap (Tab) -->
+  <div id="minimap-panel" class="minimap-panel hidden">
+    <div class="minimap-header">
+      <span>FLOOR 01 MAP</span>
+      <span class="muted">Tab to close</span>
+    </div>
+    <canvas id="minimap-canvas" width="280" height="320"></canvas>
+  </div>
+
+  <!-- Video-faithful FEED ONLINE Monitor Inspect Overlay (E) -->
+  <div id="inspect-overlay" class="inspect-overlay hidden" role="dialog" aria-modal="true">
+    <div class="inspect-card">
+      <div class="inspect-topbar">
+        <div class="inspect-top-left">
+          <span class="room-pill" id="insp-room">ROOM</span>
+          <span class="ultra-pill hidden" id="insp-ultra">★ ULTRA COOK</span>
+        </div>
+        <div class="inspect-top-right">
+          <span class="feed-online"><span class="feed-dot"></span>FEED ONLINE</span>
+          <button id="insp-close" class="icon-close" type="button" title="Back to office (E / Esc)">✕</button>
+        </div>
+      </div>
+
+      <div class="inspect-body">
+        <div class="inspect-visual">
+          <div class="visual-tabs">
+            <button class="vtab active" data-tab="transcript" type="button">Live Terminal</button>
+            <button class="vtab" data-tab="posts" type="button">Reports &amp; Posts</button>
+            <button class="vtab" data-tab="notes" type="button">Notes &amp; Meta</button>
+          </div>
+          <div class="visual-stage" id="insp-stage"></div>
+        </div>
+
+        <aside class="inspect-sidebar">
+          <h2 id="insp-agent">worker</h2>
+          <div class="insp-role" id="insp-role">worker · track</div>
+
+          <div class="insp-kv">
+            <div><span class="k">State</span><span id="insp-state" class="state-chip">WORKING</span></div>
+            <div><span class="k">Harness</span><span id="insp-harness">-</span></div>
+            <div><span class="k">Model</span><span id="insp-model">-</span></div>
+            <div><span class="k">Cost</span><span id="insp-cost">$0.00</span></div>
+            <div><span class="k">Tokens</span><span id="insp-tokens">0</span></div>
+            <div id="insp-verdict-row" class="hidden"><span class="k">Verdict</span><span id="insp-verdict">-</span></div>
+          </div>
+
+          <div class="insp-actions">
+            <div class="action-row">
+              <button id="act-nudge" class="act-btn warn" type="button">Nudge @worker</button>
+              <button id="act-restart" class="act-btn" type="button">Restart</button>
+            </div>
+            <div class="action-row">
+              <button id="act-ultra" class="act-btn" type="button">Toggle Ultra</button>
+              <button id="act-stop" class="act-btn danger" type="button">Stop Worker</button>
+            </div>
+            <label class="slap-nudge-opt">
+              <input type="checkbox" id="opt-slap-nudge" />
+              <span>Throwing hands also sends <code>@worker</code> nudge to Redis</span>
+            </label>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Cream report footer matching the xQc Studio Hub video + direct directive bar -->
+      <div class="inspect-cream-footer">
+        <div class="cream-doing" id="insp-doing">Current task status...</div>
+        <form id="directive-form" class="directive-form">
+          <input id="directive-input" type="text" placeholder="Micromanage directly: send @worker a directive..." autocomplete="off" />
+          <button type="submit" class="primary-btn">Send Directive</button>
+        </form>
+        <div class="inspect-footer-meta">
+          <span><kbd>A</kbd> / <kbd>D</kbd> Browse cards</span>
+          <span><kbd>E</kbd> or <kbd>Esc</kbd> Back to office</span>
+          <span id="insp-counter">1 / 1</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Headroom Quota Inspect Overlay -->
+  <div id="headroom-overlay" class="inspect-overlay hidden" role="dialog" aria-modal="true">
+    <div class="inspect-card headroom-card">
+      <div class="inspect-topbar">
+        <div class="inspect-top-left">
+          <span class="room-pill">BREAK ROOM · HEADROOM</span>
+        </div>
+        <div class="inspect-top-right">
+          <span class="feed-online"><span class="feed-dot"></span>QUOTA METERS</span>
+          <button id="headroom-close" class="icon-close" type="button">✕</button>
+        </div>
+      </div>
+      <div class="headroom-list" id="headroom-list"></div>
+      <div class="inspect-cream-footer">
+        <div class="inspect-footer-meta">
+          <span>Zero-token local subscription headroom meters</span>
+          <span><kbd>E</kbd> or <kbd>Esc</kbd> Back to office</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

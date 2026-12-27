@@ -1,0 +1,974 @@
+"""Live Redis and demo state snapshots + safe management actions for thebees Office."""
+
+from __future__ import annotations
+
+import copy
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from typing import Any
+
+from thebees import board, config as thebees_config, hive, personality, store
+
+MAX_LIVE_ROOMS = 12
+MAX_ARCHIVED_ROOMS = 4
+MAX_POSTS_PER_ROOM = 30
+MAX_LOG_LINES = 28
+MAX_BODY_CHARS = 4000
+
+# Deterministic stylized office-human visual palettes derived from personality.person(room, name).
+SKIN_TONES = ("#f1c7a6", "#e0ac84", "#c68b61", "#9b6441", "#70422b", "#f6d6be")
+HAIR_TONES = ("#1a1817", "#3b281c", "#6c4a2e", "#9e7744", "#2a2b30", "#7b2e26", "#c9b38c")
+SHIRT_TONES = ("#e8eef7", "#c7dcf2", "#d8e9dc", "#f0e3d1", "#dce0f5", "#e7d8e8", "#c8e4e6", "#f4f6fa")
+TIE_TONES = ("#1e3a5f", "#7c2d36", "#1d5b4c", "#4b3869", "#8c5319", "#2c4c7e", "#364152")
+HAIR_STYLES = ("short", "parted", "curly", "bob", "buzz", "bun")
+
+
+def _safe_int(val: Any) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _safe_float(val: Any) -> float:
+    try:
+        num = float(val or 0.0)
+        return num if math.isfinite(num) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _appearance_for(room: str, agent: str, *, coordinator: bool = False, ultra: bool = False) -> dict[str, Any]:
+    who = personality.person(room, agent)
+    pick = lambda n: personality.draw(who.seed, n)
+    accessory = "crown" if coordinator else personality.ACCESSORIES[who.dress]
+    if ultra and not coordinator:
+        accessory = "chef"
+    return {
+        "seed": who.seed,
+        "skin": SKIN_TONES[pick(21) % len(SKIN_TONES)],
+        "hair": HAIR_TONES[pick(22) % len(HAIR_TONES)],
+        "hair_style": HAIR_STYLES[pick(23) % len(HAIR_STYLES)],
+        "shirt": SHIRT_TONES[pick(24) % len(SHIRT_TONES)],
+        "tie": TIE_TONES[pick(25) % len(TIE_TONES)],
+        "accent": personality.ACCENTS[who.accent],
+        "accessory": accessory,
+        "temper": who.temper,
+        "blink": who.blink,
+        "phase": who.phase,
+    }
+
+
+def _read_member_log(room: str, agent: str) -> list[str]:
+    try:
+        if room in (".", "..") or agent in (".", ".."):
+            return []
+        store.ident(room)
+        store.ident(agent)
+        path = store.room_file(room, f"{agent}.log")
+        lines = board.read_log_tail(path)
+        return [board.clean(line)[:240] for line in lines[-MAX_LOG_LINES:]]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _read_member_notes(r, room: str, agent: str) -> str:
+    try:
+        body = r.hget(store.k_notes(room, agent), "body")
+        return board.clean(body or "")[:2000]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _parse_posts(entries: list[tuple[str, dict[str, str]]]) -> list[dict[str, Any]]:
+    posts: list[dict[str, Any]] = []
+    for entry_id, fields in entries[-MAX_POSTS_PER_ROOM:]:
+        body = fields.get("body", "")
+        if body == store.SHUTDOWN:
+            body = "[SHUTDOWN]"
+        ts_ms = store.ms_of(entry_id) or 0
+        posts.append({
+            "id": entry_id,
+            "from": fields.get("from", ""),
+            "to": fields.get("to", "all"),
+            "cc": fields.get("cc", ""),
+            "kind": fields.get("kind", "msg"),
+            "topic": fields.get("topic", ""),
+            "sha": fields.get("sha", ""),
+            "status": fields.get("status", ""),
+            "body": body[:2000],
+            "ts_ms": ts_ms,
+        })
+    return posts
+
+
+def _member_posts(posts: list[dict[str, Any]], agent: str) -> list[dict[str, Any]]:
+    out = []
+    for post in reversed(posts):
+        to_tokens = {tok.strip().lstrip("@") for tok in post.get("to", "").split(",") if tok.strip()}
+        if post.get("from") == agent or agent in to_tokens or "all" in to_tokens:
+            out.append(post)
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _task_progress(members: list[dict[str, Any]]) -> dict[str, int]:
+    actionable = [
+        m for m in members
+        if m.get("role") != "coordinator" and m.get("role") not in hive.READONLY_ROLES
+    ]
+    done = sum(1 for m in actionable if m.get("state") == "retired")
+    return {"done": done, "total": len(actionable)}
+
+
+def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, base_row: dict | None = None) -> dict[str, Any]:
+    title, ultra, goal, goal_subtitle = board.fetch_meta_header(r, room_name, archive_id=archive_id)
+    members_map = board.fetch_members(r, room_name, archive_id=archive_id)
+    stream = store.archive_stream(archive_id) if archive_id else store.k_stream(room_name)
+    try:
+        raw_entries = r.xrevrange(stream, count=MAX_POSTS_PER_ROOM)
+        raw_entries.reverse()
+    except Exception:  # noqa: BLE001
+        raw_entries = []
+    posts = _parse_posts(raw_entries)
+
+    verdict_by_agent: dict[str, dict[str, Any]] = {}
+    verdict_summary = {"pass": 0, "changes_needed": 0, "pending": 0, "total": 0}
+    if not archive_id:
+        try:
+            latest = store.latest_verdict_by_verifier(r, room_name)
+            for agent_id, v in latest.items():
+                if isinstance(v, dict):
+                    st = v.get("status", "")
+                    verdict_by_agent[agent_id] = {
+                        "status": st,
+                        "sha": v.get("sha", ""),
+                        "body": (v.get("body") or "")[:300],
+                    }
+                    verdict_summary["total"] += 1
+                    if st == "PASS":
+                        verdict_summary["pass"] += 1
+                    elif st == "CHANGES_NEEDED":
+                        verdict_summary["changes_needed"] += 1
+                    else:
+                        verdict_summary["pending"] += 1
+        except (store.redis_errors("RedisError"), KeyError, TypeError, ValueError):
+            verdict_by_agent = {}
+
+    members_list: list[dict[str, Any]] = []
+    total_cost = 0.0
+    total_tokens = 0
+    for agent_name, info in members_map.items():
+        present = bool(info.get("present"))
+        shown = "retired" if archive_id else store.shown_state(info.get("state"), present)
+        role = info.get("role", "worker") or "worker"
+        is_coord = role == "coordinator"
+        cost_usd = _safe_float(info.get("cost_usd"))
+        in_tok = _safe_int(info.get("input_tokens"))
+        out_tok = _safe_int(info.get("output_tokens"))
+        total_cost += cost_usd
+        total_tokens += in_tok + out_tok
+        log_lines = [] if archive_id else _read_member_log(room_name, agent_name)
+        notes = "" if archive_id else _read_member_notes(r, room_name, agent_name)
+        members_list.append({
+            "agent": agent_name,
+            "role": role,
+            "track": info.get("track", "") or "",
+            "harness": info.get("harness", "") or "",
+            "model": info.get("model", "") or "",
+            "effort": info.get("effort", "") or "",
+            "lens": info.get("lens", "") or "",
+            "workspace": info.get("workspace", "") or "",
+            "state": shown,
+            "present": present,
+            "doing": info.get("doing", "") or "",
+            "cost_usd": round(cost_usd, 4),
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "failure_kind": info.get("failure_kind", "") or "",
+            "failure_reason": info.get("failure_reason", "") or "",
+            "groups": info.get("groups", []),
+            "verdict": verdict_by_agent.get(agent_name),
+            "appearance": _appearance_for(room_name, agent_name, coordinator=is_coord, ultra=ultra),
+            "log_tail": log_lines,
+            "notes": notes,
+            "recent_posts": _member_posts(posts, agent_name),
+        })
+
+    members_list.sort(
+        key=lambda m: (
+            0 if m["role"] == "coordinator" else 1,
+            hive.STATUS_ORDER.get(m["state"], 9),
+            m["track"],
+            m["agent"],
+        )
+    )
+    counts = {
+        "working": sum(1 for m in members_list if m["state"] == "working"),
+        "waiting": sum(1 for m in members_list if m["state"] == "waiting"),
+        "blocked": sum(1 for m in members_list if m["state"] == "blocked"),
+        "gone": sum(1 for m in members_list if m["state"] == "gone"),
+        "retired": sum(1 for m in members_list if m["state"] == "retired"),
+        "total": len(members_list),
+    }
+    return {
+        "room": room_name,
+        "archive_id": archive_id,
+        "archived": bool(archive_id),
+        "title": title or (base_row or {}).get("title", "") or room_name,
+        "goal": goal,
+        "goal_subtitle": goal_subtitle,
+        "ultra": bool(ultra),
+        "stalled": bool((base_row or {}).get("stalled", False)),
+        "messages": _safe_int((base_row or {}).get("messages", len(posts))),
+        "last_activity": (base_row or {}).get("last_activity") or "",
+        "counts": counts,
+        "task_progress": _task_progress(members_list),
+        "verdicts": verdict_summary,
+        "cost_usd": round(total_cost, 4),
+        "total_tokens": total_tokens,
+        "members": members_list,
+        "posts": posts,
+    }
+
+
+def _safe_headroom_summary() -> dict[str, Any]:
+    """Read cached headroom scores without blocking or failing the office UI."""
+    try:
+        from thebees import headroom
+
+        cfg = thebees_config.load()
+        rows = headroom.scores(cfg)
+        env = headroom.envelope(cfg, rows, time.time())
+        accounts = []
+        for acct in env.get("accounts", [])[:8]:
+            windows = acct.get("windows") or {}
+            w5 = windows.get("5h") or {}
+            w7 = windows.get("7d") or {}
+            accounts.append({
+                "name": acct.get("name") or acct.get("seat") or "seat",
+                "provider": acct.get("provider") or acct.get("harness") or "",
+                "score": round(_safe_float(acct.get("score")), 2),
+                "pct_5h": round(_safe_float(w5.get("used_pct")), 1) if w5 else None,
+                "pct_7d": round(_safe_float(w7.get("used_pct")), 1) if w7 else None,
+                "blocked": bool(acct.get("blocked")),
+                "status": acct.get("status") or "",
+            })
+        return {"ok": True, "accounts": accounts}
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "accounts": []}
+
+
+def build_live_snapshot(
+    r,
+    *,
+    room_filter: str | None = None,
+    include_archived: bool = True,
+    include_headroom: bool = True,
+) -> dict[str, Any]:
+    """Build a JSON-serializable snapshot of the live thebees office floor."""
+    live_rows = store.list_rooms(r)
+    if room_filter:
+        filtered = [row for row in live_rows if row["room"] == room_filter]
+        if filtered:
+            live_rows = filtered
+        elif r.exists(store.k_stream(room_filter)) or any(
+            r.scan_iter(match=store.k_member(room_filter, "*"), count=store.SCAN_COUNT)
+        ):
+            live_rows = [{"room": room_filter, "title": "", "messages": 0, "stalled": False}]
+
+    rooms = [
+        _build_room_payload(r, row["room"], base_row=row)
+        for row in live_rows[:MAX_LIVE_ROOMS]
+    ]
+
+    archived_rooms: list[dict[str, Any]] = []
+    if include_archived and not room_filter:
+        try:
+            for row in store.list_archived(r)[:MAX_ARCHIVED_ROOMS]:
+                archived_rooms.append(
+                    _build_room_payload(r, row["room"], archive_id=row["archive_id"], base_row=row)
+                )
+        except (store.redis_errors("RedisError"), KeyError, ValueError):
+            archived_rooms = []
+
+    totals = {
+        "rooms": len(rooms),
+        "archived_rooms": len(archived_rooms),
+        "workers": sum(rm["counts"]["total"] for rm in rooms),
+        "working": sum(rm["counts"]["working"] for rm in rooms),
+        "waiting": sum(rm["counts"]["waiting"] for rm in rooms),
+        "blocked": sum(rm["counts"]["blocked"] for rm in rooms),
+        "cost_usd": round(sum(rm["cost_usd"] for rm in rooms), 4),
+    }
+    return {
+        "mode": "live",
+        "ts_ms": int(time.time() * 1000),
+        "focus_room": room_filter or "",
+        "totals": totals,
+        "rooms": rooms,
+        "archived_rooms": archived_rooms,
+        "headroom": _safe_headroom_summary() if include_headroom else {"ok": False, "accounts": []},
+    }
+
+
+class DemoFloor:
+    """Interactive in-memory demo office so users can explore even with zero active swarms."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 100
+        self._started = time.time()
+        self._rooms = self._initial_rooms()
+        self._archived = self._initial_archived()
+
+    def _next_id(self) -> str:
+        self._seq += 1
+        return f"{int(time.time() * 1000)}-{self._seq}"
+
+    def _initial_rooms(self) -> list[dict[str, Any]]:
+        now_ms = int(time.time() * 1000)
+
+        def make_member(
+            room: str,
+            agent: str,
+            role: str,
+            track: str,
+            harness: str,
+            model: str,
+            state: str,
+            doing: str,
+            cost: float,
+            in_tok: int,
+            out_tok: int,
+            log_tail: list[str],
+            notes: str,
+            *,
+            lens: str = "",
+            ultra: bool = False,
+            verdict: dict | None = None,
+            failure_reason: str = "",
+        ) -> dict[str, Any]:
+            return {
+                "agent": agent,
+                "role": role,
+                "track": track,
+                "harness": harness,
+                "model": model,
+                "effort": "high",
+                "lens": lens,
+                "workspace": f"/workspace/{room}/{agent}",
+                "state": state,
+                "present": state not in ("gone", "retired"),
+                "doing": doing,
+                "cost_usd": cost,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "failure_kind": "rate_limit" if state == "blocked" else "",
+                "failure_reason": failure_reason,
+                "groups": [track] if track else [],
+                "verdict": verdict,
+                "appearance": _appearance_for(room, agent, coordinator=(role == "coordinator"), ultra=ultra),
+                "log_tail": list(log_tail),
+                "notes": notes,
+                "recent_posts": [],
+            }
+
+        r1_posts = [
+            {
+                "id": f"{now_ms - 180000}-1",
+                "from": "coordinator",
+                "to": "all",
+                "cc": "",
+                "kind": "msg",
+                "topic": "kickoff",
+                "sha": "",
+                "status": "",
+                "body": "Phase 1 kickoff: wire lighting pass, shader pipeline, and hub telemetry. Keep diffs surgical.",
+                "ts_ms": now_ms - 180000,
+            },
+            {
+                "id": f"{now_ms - 95000}-2",
+                "from": "hub-dev",
+                "to": "@coordinator",
+                "cc": "v-chaos",
+                "kind": "msg",
+                "topic": "hub",
+                "sha": "4f8a91c",
+                "status": "",
+                "body": "Landed zero-copy frame capture in Hub/v6. Frame time dropped 3.4ms -> 1.1ms; running regression check.",
+                "ts_ms": now_ms - 95000,
+            },
+            {
+                "id": f"{now_ms - 42000}-3",
+                "from": "v-chaos",
+                "to": "@hub-dev",
+                "cc": "coordinator",
+                "kind": "verdict",
+                "topic": "review",
+                "sha": "4f8a91c",
+                "status": "PASS",
+                "body": "VERDICT: PASS 4f8a91c — verified ring buffer wraparound and resize recovery under load.",
+                "ts_ms": now_ms - 42000,
+            },
+            {
+                "id": f"{now_ms - 18000}-4",
+                "from": "fx-dev",
+                "to": "@coordinator",
+                "cc": "",
+                "kind": "question",
+                "topic": "shaders",
+                "sha": "",
+                "status": "",
+                "body": "Waiting on sign-off for bloom threshold 0.82 vs 0.90 before baking specular LUTs.",
+                "ts_ms": now_ms - 18000,
+            },
+        ]
+
+        r1_members = [
+            make_member(
+                "rootfall", "coordinator", "coordinator", "lead", "claude", "claude-opus-4-6",
+                "working", "Orchestrating Hub + FX tracks and verifying release gate",
+                1.42, 184000, 12900,
+                [
+                    "[14:52:04] turn #9 woke by @hub-dev",
+                    "[14:52:06] Tool: Read src/hub/capture.rs (140 lines)",
+                    "[14:52:11] Checking verdict quorum for 4f8a91c...",
+                    "[14:52:14] 1/2 verifiers PASS; awaiting fx-dev bloom check",
+                ],
+                "Ship target: 60fps @ 1440p with zero frame drops on room transition.",
+            ),
+            make_member(
+                "rootfall", "hub-dev", "worker", "hub", "codex", "gpt-5.4",
+                "working", "Profiling Hub/v6 capture pipeline and zero-copy texture upload",
+                0.88, 129000, 9400,
+                [
+                    "[14:53:01] Tool: Edit src/hub/capture.rs (+42 -18)",
+                    "[14:53:09] Tool: Bash cargo test --release hub::capture",
+                    "[14:53:14] test hub::capture::ring_wrap ... ok (0.14s)",
+                    "[14:53:18] test hub::capture::resize_race ... ok (0.31s)",
+                    "[14:53:22] Benchmark p99 frame upload: 1.09ms (target < 2.0ms)",
+                ],
+                "Keep staging buffers 256-byte aligned for Metal/WebGPU parity.",
+            ),
+            make_member(
+                "rootfall", "fx-dev", "worker", "effects", "agy", "gemini-3-pro",
+                "waiting", "Idle after shipping AimSwing shaders — sipping coffee",
+                0.61, 91000, 7200,
+                [
+                    "[14:49:10] Tool: Edit shaders/aim_swing.wgsl (+28 -6)",
+                    "[14:49:44] Posted question to @coordinator about bloom threshold",
+                    "[14:49:46] state -> waiting (0 tokens/s while idle)",
+                ],
+                "Waiting for bloom threshold decision.",
+            ),
+            make_member(
+                "rootfall", "v-chaos", "verifier", "verify", "claude", "claude-sonnet-4-6",
+                "waiting", "Verified 4f8a91c PASS — standing by for next SHA",
+                0.39, 64000, 4100,
+                [
+                    "[14:51:02] Lens: chaos (adversarial race & crash audit)",
+                    "[14:51:19] Checked lock ordering across capture + resize paths",
+                    "[14:51:38] VERDICT: PASS 4f8a91c",
+                ],
+                "No race conditions found on 4f8a91c.",
+                lens="chaos",
+                verdict={"status": "PASS", "sha": "4f8a91c", "body": "VERDICT: PASS 4f8a91c"},
+            ),
+        ]
+
+        r2_posts = [
+            {
+                "id": f"{now_ms - 140000}-1",
+                "from": "coordinator",
+                "to": "all",
+                "cc": "",
+                "kind": "msg",
+                "topic": "ultra",
+                "sha": "",
+                "status": "",
+                "body": "ULTRA COOK ENGAGED: Close the ledger idempotency race before tonight's cut.",
+                "ts_ms": now_ms - 140000,
+            },
+            {
+                "id": f"{now_ms - 55000}-2",
+                "from": "ledger-1",
+                "to": "@v-state",
+                "cc": "coordinator",
+                "kind": "msg",
+                "topic": "fix",
+                "sha": "9c21de0",
+                "status": "",
+                "body": "Moved idempotency key lock inside serializable txn; added 200-worker fuzz test.",
+                "ts_ms": now_ms - 55000,
+            },
+            {
+                "id": f"{now_ms - 21000}-3",
+                "from": "v-state",
+                "to": "@ledger-1",
+                "cc": "coordinator",
+                "kind": "verdict",
+                "topic": "review",
+                "sha": "9c21de0",
+                "status": "CHANGES_NEEDED",
+                "body": "VERDICT: CHANGES_NEEDED 9c21de0 — retry after partial commit still skips refund ledger row.",
+                "ts_ms": now_ms - 21000,
+            },
+        ]
+
+        r2_members = [
+            make_member(
+                "payment-core", "ledger-1", "worker", "ledger", "claude", "claude-opus-4-6",
+                "working", "Fixing partial-commit refund idempotency row on 9c21de0",
+                2.15, 248000, 19800,
+                [
+                    "[14:54:02] Addressing v-state CHANGES_NEEDED on 9c21de0",
+                    "[14:54:08] Tool: Edit src/ledger/refund.py (+34 -11)",
+                    "[14:54:19] Tool: Bash pytest tests/test_ledger_fuzz.py -k partial_commit",
+                    "[14:54:25] 48/48 property scenarios green (Hypothesis 500 examples)",
+                ],
+                "Double-check Postgres advisory lock release on timeout.",
+                ultra=True,
+            ),
+            make_member(
+                "payment-core", "stripe-sync", "worker", "webhooks", "codex", "gpt-5.4",
+                "blocked", "Blocked: upstream seat hit 5h rate-limit cooldown",
+                0.94, 141000, 8100,
+                [
+                    "[14:48:11] Tool: Edit src/webhooks/replay.py (+19 -4)",
+                    "[14:48:33] ERROR: HTTP 429 rate_limit_exceeded (reset in 14m)",
+                    "[14:48:34] state -> blocked (awaiting failover or manual kick)",
+                ],
+                "Ready to failover to spare seat.",
+                ultra=True,
+                failure_reason="HTTP 429 rate_limit_exceeded — seat cooling down",
+            ),
+            make_member(
+                "payment-core", "v-state", "verifier", "verify", "agy", "gemini-3-pro",
+                "working", "Auditing refund state machine invariants on 9c21de0",
+                0.72, 112000, 6400,
+                [
+                    "[14:54:12] Lens: state (state machine & crash-recovery audit)",
+                    "[14:54:18] Tracing crash window between debit_commit and refund_emit",
+                    "[14:54:27] Checking newly pushed idempotency guard...",
+                ],
+                "Verify replay idempotency across crash-restart boundary.",
+                lens="state",
+                ultra=True,
+                verdict={"status": "CHANGES_NEEDED", "sha": "9c21de0", "body": "partial commit refund gap"},
+            ),
+        ]
+
+        r3_posts = [
+            {
+                "id": f"{now_ms - 300000}-1",
+                "from": "docs-writer",
+                "to": "all",
+                "cc": "",
+                "kind": "done",
+                "topic": "docs",
+                "sha": "e17b044",
+                "status": "",
+                "body": "Refreshed CLI reference, codemaps, and migration guide. Signing off!",
+                "ts_ms": now_ms - 300000,
+            },
+        ]
+
+        r3_members = [
+            make_member(
+                "black-gold", "walkproof", "worker", "playtest", "omp", "deepseek-v4",
+                "waiting", "Checked doorway and path to Black Gold screen — chilling",
+                0.22, 58000, 4900,
+                [
+                    "[14:41:02] Verified doorway navmesh clearance: 2.2m",
+                    "[14:41:19] Screenshot saved: Walkproof/doorway_check.png",
+                    "[14:41:22] state -> waiting (awaiting next directive)",
+                ],
+                "Doorway and oil-field intro verified.",
+            ),
+            make_member(
+                "black-gold", "build-bot", "worker", "build", "codex", "gpt-5.4-mini",
+                "retired", "Packaged BlackGold release artifact and packed up desk",
+                0.18, 42000, 3100,
+                [
+                    "[14:35:00] Build artifact verified: sha256=e17b044",
+                    "[14:35:12] Received __SHUTDOWN__ — retiring cleanly.",
+                ],
+                "Release package uploaded.",
+            ),
+        ]
+
+        rooms = [
+            self._pack_room("rootfall", "ROOTFALL", "Ship Hub/v6 capture + AimSwing shader pass", "Sprint 14 · 60fps target", False, r1_members, r1_posts),
+            self._pack_room("payment-core", "PAYMENT CORE", "Close refund ledger idempotency race", "P0 release blocker", True, r2_members, r2_posts),
+            self._pack_room("black-gold", "BLACK GOLD", "Playtest doorway walkproof & release build", "QA sweep", False, r3_members, r3_posts),
+        ]
+        return rooms
+
+    def _initial_archived(self) -> list[dict[str, Any]]:
+        now_ms = int(time.time() * 1000)
+        return [
+            {
+                "room": "queens-hub-v2",
+                "archive_id": f"queens-hub-v2:{now_ms - 86400000}",
+                "archived": True,
+                "title": "QUEENS HUB V2",
+                "goal": "Local SQLite Queens mesh & SSE reconnect",
+                "goal_subtitle": "Archived · 4/4 PASS",
+                "ultra": False,
+                "stalled": False,
+                "messages": 64,
+                "last_activity": "Yesterday",
+                "counts": {"working": 0, "waiting": 0, "blocked": 0, "gone": 0, "retired": 4, "total": 4},
+                "task_progress": {"done": 3, "total": 3},
+                "verdicts": {"pass": 2, "changes_needed": 0, "pending": 0, "total": 2},
+                "cost_usd": 3.84,
+                "total_tokens": 512000,
+                "members": [],
+                "posts": [],
+            },
+            {
+                "room": "panel-gauntlet-pr111",
+                "archive_id": f"panel-gauntlet-pr111:{now_ms - 172800000}",
+                "archived": True,
+                "title": "PR #111 GAUNTLET",
+                "goal": "Archive agy worker transcripts after read-only turns",
+                "goal_subtitle": "Archived · 3/3 PASS",
+                "ultra": False,
+                "stalled": False,
+                "messages": 41,
+                "last_activity": "2d ago",
+                "counts": {"working": 0, "waiting": 0, "blocked": 0, "gone": 0, "retired": 3, "total": 3},
+                "task_progress": {"done": 1, "total": 1},
+                "verdicts": {"pass": 3, "changes_needed": 0, "pending": 0, "total": 3},
+                "cost_usd": 1.92,
+                "total_tokens": 274000,
+                "members": [],
+                "posts": [],
+            },
+        ]
+
+    def _pack_room(
+        self,
+        room: str,
+        title: str,
+        goal: str,
+        subtitle: str,
+        ultra: bool,
+        members: list[dict[str, Any]],
+        posts: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        for m in members:
+            m["recent_posts"] = _member_posts(posts, m["agent"])
+        counts = {
+            "working": sum(1 for m in members if m["state"] == "working"),
+            "waiting": sum(1 for m in members if m["state"] == "waiting"),
+            "blocked": sum(1 for m in members if m["state"] == "blocked"),
+            "gone": sum(1 for m in members if m["state"] == "gone"),
+            "retired": sum(1 for m in members if m["state"] == "retired"),
+            "total": len(members),
+        }
+        v_pass = sum(1 for m in members if (m.get("verdict") or {}).get("status") == "PASS")
+        v_chg = sum(1 for m in members if (m.get("verdict") or {}).get("status") == "CHANGES_NEEDED")
+        return {
+            "room": room,
+            "archive_id": None,
+            "archived": False,
+            "title": title,
+            "goal": goal,
+            "goal_subtitle": subtitle,
+            "ultra": ultra,
+            "stalled": False,
+            "messages": len(posts),
+            "last_activity": "just now",
+            "counts": counts,
+            "task_progress": _task_progress(members),
+            "verdicts": {"pass": v_pass, "changes_needed": v_chg, "pending": 0, "total": v_pass + v_chg},
+            "cost_usd": round(sum(m["cost_usd"] for m in members), 4),
+            "total_tokens": sum(m["input_tokens"] + m["output_tokens"] for m in members),
+            "members": members,
+            "posts": posts,
+        }
+
+    def _recompute(self, rm: dict[str, Any]) -> None:
+        members = rm["members"]
+        posts = rm["posts"]
+        for m in members:
+            m["recent_posts"] = _member_posts(posts, m["agent"])
+            is_coord = m["role"] == "coordinator"
+            m["appearance"] = _appearance_for(rm["room"], m["agent"], coordinator=is_coord, ultra=rm["ultra"])
+        rm["counts"] = {
+            "working": sum(1 for m in members if m["state"] == "working"),
+            "waiting": sum(1 for m in members if m["state"] == "waiting"),
+            "blocked": sum(1 for m in members if m["state"] == "blocked"),
+            "gone": sum(1 for m in members if m["state"] == "gone"),
+            "retired": sum(1 for m in members if m["state"] == "retired"),
+            "total": len(members),
+        }
+        rm["messages"] = len(posts)
+        rm["task_progress"] = _task_progress(members)
+        rm["cost_usd"] = round(sum(m["cost_usd"] for m in members), 4)
+        rm["total_tokens"] = sum(m["input_tokens"] + m["output_tokens"] for m in members)
+
+    def snapshot(self, *, focus_room: str = "") -> dict[str, Any]:
+        with self._lock:
+            tick = int((time.time() - self._started) // 4)
+            rooms = copy.deepcopy(self._rooms)
+            # Subtle live ticker activity on working demo agents so monitors feel genuinely alive.
+            live_lines = (
+                "Tool: Read src/pipeline/frame.rs (88 lines)",
+                "Tool: Grep invariant_check across 14 files",
+                "Tool: Bash pytest -q --maxfail=1 -> 12 passed",
+                "Streaming tokens: 64.2 tok/s (cached prefix 91%)",
+                "Checking worktree diff: +18 -5 across 2 files",
+            )
+            for rm in rooms:
+                for m in rm["members"]:
+                    if m["state"] == "working":
+                        line_idx = (tick + (zlib.crc32(m["agent"].encode()) % 17)) % len(live_lines)
+                        stamp = time.strftime("%H:%M:%S")
+                        m["log_tail"] = (m["log_tail"] + [f"[{stamp}] {live_lines[line_idx]}"])[-MAX_LOG_LINES:]
+            totals = {
+                "rooms": len(rooms),
+                "archived_rooms": len(self._archived),
+                "workers": sum(rm["counts"]["total"] for rm in rooms),
+                "working": sum(rm["counts"]["working"] for rm in rooms),
+                "waiting": sum(rm["counts"]["waiting"] for rm in rooms),
+                "blocked": sum(rm["counts"]["blocked"] for rm in rooms),
+                "cost_usd": round(sum(rm["cost_usd"] for rm in rooms), 4),
+            }
+            return {
+                "mode": "demo",
+                "ts_ms": int(time.time() * 1000),
+                "focus_room": focus_room,
+                "totals": totals,
+                "rooms": rooms,
+                "archived_rooms": copy.deepcopy(self._archived),
+                "headroom": {
+                    "ok": True,
+                    "accounts": [
+                        {"name": "claude-max-a", "provider": "claude", "score": 0.84, "pct_5h": 28.0, "pct_7d": 41.0, "blocked": False, "status": "ready"},
+                        {"name": "codex-pro", "provider": "codex", "score": 0.71, "pct_5h": 44.0, "pct_7d": 52.0, "blocked": False, "status": "ready"},
+                        {"name": "agy-sigint", "provider": "agy", "score": 0.92, "pct_5h": 14.0, "pct_7d": 22.0, "blocked": False, "status": "ready"},
+                        {"name": "studio-local", "provider": "omp", "score": 1.00, "pct_5h": 0.0, "pct_7d": 0.0, "blocked": False, "status": "local"},
+                    ],
+                },
+            }
+
+    def apply_action(self, action: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        room_name = str(payload.get("room", "")).strip()
+        agent_name = str(payload.get("agent", "")).strip()
+        with self._lock:
+            rm = next((r for r in self._rooms if r["room"] == room_name), None)
+            if rm is None:
+                return 404, {"ok": False, "error": f"demo room '{room_name}' not found"}
+            if action == "ultra":
+                rm["ultra"] = bool(payload.get("enabled", not rm["ultra"]))
+                self._recompute(rm)
+                return 200, {"ok": True, "room": room_name, "ultra": rm["ultra"]}
+            if action == "done":
+                for m in rm["members"]:
+                    if m["role"] != "coordinator":
+                        m["state"] = "retired"
+                        m["present"] = False
+                        m["doing"] = "Finished run and packed desk"
+                rm["posts"].append({
+                    "id": self._next_id(),
+                    "from": "boss",
+                    "to": "all",
+                    "cc": "",
+                    "kind": "done",
+                    "topic": "",
+                    "sha": "",
+                    "status": "",
+                    "body": str(payload.get("body") or "Run finished from thebees Office."),
+                    "ts_ms": int(time.time() * 1000),
+                })
+                self._recompute(rm)
+                return 200, {"ok": True, "room": room_name, "action": "done"}
+
+            member = next((m for m in rm["members"] if m["agent"] == agent_name), None)
+            if member is None and action in ("nudge", "stop", "restart"):
+                return 404, {"ok": False, "error": f"demo worker '{agent_name}' not found"}
+
+            stamp = time.strftime("%H:%M:%S")
+            if action == "send":
+                body = str(payload.get("body", "")).strip()[:MAX_BODY_CHARS]
+                if not body:
+                    return 400, {"ok": False, "error": "message body is empty"}
+                target = str(payload.get("to") or (f"@{agent_name}" if agent_name else "all")).strip()
+                post = {
+                    "id": self._next_id(),
+                    "from": str(payload.get("from") or "boss").strip() or "boss",
+                    "to": target,
+                    "cc": "",
+                    "kind": "msg",
+                    "topic": str(payload.get("topic") or ""),
+                    "sha": "",
+                    "status": "",
+                    "body": body,
+                    "ts_ms": int(time.time() * 1000),
+                }
+                rm["posts"].append(post)
+                if member is not None and member["state"] != "retired":
+                    member["state"] = "working"
+                    member["present"] = True
+                    member["doing"] = f"Acting on directive: {body[:60]}"
+                    member["log_tail"].append(f"[{stamp}] [BOSS -> @{agent_name}] {body[:120]}")
+                    member["log_tail"].append(f"[{stamp}] On it! Resuming work immediately.")
+                self._recompute(rm)
+                return 200, {"ok": True, "id": post["id"], "room": room_name}
+
+            if action == "nudge":
+                reason = str(payload.get("body") or "Status check from the office floor — get back to work!").strip()
+                post = {
+                    "id": self._next_id(),
+                    "from": "boss",
+                    "to": f"@{agent_name}",
+                    "cc": "",
+                    "kind": "msg",
+                    "topic": "nudge",
+                    "sha": "",
+                    "status": "",
+                    "body": reason[:MAX_BODY_CHARS],
+                    "ts_ms": int(time.time() * 1000),
+                }
+                rm["posts"].append(post)
+                if member["state"] != "retired":
+                    member["state"] = "working"
+                    member["present"] = True
+                    member["doing"] = "Panic-typing after boss visit"
+                    member["log_tail"].append(f"[{stamp}] [NUDGE] {reason[:120]}")
+                self._recompute(rm)
+                return 200, {"ok": True, "id": post["id"], "room": room_name, "agent": agent_name}
+
+            if action == "stop":
+                member["state"] = "retired"
+                member["present"] = False
+                member["doing"] = "Retired from the office floor"
+                member["log_tail"].append(f"[{stamp}] Received __SHUTDOWN__ from office floor.")
+                rm["posts"].append({
+                    "id": self._next_id(),
+                    "from": "boss",
+                    "to": agent_name,
+                    "cc": "",
+                    "kind": "msg",
+                    "topic": "",
+                    "sha": "",
+                    "status": "",
+                    "body": "[SHUTDOWN]",
+                    "ts_ms": int(time.time() * 1000),
+                })
+                self._recompute(rm)
+                return 200, {"ok": True, "room": room_name, "stopped": agent_name}
+
+            if action == "restart":
+                member["state"] = "working"
+                member["present"] = True
+                member["failure_kind"] = ""
+                member["failure_reason"] = ""
+                member["doing"] = "Freshly restarted — back at keyboard"
+                member["log_tail"].append(f"[{stamp}] Restarted from thebees Office; resuming session.")
+                self._recompute(rm)
+                return 200, {"ok": True, "room": room_name, "restarted": agent_name}
+
+            return 400, {"ok": False, "error": f"unknown action '{action}'"}
+
+
+def _resolve_coordinator(r, room: str) -> str:
+    try:
+        for m in store.list_roster(r, room):
+            if m.get("role") == "coordinator":
+                return m["agent"]
+    except (store.redis_errors("RedisError"), KeyError, TypeError):
+        return "coordinator"
+    return "coordinator"
+
+
+def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str | None = None) -> tuple[int, dict[str, Any]]:
+    """Execute a validated management action against live Redis."""
+    raw_room = str(payload.get("room", "")).strip()
+    try:
+        room = store.ident(raw_room)
+    except Exception:  # noqa: BLE001
+        return 400, {"ok": False, "error": f"invalid room id: {raw_room!r}"}
+
+    if payload.get("archived"):
+        return 400, {"ok": False, "error": "archived rooms are read-only"}
+
+    room = store.moved_to(r, room)
+
+    if action == "ultra":
+        enabled = bool(payload.get("enabled", not store.is_ultra(r, room)))
+        store.set_ultra(r, room, enabled)
+        return 200, {"ok": True, "room": room, "ultra": enabled}
+
+    if action == "done":
+        sender = _resolve_coordinator(r, room)
+        body = str(payload.get("body") or "Finished from thebees Office.").strip()[:MAX_BODY_CHARS]
+        receipt = store.finish_room(r, room, store.finish_fields(sender, body))
+        return 200, {"ok": True, "room": room, "id": receipt, "kind": "done"}
+
+    raw_agent = str(payload.get("agent", "")).strip()
+    agent = ""
+    if raw_agent:
+        try:
+            agent = store.ident(raw_agent)
+        except Exception:  # noqa: BLE001
+            return 400, {"ok": False, "error": f"invalid agent id: {raw_agent!r}"}
+
+    sender = _resolve_coordinator(r, room)
+
+    if action in ("send", "nudge"):
+        body = str(payload.get("body") or "").strip()[:MAX_BODY_CHARS]
+        if action == "nudge" and not body:
+            body = "Quick check-in from the office floor: please share a status update or continue your task."
+        if not body:
+            return 400, {"ok": False, "error": "message body is empty"}
+        if body == store.SHUTDOWN:
+            return 400, {"ok": False, "error": "use stop action to retire a worker"}
+        target = str(payload.get("to") or (agent if agent else "all")).strip()
+        try:
+            target = store.recipients(target)
+        except Exception:  # noqa: BLE001
+            return 400, {"ok": False, "error": f"invalid recipient: {target!r}"}
+        fields = store.make_fields(sender, target, body, kind="msg", topic=("nudge" if action == "nudge" else ""))
+        receipt = r.xadd(store.k_stream(room), fields)
+        return 200, {"ok": True, "room": room, "id": receipt, "to": target}
+
+    if action == "stop":
+        if not agent or agent == "all":
+            return 400, {"ok": False, "error": "specify a single worker agent to stop"}
+        receipt = r.xadd(store.k_stream(room), store.make_fields(sender, agent, store.SHUTDOWN))
+        from thebees import spawn
+
+        reason = str(payload.get("reason") or "Stopped from thebees Office.").strip()[:500]
+        try:
+            spawn.write_stop_sentinels(room, agent, reason, r=r)
+        except OSError as exc:
+            return 200, {"ok": True, "room": room, "stopped": agent, "id": receipt, "warning": str(exc)}
+        return 200, {"ok": True, "room": room, "stopped": agent, "id": receipt}
+
+    if action == "restart":
+        if not agent:
+            return 400, {"ok": False, "error": "specify a worker agent to restart"}
+        cmd = [sys.executable, "-m", "thebees", "--room", room]
+        if redis_url:
+            cmd.extend(["--url", redis_url])
+        cmd.extend(["restart", agent, "--force"])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        except subprocess.TimeoutExpired:
+            return 504, {"ok": False, "error": f"restart timed out for {agent}"}
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            return 409, {"ok": False, "error": err[:400]}
+        return 200, {"ok": True, "room": room, "restarted": agent, "detail": (proc.stdout or "").strip()[:300]}
+
+    return 400, {"ok": False, "error": f"unknown action '{action}'"}

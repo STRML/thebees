@@ -124,6 +124,7 @@ See [apps/headroom-mac/README.md](apps/headroom-mac/README.md) for menu bar mode
 | [CLI reference](docs/cli.md) | Every command, flag, exit code, and environment variable |
 | [Seats & routing](docs/seats.md) | Model pools, role bands, built-in headroom, custom quota pickers, and local inference seats |
 | [Headroom menu bar app](apps/headroom-mac/README.md) | macOS menu bar app setup, display modes, optional model speed telemetry, and migrating from standalone Headroom |
+| [3D Office addon](apps/office/README.md) | Optional first-person 3D walkable Severance-style office (`thebees office`) with live cubicle monitors, direct `@worker` directives, and throw-hands comedy |
 | [Architecture](docs/architecture.md) | How rooms, cursors, loop guards, and atomic archiving work under the hood |
 | [Queens mesh](docs/queens.md) | Coordinator-to-coordinator discovery, structured handoffs, wire protocol, and trust boundary |
 | [Agent skills](skills/) & [examples](examples/) | Drop-in `SKILL.md` files, starter configs, briefs, and global rules |

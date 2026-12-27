@@ -31,6 +31,7 @@ Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/
 | Lenses, panels, mutations | `src/thebees/lenses.py::resolve_lens`, `panel.py::check_diff`, `panel_cmd.py::cmd_panel`, `mutate.py::run_mutations` | `routing.md` |
 | Queens coordinator mesh | `src/thebees/queens.py::cmd_queens`, `Client`, `frame`, `src/thebees/queens_mcp.py::QueensMCPServer`, `src/thebees/queens_discord.py::DiscordClient`, `src/thebees/queens_board.py::QueensApp`, `src/thebees/queens_hub.py::create_app`, `src/thebees/integrations/thebees-queens.ts` | `cli.md` |
 | TUI picker and board | `src/thebees/board.py::ThebeesApp`, `PickerScreen`, `BoardScreen`, `src/thebees/hive.py` | `board.md` |
+| Optional 3D office addon | `apps/office/src/thebees_office/server.py::run_office`, `state.py::build_live_snapshot`, `DemoFloor` | `cli.md` |
 | Init & self-update | `src/thebees/setup.py::run_init`, `src/thebees/selfupdate.py::run`, `src/thebees/swarm_alias.py::install_swarm_alias` | `cli.md` |
 | GC, build cache, Codex rule | `src/thebees/gc.py::run_gc`, `src/thebees/build_cache.py::env_for_workspace`, `src/thebees/codex_rule.py` | `cli.md` |
 

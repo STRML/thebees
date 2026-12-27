@@ -1732,6 +1732,11 @@ def build_parser():
     options.add_argument("view", choices=VIEWS)
     options.add_argument("--archive", type=store.archive_id, help="open one archived room read-only (<room>:<epoch-ms>)")
     options.add_argument("--bell", action="store_true", help="ring terminal bell on questions, worker alerts, and done")
+    options = command("office", "launch the optional 3D walkable office addon in your browser")
+    options.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1)")
+    options.add_argument("--port", type=int, default=8766, help="bind port (default: 8766; falls back if busy)")
+    options.add_argument("--demo", action="store_true", help="start on an interactive 3-room demo floor")
+    options.add_argument("--no-open", action="store_true", help="print the URL without opening a browser tab")
     options = command("rates", "list model prices per token, lowest first (no Redis needed)")
     options.add_argument("--role", help="only models in this role's band")
     options = command("ratings", "fetch benchmark ratings into your private ratings file (no Redis needed)")
@@ -1828,7 +1833,7 @@ split_tee_command = split_tail_command
 def _uses_room(args):
     if args.cmd in (
         "doctor", "gc", "init", "selfupdate", "self-update", "rates", "ratings",
-        "rooms", "board", "view", "unarchive", "room", "panel-check", "lenses", "mutate", "queens", "run",
+        "rooms", "board", "view", "office", "unarchive", "room", "panel-check", "lenses", "mutate", "queens", "run",
     ):
         return False
     if args.cmd == "panel" and getattr(args, "panel_action", None) == "check":
@@ -1920,7 +1925,7 @@ def main(argv=None):
     if error := _worker_scope_error(args):
         print(f"thebees {args.cmd}: {error}", file=sys.stderr)
         return 2
-    if args.cmd in ("stop", "done"):
+    if args.cmd in ("stop", "done", "office"):
         from thebees import spawn
         if (refused := spawn.refuse_if_worker(args.cmd)) is not None:
             return refused
@@ -1984,6 +1989,8 @@ def main(argv=None):
             return refused
         from thebees import board
         return board.run_board(args)
+    if args.cmd == "office":
+        return _run_office_addon(args)
 
     try:
         r = store.connect(args.url)
@@ -2000,6 +2007,25 @@ def main(argv=None):
 
 # Commands that act on the named room itself, so they never follow a roll to its successor.
 ROOM_SCOPED_ADMIN = ("archive", "clear", "prune")
+
+
+def _run_office_addon(args):
+    """Load the optional `thebees-office` addon (installed package or repo checkout under apps/office)."""
+    try:
+        from thebees_office import server as office_server
+    except ModuleNotFoundError:
+        addon_src = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "apps", "office", "src")
+        if os.path.isdir(os.path.join(addon_src, "thebees_office")):
+            if addon_src not in sys.path:
+                sys.path.insert(0, addon_src)
+            from thebees_office import server as office_server
+        else:
+            sys.stderr.write(
+                "thebees office: optional 3D office addon is not installed.\n"
+                "  install it from a repo checkout with: pip install -e ./apps/office\n"
+            )
+            return 2
+    return office_server.run_office(args)
 
 
 def _follow_move(r, args):

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "thebees-office"
+version = "0.1.0"
+description = "Optional 3D walkable Severance-style office addon for thebees."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "thebees>=0.1.0",
+]
+
+[project.scripts]
+thebees-office = "thebees_office.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+thebees_office = [
+    "static/*",
+    "static/vendor/*",
+]
