@@ -188,34 +188,11 @@ def _member_posts(posts: list[dict[str, Any]], agent: str) -> list[dict[str, Any
 
 
 def _member_attention(member: dict[str, Any], room_posts: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Determine whether this worker needs boss attention (blocked, CHANGES_NEEDED, or unanswered question)."""
-    agent = member["agent"]
+    """Flag workers that are actually blocked/stalled and may need human intervention."""
+    del room_posts
     if member.get("state") == "blocked":
         reason = member.get("failure_reason") or member.get("doing") or "Worker is blocked"
         return {"priority": 1, "kind": "blocked", "label": "BLOCKED", "reason": reason[:140]}
-    verdict = member.get("verdict") or {}
-    if verdict.get("status") == "CHANGES_NEEDED":
-        reason = verdict.get("body") or f"CHANGES_NEEDED on {(verdict.get('sha') or '')[:7]}"
-        return {"priority": 2, "kind": "changes_needed", "label": "CHANGES NEEDED", "reason": reason[:140]}
-    for idx in range(len(room_posts) - 1, -1, -1):
-        p = room_posts[idx]
-        if p.get("from") == agent and p.get("kind") == "question":
-            replied = False
-            for later in room_posts[idx + 1:]:
-                if later.get("from") == agent:
-                    continue
-                to_tokens = {tok.strip().lstrip("@") for tok in later.get("to", "").split(",") if tok.strip()}
-                if agent in to_tokens or "all" in to_tokens:
-                    replied = True
-                    break
-            if not replied:
-                return {
-                    "priority": 3,
-                    "kind": "question",
-                    "label": "QUESTION",
-                    "reason": (p.get("body") or "Waiting on your answer")[:140],
-                }
-            break
     return None
 
 
@@ -331,7 +308,6 @@ def _build_room_payload(r, room_name: str, *, archive_id: str | None = None, bas
     members_list.sort(
         key=lambda m: (
             0 if m["role"] == "coordinator" else 1,
-            hive.STATUS_ORDER.get(m["state"], 9),
             m["track"],
             m["agent"],
         )
@@ -438,7 +414,7 @@ def _safe_headroom_summary() -> dict[str, Any]:
             _HEADROOM_CACHE["at"] = now
             _HEADROOM_CACHE["data"] = summary
             return summary
-        except Exception:  # noqa: BLE001
+        except (Exception, SystemExit):  # noqa: BLE001
             return {"ok": False, "accounts": []}
 
 
@@ -988,8 +964,10 @@ class DemoFloor:
             return 200, {"ok": True, "room": copy.deepcopy(rm)}
 
     def apply_action(self, action: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        room_name = str(payload.get("room", "")).strip()
-        agent_name = str(payload.get("agent", "")).strip()
+        raw_room = payload.get("room")
+        room_name = raw_room.strip() if isinstance(raw_room, str) else ""
+        raw_agent = payload.get("agent")
+        agent_name = raw_agent.strip() if isinstance(raw_agent, str) else ""
         with self._lock:
             rm = next((r for r in self._rooms if r["room"] == room_name), None)
             if rm is None:
@@ -1003,7 +981,7 @@ class DemoFloor:
                 return 200, {"ok": True, "room": room_name, "ultra": rm["ultra"]}
 
             if action == "spawn":
-                agent_id = _valid_path_id(str(payload.get("agent", "")))
+                agent_id = _valid_path_id(agent_name) if isinstance(raw_agent, str) else None
                 if not agent_id or agent_id == "all":
                     return 400, {"ok": False, "error": "invalid agent id for spawn"}
                 if any(m["agent"] == agent_id for m in rm["members"]):
@@ -1173,7 +1151,9 @@ def _resolve_coordinator(r, room: str) -> str:
     try:
         for m in store.list_roster(r, room):
             if m.get("role") == "coordinator":
-                return m["agent"]
+                valid = _valid_path_id(m.get("agent", ""))
+                if valid:
+                    return valid
     except (store.redis_errors("RedisError"), KeyError, TypeError):
         return "coordinator"
     return "coordinator"
@@ -1185,9 +1165,9 @@ def build_live_worker_rundown(r, raw_room: str, raw_agent: str) -> tuple[int, di
     agent = _valid_path_id(raw_agent)
     if not room or not agent:
         return 400, {"ok": False, "error": "invalid room or agent id"}
-    room = store.moved_to(r, room)
-    if not _is_live_room(r, room):
-        return 404, {"ok": False, "error": f"room '{room}' is not live"}
+    room = _valid_path_id(store.moved_to(r, room))
+    if not room or not _is_live_room(r, room):
+        return 404, {"ok": False, "error": "room is not live"}
 
     payload = _build_room_payload(r, room)
     member = next((m for m in payload["members"] if m["agent"] == agent), None)
@@ -1236,9 +1216,9 @@ def build_live_room_rundown(r, raw_room: str) -> tuple[int, dict[str, Any]]:
     room = _valid_path_id(raw_room)
     if not room:
         return 400, {"ok": False, "error": "invalid room id"}
-    room = store.moved_to(r, room)
-    if not _is_live_room(r, room):
-        return 404, {"ok": False, "error": f"room '{room}' is not live"}
+    room = _valid_path_id(store.moved_to(r, room))
+    if not room or not _is_live_room(r, room):
+        return 404, {"ok": False, "error": "room is not live"}
 
     payload = _build_room_payload(r, room)
     try:
@@ -1252,14 +1232,16 @@ def build_live_room_rundown(r, raw_room: str) -> tuple[int, dict[str, Any]]:
 
 def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str | None = None) -> tuple[int, dict[str, Any]]:
     """Execute a validated management action against live Redis."""
-    raw_room = str(payload.get("room", "")).strip()
+    raw_room = payload.get("room")
+    if not isinstance(raw_room, str):
+        return 400, {"ok": False, "error": "room must be a string"}
     room = _valid_path_id(raw_room)
     if not room:
         return 400, {"ok": False, "error": f"invalid room id: {raw_room!r}"}
 
-    room = store.moved_to(r, room)
-    if payload.get("archived") or not _is_live_room(r, room):
-        return 400, {"ok": False, "error": f"room '{room}' is not an active live room"}
+    room = _valid_path_id(store.moved_to(r, room))
+    if not room or payload.get("archived") or not _is_live_room(r, room):
+        return 400, {"ok": False, "error": f"room '{raw_room}' is not an active live room"}
 
     if action == "ultra":
         raw_enabled = payload.get("enabled")
@@ -1269,12 +1251,15 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
         store.set_ultra(r, room, enabled)
         return 200, {"ok": True, "room": room, "ultra": enabled}
 
-    raw_agent = str(payload.get("agent", "")).strip()
+    raw_agent = payload.get("agent")
     agent = ""
-    if raw_agent:
-        agent = _valid_path_id(raw_agent) or ""
-        if not agent:
-            return 400, {"ok": False, "error": f"invalid agent id: {raw_agent!r}"}
+    if raw_agent is not None:
+        if not isinstance(raw_agent, str):
+            return 400, {"ok": False, "error": "agent must be a string"}
+        if raw_agent.strip():
+            agent = _valid_path_id(raw_agent) or ""
+            if not agent:
+                return 400, {"ok": False, "error": f"invalid agent id: {raw_agent!r}"}
 
     sender = _resolve_coordinator(r, room)
 
@@ -1314,6 +1299,8 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
     if action == "spawn":
         if not agent or agent == "all":
             return 400, {"ok": False, "error": "invalid agent id for spawn"}
+        if r.exists(store.k_member(room, agent), store.k_presence(room, agent)):
+            return 409, {"ok": False, "error": f"worker '{agent}' already exists in '{room}'"}
         role = str(payload.get("role") or "worker").strip()
         if role not in ALLOWED_SPAWN_ROLES:
             return 400, {"ok": False, "error": f"unsupported role {role!r}"}
@@ -1346,7 +1333,7 @@ def apply_live_action(r, action: str, payload: dict[str, Any], *, redis_url: str
             child_env["THEBEES_REDIS_URL"] = redis_url
         try:
             proc = subprocess.run(
-                cmd, input=brief, capture_output=True, text=True, timeout=60, check=False, env=child_env,
+                cmd, input=brief, capture_output=True, text=True, timeout=95, check=False, env=child_env,
             )
         except subprocess.TimeoutExpired:
             return 504, {"ok": False, "error": f"spawn timed out for {agent}"}

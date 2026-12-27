@@ -192,10 +192,10 @@ const scene = new OfficeScene(el.canvas, audio, {
     }
   },
   async onSlapWorker(room, member) {
+    pendingSlapAction = null;
     const quip = SLAP_LINES[Math.floor(Math.random() * SLAP_LINES.length)];
     if (!room.archived && member.state === "blocked") {
-      pendingSlapAction = { kind: "restart", room: room.room, agent: member.agent, expiresAt: Date.now() + 5000 };
-      showToast(`${quip} (${member.agent} BLOCKED) · Press G to Restart`, 4800);
+      showToast(`${quip} (${member.agent} BLOCKED) · Press E to Inspect / Restart`, 2400);
       return;
     }
     if (!room.archived && member.state === "waiting") {
@@ -584,6 +584,7 @@ function closeOverlays() {
   stopArmed = false;
   restartArmed = false;
   scene.setInspecting(false);
+  el.walkBanner.classList.toggle("hidden", scene.pointerLocked);
   if (wasOpen) audio.playInspect(false);
 }
 
@@ -772,7 +773,7 @@ function updateHud(snap) {
   const attQueue = snap.attention_queue || [];
   el.btnAttention.classList.toggle("hidden", attQueue.length === 0);
   if (attQueue.length > 0) {
-    el.btnAttention.textContent = `! ${attQueue.length} Need You [N]`;
+    el.btnAttention.textContent = `! ${attQueue.length} Blocked [N]`;
   }
 
   const baySig = (snap.rooms || []).map((r) => `${r.room}:${r.title || ""}`).join("|");
@@ -796,7 +797,9 @@ function updateHud(snap) {
   scene.syncSnapshot(snap);
   if (inspectedRef) {
     renderInspect();
-    fetchWorkerDetail(inspectedRef.roomName, inspectedRef.agentName);
+    if (inspectedRef) {
+      fetchWorkerDetail(inspectedRef.roomName, inspectedRef.agentName);
+    }
   }
   if (roomRundownName) {
     fetchRoomDetail(roomRundownName);
@@ -1097,18 +1100,23 @@ window.addEventListener("keydown", (e) => {
     startPushToTalk();
     return;
   }
-  if (!inInput && e.code === "KeyG" && pendingSlapAction && Date.now() < pendingSlapAction.expiresAt) {
+  if (!inInput && e.code === "KeyG" && !isAnyOverlayOpen() && pendingSlapAction && Date.now() < pendingSlapAction.expiresAt) {
     e.preventDefault();
     const act = pendingSlapAction;
     pendingSlapAction = null;
-    postAction({ action: act.kind, room: act.room, agent: act.agent })
-      .then(() => showToast(`${act.kind === "restart" ? "RESTARTED" : "NUDGED"} ${act.agent.toUpperCase()}`, 1500))
-      .catch((err) => showToast(`${act.kind} failed: ${err.message}`, 2200));
+    postAction({ action: "nudge", room: act.room, agent: act.agent })
+      .then(() => showToast(`NUDGED ${act.agent.toUpperCase()}`, 1500))
+      .catch((err) => showToast(`Nudge failed: ${err.message}`, 2200));
     return;
   }
-  if (!inInput && e.code === "KeyE" && isAnyOverlayOpen()) {
+  if (!inInput && e.code === "KeyE") {
     e.preventDefault();
-    closeOverlays();
+    if (isAnyOverlayOpen()) {
+      closeOverlays();
+    } else if (scene.activeTarget) {
+      audio.unlock();
+      scene.callbacks.onInteract?.(scene.activeTarget);
+    }
     return;
   }
   if (!inInput && !el.inspectOverlay.classList.contains("hidden")) {

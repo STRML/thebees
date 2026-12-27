@@ -142,15 +142,16 @@ class TestOfficeStateAndServer(unittest.TestCase):
         snap3 = floor.snapshot()
         r_after = next(r for r in snap3["rooms"] if r["room"] == "rootfall")
         self.assertTrue(any(m["agent"] == "ui-polish" and m["state"] == "working" for m in r_after["members"]))
-        # Attention queue prioritizes blocked > changes_needed > question
+        # Blocked queue surfaces blocked workers cleanly
         att = snap3["attention_queue"]
-        self.assertGreaterEqual(len(att), 2)
+        self.assertEqual(len(att), 1)
         self.assertEqual(att[0]["kind"], "blocked")
-        self.assertTrue(all(att[i]["priority"] <= att[i + 1]["priority"] for i in range(len(att) - 1)))
 
-        # Duplicate spawn & invalid lens rejected
+        # Duplicate spawn, agent=None, & invalid lens rejected
         code, _ = floor.apply_action("spawn", {"room": "rootfall", "agent": "ui-polish", "brief": "dup"})
         self.assertEqual(code, 409)
+        code, _ = floor.apply_action("spawn", {"room": "rootfall", "agent": None, "brief": "null-agent"})
+        self.assertEqual(code, 400)
         code, _ = floor.apply_action("spawn", {"room": "rootfall", "agent": "bad-lens", "lens": "../etc/passwd", "brief": "x"})
         self.assertEqual(code, 400)
 
@@ -256,6 +257,13 @@ class TestOfficeStateAndServer(unittest.TestCase):
             resp.read()
             self.assertEqual(resp.status, 400)
 
+            oversized = b"{" + b" " * (office_server.MAX_POST_BYTES + 64) + b"}"
+            conn.request("POST", "/api/action", body=oversized, headers={"Content-Type": "application/json", "X-Office-Token": token})
+            resp = conn.getresponse()
+            err_payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 400)
+            self.assertIn("size", err_payload["error"])
+
             conn.request("POST", "/api/action", body=b'{"action":"ultra","room":"beta","enabled":NaN}', headers={"Content-Type": "application/json", "X-Office-Token": token})
             resp = conn.getresponse()
             resp.read()
@@ -307,6 +315,7 @@ class TestOfficeStateAndServer(unittest.TestCase):
                 {"action": "ultra", "room": "beta", "enabled": "false"},
                 {"action": "set_mode", "mode": "bogus"},
                 {"action": "done", "room": "beta"},
+                {"action": "spawn", "room": "beta", "agent": None, "brief": "x"},
                 {"action": "spawn", "room": "beta", "agent": "--help", "brief": "x"},
                 {"action": "spawn", "room": "beta", "agent": "new-w", "role": "root", "brief": "x"},
                 {"action": "spawn", "room": "beta", "agent": "new-w", "lens": "/etc/passwd", "brief": "x"},
@@ -322,6 +331,13 @@ class TestOfficeStateAndServer(unittest.TestCase):
                 resp = conn.getresponse()
                 resp.read()
                 self.assertEqual(resp.status, 400, f"expected 400 for {bad_payload}")
+
+            # 7b2. Duplicate live member spawn rejected with 409
+            dup_raw = json.dumps({"action": "spawn", "room": "beta", "agent": "worker-a", "brief": "dup"}).encode("utf-8")
+            conn.request("POST", "/api/action", body=dup_raw, headers={"Content-Type": "application/json", "X-Office-Token": token})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 409)
 
             # 7c. Non-finite floats & dotdot log guard
             self.assertEqual(office_state._safe_float(float("nan")), 0.0)
@@ -402,6 +418,26 @@ class TestOfficeStateAndServer(unittest.TestCase):
         self.assertIsNone(summary["accounts"][1]["pct_5h"])
         self.assertEqual(summary["accounts"][1]["pct_7d"], 91.2)
         self.assertTrue(summary["accounts"][1]["blocked"])
+
+    def test_malformed_config_does_not_kill_snapshot_with_system_exit(self):
+        bad_cfg = Path(self._tmpdir.name) / "bad.yaml"
+        bad_cfg.write_text("roles: [1, 2]\n", encoding="utf-8")
+        old_cfg = os.environ.get("THEBEES_CONFIG")
+        os.environ["THEBEES_CONFIG"] = str(bad_cfg)
+        office_state._HEADROOM_CACHE["data"] = None
+        office_state._HEADROOM_CACHE["at"] = 0.0
+        try:
+            self._seed_room("gamma")
+            rt = office_server.OfficeRuntime(redis_client=self.r, demo=False, include_headroom=True)
+            snap = rt.snapshot()
+            self.assertEqual(snap["totals"]["rooms"], 1)
+            self.assertFalse(snap["headroom"]["ok"])
+        finally:
+            if old_cfg is None:
+                os.environ.pop("THEBEES_CONFIG", None)
+            else:
+                os.environ["THEBEES_CONFIG"] = old_cfg
+            office_state._HEADROOM_CACHE["data"] = None
 
     def test_cli_office_parser_and_worker_refusal(self):
         parser = cli.build_parser()

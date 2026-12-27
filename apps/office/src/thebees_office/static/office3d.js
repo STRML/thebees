@@ -234,11 +234,6 @@ export class OfficeScene {
       if (e.code === "KeyF") {
         this.audio.unlock();
         this.throwHands();
-      } else if (e.code === "KeyE") {
-        this.audio.unlock();
-        if (this.activeTarget) {
-          this.callbacks.onInteract?.(this.activeTarget);
-        }
       } else if (e.code >= "Digit1" && e.code <= "Digit9") {
         const idx = Number(e.code.slice(5)) - 1;
         this.teleportToBay(idx);
@@ -373,8 +368,12 @@ export class OfficeScene {
     const rooms = snap.rooms || [];
     const archived = snap.archived_rooms || [];
     const sig = JSON.stringify({
-      rooms: rooms.map((r) => ({ room: r.room, ultra: r.ultra, members: (r.members || []).map((m) => m.agent) })),
-      archived: archived.map((a) => a.archive_id || a.room),
+      rooms: rooms.map((r) => ({
+        room: r.room,
+        ultra: r.ultra,
+        members: (r.members || []).map((m) => m.agent).sort(),
+      })).sort((a, b) => a.room.localeCompare(b.room)),
+      archived: archived.map((a) => a.archive_id || a.room).sort(),
     });
 
     if (sig !== this.layoutSig) {
@@ -423,6 +422,13 @@ export class OfficeScene {
               const bCol = att.kind === "blocked" ? "#ef4444" : att.kind === "changes_needed" ? "#f97316" : "#38bdf8";
               desk.attentionBeamMat.color.set(bCol);
               desk.attentionBeamMat.emissive.set(bCol);
+              if (desk._attLabel !== att.label && desk.attentionBeam.children[2]) {
+                desk._attLabel = att.label;
+                const spr = desk.attentionBeam.children[2];
+                spr.material.map?.dispose();
+                spr.material.map = createSignTexture(`! ${att.label}`, { bg: bCol, fg: "#ffffff", width: 256, height: 64 });
+                spr.material.needsUpdate = true;
+              }
             }
           }
           const attTag = att ? ` · ! ${att.label}` : "";
@@ -982,7 +988,6 @@ export class OfficeScene {
     beacon.visible = member.state === "blocked";
     group.add(beacon);
 
-    // Spatial Attention Beam rising above cubicle when worker is blocked, CHANGES_NEEDED, or asking a question
     const att = member.attention;
     const initAttCol = att?.kind === "blocked" ? "#ef4444" : att?.kind === "changes_needed" ? "#f97316" : "#38bdf8";
     const attentionBeamMat = new THREE.MeshStandardMaterial({
@@ -998,7 +1003,13 @@ export class OfficeScene {
     pillar.position.set(-0.08, 2.35, 0.12);
     const diamond = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), attentionBeamMat);
     diamond.position.set(-0.08, 2.25, 0.12);
-    attentionBeam.add(pillar, diamond);
+    const attTagTex = createSignTexture(att ? `! ${att.label}` : "! ALERT", {
+      bg: initAttCol, fg: "#ffffff", width: 256, height: 64,
+    });
+    const attTag = new THREE.Sprite(new THREE.SpriteMaterial({ map: attTagTex, transparent: true }));
+    attTag.scale.set(0.68, 0.17, 1);
+    attTag.position.set(-0.08, 2.62, 0.12);
+    attentionBeam.add(pillar, diamond, attTag);
     attentionBeam.visible = Boolean(att);
     group.add(attentionBeam);
 

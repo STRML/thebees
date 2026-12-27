@@ -26,7 +26,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_POST_BYTES = 65536
 DEFAULT_PORT = 8766
 SSE_INTERVAL_SECONDS = 1.2
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 
 def _safe_redis_label(url: str) -> str:
@@ -103,7 +103,7 @@ class OfficeRuntime:
             snap["redis_available"] = True
             self._redis_error = None
             return snap
-        except Exception as exc:  # noqa: BLE001
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
             self._redis_error = str(exc)
             return {
                 "mode": "live",
@@ -195,7 +195,7 @@ class OfficeRequestHandler(BaseHTTPRequestHandler):
 
     def _allowed_hosts(self) -> set[str]:
         port = self.server.server_address[1]
-        return {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        return {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     def _reject_foreign_host_or_origin(self, *, check_origin: bool = False) -> bool:
         allowed = self._allowed_hosts()
@@ -386,8 +386,12 @@ def run_office(args) -> int:
         return refused
     host = (getattr(args, "host", "127.0.0.1") or "127.0.0.1").strip()
     if host.lower() not in LOOPBACK_HOSTS:
-        print(f"thebees office: refusing non-loopback bind host {host!r}; use 127.0.0.1, localhost, or ::1", file=sys.stderr)
+        print(f"thebees office: refusing non-loopback bind host {host!r}; use 127.0.0.1 or localhost", file=sys.stderr)
         return 2
+    try:
+        store.key_prefix()
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
     port = int(getattr(args, "port", DEFAULT_PORT))
     if not (0 <= port <= 65535):
         print(f"thebees office: invalid port {port}; must be 0..65535", file=sys.stderr)
