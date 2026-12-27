@@ -1,445 +1,681 @@
-// Stylized Severance-style articulated 3D office humans with boss-glance tracking,
-// slacking->panic-typing transitions, thebees personality gear, and throw-hands reactions.
+// Sculpted Severance-style articulated 3D office humans with shared geometry/material pools,
+// merged static sub-trees, global instanced chairs/banker-boxes, blinking layered eyes,
+// breathing motion, distance-tiered animation LOD, and zero per-frame allocations.
 
 import * as THREE from "./vendor/three.module.min.js";
+import { mergeColoredGeometries } from "./pbr.js";
 
-function mat(color, roughness = 0.72, metalness = 0.06, extra = {}) {
-  return new THREE.MeshStandardMaterial({ color, roughness, metalness, ...extra });
+// Reusable scratch objects (zero GC churn per frame!)
+const _tmpLocal = new THREE.Vector3();
+const _tmpMat = new THREE.Matrix4();
+const _tmpPos = new THREE.Vector3();
+const _tmpQuat = new THREE.Quaternion();
+const _tmpEuler = new THREE.Euler(0, 0, 0, "YXZ");
+const _tmpScale = new THREE.Vector3(1, 1, 1);
+const _zeroScale = new THREE.Vector3(0, 0, 0);
+
+// Module-level shared geometry & material caches (allocated once per session!)
+const _MAT_CACHE = new Map();
+let _SHARED_GEO = null;
+
+function getMat(color, roughness = 0.72, metalness = 0.06, emissive = null, emissiveIntensity = 0) {
+  const key = `${color}|${roughness}|${metalness}|${emissive || ""}|${emissiveIntensity}`;
+  let m = _MAT_CACHE.get(key);
+  if (!m) {
+    const opts = { color, roughness, metalness, envMapIntensity: 0.9 };
+    if (emissive) {
+      opts.emissive = emissive;
+      opts.emissiveIntensity = emissiveIntensity;
+    }
+    m = new THREE.MeshStandardMaterial(opts);
+    m.userData.shared = true;
+    _MAT_CACHE.set(key, m);
+  }
+  return m;
+}
+
+function getVertexMat(roughness = 0.74, metalness = 0.06, envMapIntensity = 0.85) {
+  const key = `vcol|${roughness}|${metalness}|${envMapIntensity}`;
+  let m = _MAT_CACHE.get(key);
+  if (!m) {
+    m = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness,
+      metalness,
+      envMapIntensity,
+    });
+    m.userData.shared = true;
+    _MAT_CACHE.set(key, m);
+  }
+  return m;
+}
+
+function getEmissiveVertexMat(intensity = 1.15) {
+  const key = `vcol-em|${intensity}`;
+  let m = _MAT_CACHE.get(key);
+  if (!m) {
+    m = new THREE.MeshBasicMaterial({ vertexColors: true });
+    m.userData.shared = true;
+    _MAT_CACHE.set(key, m);
+  }
+  return m;
+}
+
+function mat4(x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1) {
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz, "YXZ"));
+  m.compose(new THREE.Vector3(x, y, z), q, new THREE.Vector3(sx, sy, sz));
+  return m;
+}
+
+/**
+ * Shared sculpted primitives built ONCE at module load.
+ * Never disposed by per-floor _clearWorld() — marked with userData.shared = true.
+ */
+export function getSharedCharacterAssets() {
+  if (_SHARED_GEO) return _SHARED_GEO;
+
+  // 1. Ergonomic 5-star chair base + dual-wheel casters + chrome hydraulic stem (for 1 global InstancedMesh!)
+  const baseParts = [];
+  const legGeo = new THREE.BoxGeometry(0.036, 0.026, 0.29);
+  const wheelGeo = new THREE.CylinderGeometry(0.024, 0.024, 0.028, 10);
+  const hubGeo = new THREE.CylinderGeometry(0.052, 0.058, 0.06, 12);
+  const stemGeo = new THREE.CylinderGeometry(0.024, 0.030, 0.37, 12);
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2;
+    baseParts.push({
+      geometry: legGeo,
+      matrix: mat4(Math.sin(a) * 0.145, 0.056, Math.cos(a) * 0.145, -0.06, a, 0),
+      color: "#1b222e",
+    });
+    baseParts.push({
+      geometry: wheelGeo,
+      matrix: mat4(Math.sin(a) * 0.275, 0.024, Math.cos(a) * 0.275, 0, a, Math.PI / 2),
+      color: "#111620",
+    });
+  }
+  baseParts.push({ geometry: hubGeo, matrix: mat4(0, 0.072, 0), color: "#1c2432" });
+  baseParts.push({ geometry: stemGeo, matrix: mat4(0, 0.255, 0), color: "#9fb0c6" });
+  const chairBaseGeo = mergeColoredGeometries(baseParts);
+  [legGeo, wheelGeo, hubGeo, stemGeo].forEach((g) => g.dispose());
+
+  // 2. Contoured ergonomic swivel top (beveled seat cushion + curved lumbar backrest + swept armrests)
+  const swivelParts = [];
+  const seatCoreGeo = new THREE.BoxGeometry(0.46, 0.065, 0.44);
+  const seatFrontRollGeo = new THREE.CylinderGeometry(0.033, 0.033, 0.46, 10);
+  const seatPanGeo = new THREE.BoxGeometry(0.44, 0.025, 0.42);
+  const spineGeo = new THREE.BoxGeometry(0.062, 0.44, 0.036);
+  const lumbarGeo = new THREE.BoxGeometry(0.44, 0.50, 0.048);
+  const bolsterGeo = new THREE.CapsuleGeometry(0.028, 0.44, 4, 8);
+  const armPostGeo = new THREE.BoxGeometry(0.032, 0.22, 0.038);
+  const armPadGeo = new THREE.CapsuleGeometry(0.022, 0.24, 4, 8);
+
+  swivelParts.push({ geometry: seatPanGeo, matrix: mat4(0, 0.422, 0.01), color: "#141a24" });
+  swivelParts.push({ geometry: seatCoreGeo, matrix: mat4(0, 0.462, 0.01), color: "#27354c" });
+  swivelParts.push({ geometry: seatFrontRollGeo, matrix: mat4(0, 0.462, -0.21, 0, 0, Math.PI / 2), color: "#2d3c56" });
+  swivelParts.push({ geometry: spineGeo, matrix: mat4(0, 0.65, 0.235, 0.08, 0, 0), color: "#171e2b" });
+  swivelParts.push({ geometry: lumbarGeo, matrix: mat4(0, 0.85, 0.215, 0.06, 0, 0), color: "#253349" });
+  swivelParts.push({ geometry: bolsterGeo, matrix: mat4(-0.215, 0.85, 0.20, 0.06, 0, 0), color: "#2c3b54" });
+  swivelParts.push({ geometry: bolsterGeo, matrix: mat4(0.215, 0.85, 0.20, 0.06, 0, 0), color: "#2c3b54" });
+  for (const side of [-1, 1]) {
+    swivelParts.push({ geometry: armPostGeo, matrix: mat4(side * 0.25, 0.57, 0.02), color: "#19202d" });
+    swivelParts.push({ geometry: armPadGeo, matrix: mat4(side * 0.25, 0.69, -0.02, Math.PI / 2, 0, 0), color: "#1f2837" });
+  }
+  const chairSwivelGeo = mergeColoredGeometries(swivelParts);
+  [seatCoreGeo, seatFrontRollGeo, seatPanGeo, spineGeo, lumbarGeo, bolsterGeo, armPostGeo, armPadGeo].forEach((g) => g.dispose());
+
+  // 3. Banker box (for retired/gone desks — 1 global InstancedMesh!)
+  const boxA = new THREE.BoxGeometry(0.38, 0.25, 0.30);
+  const boxLid = new THREE.BoxGeometry(0.40, 0.048, 0.32);
+  const boxSlot = new THREE.BoxGeometry(0.10, 0.028, 0.305);
+  const bankerBoxGeo = mergeColoredGeometries([
+    { geometry: boxA, matrix: mat4(0, 0.125, 0), color: "#d4be98" },
+    { geometry: boxLid, matrix: mat4(0, 0.255, 0), color: "#c2a87e" },
+    { geometry: boxSlot, matrix: mat4(0, 0.16, 0), color: "#6e5a3e" },
+  ]);
+  [boxA, boxLid, boxSlot].forEach((g) => g.dispose());
+
+  // 3.5. Shared seated lower body (pelvis + belt + buckle + thighs + shins + sculpted dress shoes -> 1 global InstancedMesh!)
+  const pelvisGeo = new THREE.BoxGeometry(0.34, 0.13, 0.25);
+  const beltGeo = new THREE.BoxGeometry(0.352, 0.032, 0.262);
+  const buckleGeo = new THREE.BoxGeometry(0.048, 0.036, 0.016);
+  const thighGeo = new THREE.CapsuleGeometry(0.068, 0.23, 5, 10);
+  const shinGeo = new THREE.CapsuleGeometry(0.054, 0.29, 5, 10);
+  const shoeRearGeo = new THREE.BoxGeometry(0.092, 0.054, 0.12);
+  const shoeToeGeo = new THREE.SphereGeometry(0.046, 10, 8);
+  const soleGeo = new THREE.BoxGeometry(0.098, 0.016, 0.185);
+  const pants = "#222a38";
+  const shoe = "#141821";
+  const lowerEntries = [
+    { geometry: pelvisGeo, matrix: mat4(0, 0.535, 0.02), color: pants },
+    { geometry: beltGeo, matrix: mat4(0, 0.60, 0.02), color: "#1a1412" },
+    { geometry: buckleGeo, matrix: mat4(0, 0.60, -0.112), color: "#cbd5e1" },
+  ];
+  for (const side of [-1, 1]) {
+    lowerEntries.push({ geometry: thighGeo, matrix: mat4(side * 0.104, 0.53, -0.17, Math.PI / 2, 0, 0), color: pants });
+    lowerEntries.push({ geometry: shinGeo, matrix: mat4(side * 0.104, 0.28, -0.32), color: pants });
+    lowerEntries.push({ geometry: shoeRearGeo, matrix: mat4(side * 0.104, 0.072, -0.33), color: shoe });
+    lowerEntries.push({ geometry: shoeToeGeo, matrix: mat4(side * 0.104, 0.066, -0.405, 0, 0, 0, 1.0, 0.62, 1.25), color: shoe });
+    lowerEntries.push({ geometry: soleGeo, matrix: mat4(side * 0.104, 0.044, -0.362), color: "#0b0e14" });
+  }
+  const lowerBodyGeo = mergeColoredGeometries(lowerEntries);
+  [pelvisGeo, beltGeo, buckleGeo, thighGeo, shinGeo, shoeRearGeo, shoeToeGeo, soleGeo].forEach((g) => g.dispose());
+
+  // 4. Sculpted layered eye (sclera + iris + pupil + crisp corneal catchlight = 1 draw call!)
+  const sclera = new THREE.SphereGeometry(0.021, 12, 10);
+  const iris = new THREE.CylinderGeometry(0.0115, 0.0115, 0.004, 12);
+  const pupil = new THREE.CylinderGeometry(0.0068, 0.0068, 0.004, 10);
+  const catchlight = new THREE.SphereGeometry(0.0032, 6, 6);
+  const lid = new THREE.SphereGeometry(0.0225, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.38);
+  const eyeGeo = mergeColoredGeometries([
+    { geometry: sclera, matrix: mat4(0, 0, 0, 0, 0, 0, 1.0, 0.88, 0.58), color: "#f8fafc" },
+    { geometry: iris, matrix: mat4(0, 0, -0.0115, Math.PI / 2, 0, 0), color: "#3b5978" },
+    { geometry: pupil, matrix: mat4(0, 0, -0.013, Math.PI / 2, 0, 0), color: "#0c111b" },
+    { geometry: catchlight, matrix: mat4(0.0045, 0.0045, -0.015), color: "#ffffff" },
+    { geometry: lid, matrix: mat4(0, 0.002, -0.001, -0.18, 0, 0, 1.02, 0.92, 0.65), color: "#2b2020" },
+  ]);
+  [sclera, iris, pupil, catchlight, lid].forEach((g) => g.dispose());
+
+  // 5. Shared sculpted brow, mouth, upper arm, forearm+cuff+mitten hand, phone
+  const browGeo = new THREE.CapsuleGeometry(0.0055, 0.032, 3, 6);
+  browGeo.rotateZ(Math.PI / 2);
+
+  const mouthGeo = new THREE.CapsuleGeometry(0.0055, 0.032, 3, 6);
+  mouthGeo.rotateZ(Math.PI / 2);
+
+  const upperArmGeo = new THREE.CapsuleGeometry(0.047, 0.19, 6, 10);
+  upperArmGeo.translate(0, -0.115, 0);
+
+  const lowerArmSleeveGeo = new THREE.CapsuleGeometry(0.041, 0.16, 6, 10);
+  const cuffGeo = new THREE.CylinderGeometry(0.043, 0.042, 0.032, 10);
+  const palmGeo = new THREE.SphereGeometry(0.038, 10, 8);
+  const thumbGeo = new THREE.CapsuleGeometry(0.012, 0.022, 3, 6);
+
+  const phoneGeo = new THREE.BoxGeometry(0.056, 0.098, 0.009);
+
+  // Reusable sculpted lathe profile for torso (sloped shoulders, tapered waist!)
+  const torsoPts = [
+    new THREE.Vector2(0.0, 0.0),
+    new THREE.Vector2(0.145, 0.02),
+    new THREE.Vector2(0.155, 0.12),
+    new THREE.Vector2(0.175, 0.30),
+    new THREE.Vector2(0.182, 0.40),
+    new THREE.Vector2(0.135, 0.455),
+    new THREE.Vector2(0.072, 0.475),
+    new THREE.Vector2(0.0, 0.48),
+  ];
+  const torsoLathe = new THREE.LatheGeometry(torsoPts, 16);
+
+  // Sculpted head profile (slight jaw taper + rounded cranium!)
+  const headPts = [
+    new THREE.Vector2(0.0, -0.135),
+    new THREE.Vector2(0.068, -0.122),
+    new THREE.Vector2(0.105, -0.075),
+    new THREE.Vector2(0.124, -0.01),
+    new THREE.Vector2(0.132, 0.045),
+    new THREE.Vector2(0.118, 0.105),
+    new THREE.Vector2(0.075, 0.136),
+    new THREE.Vector2(0.0, 0.145),
+  ];
+  const headLathe = new THREE.LatheGeometry(headPts, 18);
+
+  const shared = {
+    chairBaseGeo,
+    chairSwivelGeo,
+    bankerBoxGeo,
+    lowerBodyGeo,
+    eyeGeo,
+    browGeo,
+    mouthGeo,
+    upperArmGeo,
+    lowerArmSleeveGeo,
+    cuffGeo,
+    palmGeo,
+    thumbGeo,
+    phoneGeo,
+    torsoLathe,
+    headLathe,
+    chairMat: getVertexMat(0.68, 0.18, 0.95),
+    bankerMat: getVertexMat(0.88, 0.02, 0.4),
+    bodyMat: getVertexMat(0.76, 0.05, 0.72),
+    eyeMat: getVertexMat(0.18, 0.08, 1.3),
+    emissiveMat: getEmissiveVertexMat(1.15),
+    mouthMat: getMat("#7a3c3c", 0.65, 0.02),
+    phoneMat: getMat("#0f172a", 0.18, 0.45, "#38bdf8", 0.65),
+  };
+  for (const g of [chairBaseGeo, chairSwivelGeo, bankerBoxGeo, lowerBodyGeo, eyeGeo, browGeo, mouthGeo, upperArmGeo, phoneGeo]) {
+    g.userData.shared = true;
+  }
+  _SHARED_GEO = shared;
+  return shared;
+}
+
+/**
+ * Helper: build a merged forearm+cuff+mitten geometry for a given shirt & skin color.
+ */
+function buildForearmMerged(assets, side, shirtCol, skinCol, cuffCol) {
+  return mergeColoredGeometries([
+    { geometry: assets.lowerArmSleeveGeo, matrix: mat4(0, -0.092, 0), color: shirtCol },
+    { geometry: assets.cuffGeo, matrix: mat4(0, -0.175, 0), color: cuffCol },
+    { geometry: assets.palmGeo, matrix: mat4(0, -0.215, -0.005, 0, 0, 0, 0.88, 1.15, 0.72), color: skinCol },
+    { geometry: assets.thumbGeo, matrix: mat4(-side * 0.03, -0.205, -0.02, 0.35, 0, side * 0.5), color: skinCol },
+  ]);
+}
+
+function darkenHex(hex, factor = 0.82) {
+  const c = new THREE.Color(hex);
+  c.multiplyScalar(factor);
+  return `#${c.getHexString()}`;
 }
 
 export class OfficeWorkerRig {
-  constructor(member) {
+  /**
+   * @param {object} member
+   * @param {object|null} chairHook Optional `{ swivelMesh, bankerMesh, index, deskX, deskZ, rotY }` for global instancing.
+   */
+  constructor(member, chairHook = null) {
     this.member = member;
+    this.chairHook = chairHook;
+    this.assets = getSharedCharacterAssets();
     this.root = new THREE.Group();
     this.chairPivot = new THREE.Group();
     this.root.add(this.chairPivot);
 
     this.spinVel = 0;
     this.spinAngle = 0;
+    this._lastChairAngle = 999;
+    this._lastEmpty = null;
     this.recoil = 0;
     this.panicTimer = 0;
     this.shockTimer = 0;
     this.bossNear = false;
+    this._blinkTimer = 1.5 + ((member.appearance?.seed || 1) % 7) * 0.45;
+    this._blinkDur = 0;
 
-    this._buildChair();
+    // Fallback per-rig chair/box ONLY if constructed standalone without global instancing
+    if (!chairHook) {
+      const baseMesh = new THREE.Mesh(this.assets.chairBaseGeo, this.assets.chairMat);
+      this.root.add(baseMesh);
+      const swivelMesh = new THREE.Mesh(this.assets.chairSwivelGeo, this.assets.chairMat);
+      swivelMesh.castShadow = true;
+      this.chairPivot.add(swivelMesh);
+      this.bankerBox = new THREE.Mesh(this.assets.bankerBoxGeo, this.assets.bankerMat);
+      this.bankerBox.position.set(-0.22, 0.76, -0.68);
+      this.bankerBox.visible = false;
+      this.root.add(this.bankerBox);
+    } else {
+      this.bankerBox = null;
+    }
+
     this._buildHuman(member.appearance || {});
-    this._buildBankerBox();
     this.applyMemberState(member);
   }
 
-  _buildChair() {
-    const darkPlastic = mat("#1d2430", 0.55, 0.2);
-    const chrome = mat("#94a3b8", 0.25, 0.85);
-    const seatFabric = mat("#263246", 0.9, 0.02);
-
-    // 5-star caster base
-    const base = new THREE.Group();
-    for (let i = 0; i < 5; i++) {
-      const a = (i / 5) * Math.PI * 2;
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.03, 0.30), darkPlastic);
-      leg.position.set(Math.sin(a) * 0.14, 0.055, Math.cos(a) * 0.14);
-      leg.rotation.y = a;
-      base.add(leg);
-      const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.02, 8), darkPlastic);
-      wheel.rotation.z = Math.PI / 2;
-      wheel.position.set(Math.sin(a) * 0.27, 0.025, Math.cos(a) * 0.27);
-      base.add(wheel);
-    }
-    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.032, 0.38, 10), chrome);
-    stem.position.y = 0.25;
-    base.add(stem);
-    this.root.add(base);
-
-    // Seat + backrest on chairPivot (so the whole chair spins when slapped!)
-    const cushion = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.07, 0.46), seatFabric);
-    cushion.position.set(0, 0.46, 0);
-    cushion.castShadow = true;
-    this.chairPivot.add(cushion);
-
-    const backPost = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.45, 0.04), darkPlastic);
-    backPost.position.set(0, 0.66, 0.22);
-    this.chairPivot.add(backPost);
-
-    const backrest = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.52, 0.055), seatFabric);
-    backrest.position.set(0, 0.84, 0.21);
-    backrest.castShadow = true;
-    this.chairPivot.add(backrest);
-
-    // Armrests
-    for (const side of [-1, 1]) {
-      const armPost = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.22, 0.04), darkPlastic);
-      armPost.position.set(side * 0.25, 0.58, 0.02);
-      this.chairPivot.add(armPost);
-      const armPad = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.03, 0.28), darkPlastic);
-      armPad.position.set(side * 0.25, 0.69, -0.02);
-      this.chairPivot.add(armPad);
-    }
-  }
-
   _buildHuman(app) {
-    const skinMat = mat(app.skin || "#d9a57e", 0.68, 0.02);
-    const shirtMat = mat(app.shirt || "#e5edf7", 0.82, 0.02);
-    const tieMat = mat(app.tie || "#1e3a5f", 0.6, 0.05);
-    const pantsMat = mat("#232b38", 0.88, 0.02);
-    const shoeMat = mat("#151922", 0.5, 0.15);
-    const hairMat = mat(app.hair || "#2a201b", 0.85, 0.04);
+    const skin = app.skin || "#d9a57e";
+    const shirt = app.shirt || "#e5edf7";
+    const tie = app.tie || "#1e3a5f";
+    const hair = app.hair || "#2a201b";
+    const accent = app.accent || "#38bdf8";
+    const pants = "#222a38";
+    const shoe = "#141821";
+    const belt = "#1a1412";
+    const cuffCol = darkenHex(shirt, 0.94);
 
     this.bodyGroup = new THREE.Group();
     this.chairPivot.add(this.bodyGroup);
 
-    // Seated pelvis & legs (facing -Z toward monitor)
-    const pelvis = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.14, 0.26), pantsMat);
-    pelvis.position.set(0, 0.54, 0.02);
-    this.bodyGroup.add(pelvis);
-
-    for (const side of [-1, 1]) {
-      const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.24, 6, 10), pantsMat);
-      thigh.rotation.x = Math.PI / 2;
-      thigh.position.set(side * 0.105, 0.53, -0.17);
-      this.bodyGroup.add(thigh);
-
-      const shin = new THREE.Mesh(new THREE.CapsuleGeometry(0.056, 0.30, 6, 10), pantsMat);
-      shin.position.set(side * 0.105, 0.28, -0.32);
-      this.bodyGroup.add(shin);
-
-      const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.06, 0.19), shoeMat);
-      shoe.position.set(side * 0.105, 0.07, -0.36);
-      this.bodyGroup.add(shoe);
+    // 1. LOWER BODY: instanced globally via chairHook.lowerMesh (fallback mesh only if standalone)
+    if (!this.chairHook?.lowerMesh) {
+      const lowerMesh = new THREE.Mesh(this.assets.lowerBodyGeo, this.assets.bodyMat);
+      lowerMesh.matrixAutoUpdate = false;
+      lowerMesh.updateMatrix();
+      this.bodyGroup.add(lowerMesh);
     }
 
-    // Upper torso pivot (leans forward when typing, leans back when slacking)
+    // 2. MERGED UPPER TORSO (contoured lathe torso + V-collar + knotted tapered tie + lanyard + ID badge + model vest/scarf = 1 draw call!)
     this.torsoPivot = new THREE.Group();
     this.torsoPivot.position.set(0, 0.60, 0.02);
     this.bodyGroup.add(this.torsoPivot);
 
-    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.165, 0.26, 8, 14), shirtMat);
-    torso.scale.set(1.12, 1.0, 0.72);
-    torso.position.set(0, 0.24, 0);
-    torso.castShadow = true;
-    this.torsoPivot.add(torso);
+    const torsoEntries = [];
+    const torsoEmissive = [];
+    const collarRingGeo = new THREE.CylinderGeometry(0.082, 0.102, 0.056, 12);
+    const lapelGeo = new THREE.BoxGeometry(0.048, 0.072, 0.014);
+    const tieKnotGeo = new THREE.BoxGeometry(0.036, 0.034, 0.022);
+    const tieBladeGeo = new THREE.ConeGeometry(0.030, 0.25, 4);
+    const lanyardGeo = new THREE.TorusGeometry(0.115, 0.0055, 5, 14, Math.PI * 1.15);
+    const badgeGeo = new THREE.BoxGeometry(0.056, 0.076, 0.008);
+    const badgeStripeGeo = new THREE.BoxGeometry(0.056, 0.018, 0.010);
 
-    // Collar + Severance tie & ID lanyard
-    const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.105, 0.06, 12), shirtMat);
-    collar.position.set(0, 0.45, 0);
-    this.torsoPivot.add(collar);
+    torsoEntries.push({ geometry: this.assets.torsoLathe, matrix: mat4(0, 0.0, 0, 0, 0, 0, 1.08, 1.0, 0.72), color: shirt });
+    torsoEntries.push({ geometry: collarRingGeo, matrix: mat4(0, 0.455, -0.005), color: cuffCol });
+    torsoEntries.push({ geometry: lapelGeo, matrix: mat4(-0.042, 0.435, -0.105, 0.2, 0.15, -0.35), color: "#f8fafc" });
+    torsoEntries.push({ geometry: lapelGeo, matrix: mat4(0.042, 0.435, -0.105, 0.2, -0.15, 0.35), color: "#f8fafc" });
+    torsoEntries.push({ geometry: tieKnotGeo, matrix: mat4(0, 0.42, -0.125), color: darkenHex(tie, 0.85) });
+    torsoEntries.push({ geometry: tieBladeGeo, matrix: mat4(0, 0.285, -0.130, 0, Math.PI / 4, Math.PI, 0.9, 1.0, 0.28), color: tie });
+    torsoEntries.push({ geometry: lanyardGeo, matrix: mat4(0.04, 0.38, -0.115, 0.25, 0.15, Math.PI), color: accent });
+    torsoEntries.push({ geometry: badgeGeo, matrix: mat4(0.092, 0.235, -0.132), color: "#f8fafc" });
+    torsoEntries.push({ geometry: badgeStripeGeo, matrix: mat4(0.092, 0.264, -0.134), color: accent });
 
-    const tie = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.26, 0.015), tieMat);
-    tie.position.set(0, 0.28, -0.125);
-    this.torsoPivot.add(tie);
+    if (app.accessory === "scarf") {
+      const scarfGeo = new THREE.TorusGeometry(0.096, 0.028, 8, 16);
+      torsoEntries.push({ geometry: scarfGeo, matrix: mat4(0, 0.445, -0.01, Math.PI / 2, 0, 0), color: accent });
+      scarfGeo.dispose();
+    }
 
-    const badge = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.075, 0.008), mat("#f8fafc", 0.4, 0.1));
-    badge.position.set(0.09, 0.24, -0.128);
-    this.torsoPivot.add(badge);
-    const badgeStripe = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.018, 0.01), mat(app.accent || "#38bdf8", 0.3, 0.1));
-    badgeStripe.position.set(0.09, 0.268, -0.129);
-    this.torsoPivot.add(badgeStripe);
+    const family = app.model_family || "other";
+    if (family === "claude") {
+      // Warm terracotta cardigan lapels + golden Claude starburst pin
+      const cardGeo = new THREE.BoxGeometry(0.062, 0.36, 0.022);
+      torsoEntries.push({ geometry: cardGeo, matrix: mat4(-0.105, 0.23, -0.115, 0, 0.2, 0), color: "#b45309" });
+      torsoEntries.push({ geometry: cardGeo, matrix: mat4(0.105, 0.23, -0.115, 0, -0.2, 0), color: "#b45309" });
+      cardGeo.dispose();
+      const pinGeo = new THREE.OctahedronGeometry(0.024, 0);
+      torsoEmissive.push({ geometry: pinGeo, matrix: mat4(-0.088, 0.32, -0.138), color: "#fbbf24" });
+      pinGeo.dispose();
+    } else if (family === "codex") {
+      const vestGeo = new THREE.BoxGeometry(0.09, 0.36, 0.024);
+      torsoEntries.push({ geometry: vestGeo, matrix: mat4(-0.096, 0.24, -0.116), color: "#0f766e" });
+      torsoEntries.push({ geometry: vestGeo, matrix: mat4(0.096, 0.24, -0.116), color: "#0f766e" });
+      vestGeo.dispose();
+      const hexGeo = new THREE.CylinderGeometry(0.023, 0.023, 0.012, 6);
+      torsoEmissive.push({ geometry: hexGeo, matrix: mat4(-0.092, 0.325, -0.136, Math.PI / 2, 0, 0), color: "#34d399" });
+      hexGeo.dispose();
+    } else if (family === "gemini") {
+      const gemLapel = new THREE.BoxGeometry(0.058, 0.34, 0.020);
+      torsoEntries.push({ geometry: gemLapel, matrix: mat4(-0.102, 0.24, -0.114), color: "#1d4ed8" });
+      torsoEntries.push({ geometry: gemLapel, matrix: mat4(0.102, 0.24, -0.114), color: "#1d4ed8" });
+      gemLapel.dispose();
+      const gemPinGeo = new THREE.OctahedronGeometry(0.028, 0);
+      torsoEmissive.push({ geometry: gemPinGeo, matrix: mat4(-0.088, 0.32, -0.138, 0, 0, 0, 1.0, 1.38, 0.45), color: "#93c5fd" });
+      gemPinGeo.dispose();
+    }
 
-    // Neck + Head pivot (smoothly tracks player!)
+    const torsoGeo = mergeColoredGeometries(torsoEntries);
+    [collarRingGeo, lapelGeo, tieKnotGeo, tieBladeGeo, lanyardGeo, badgeGeo, badgeStripeGeo].forEach((g) => g.dispose());
+    const torsoMesh = new THREE.Mesh(torsoGeo, this.assets.bodyMat);
+    torsoMesh.castShadow = true;
+    torsoMesh.matrixAutoUpdate = false;
+    torsoMesh.updateMatrix();
+    this.torsoPivot.add(torsoMesh);
+
+    if (torsoEmissive.length) {
+      const emMesh = new THREE.Mesh(mergeColoredGeometries(torsoEmissive), this.assets.emissiveMat);
+      emMesh.matrixAutoUpdate = false;
+      emMesh.updateMatrix();
+      this.torsoPivot.add(emMesh);
+    }
+
+    // 3. NECK + MERGED HEAD ASSEMBLY (sculpted lathe skull + neck + ears + nose + hair + accessories + model headgear = 1 draw call!)
     this.neckPivot = new THREE.Group();
     this.neckPivot.position.set(0, 0.48, -0.01);
     this.torsoPivot.add(this.neckPivot);
-
-    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.064, 0.08, 10), skinMat);
-    neck.position.set(0, 0.04, 0);
-    this.neckPivot.add(neck);
 
     this.headGroup = new THREE.Group();
     this.headGroup.position.set(0, 0.17, 0);
     this.neckPivot.add(this.headGroup);
 
-    const skull = new THREE.Mesh(new THREE.SphereGeometry(0.132, 18, 16), skinMat);
-    skull.scale.set(0.92, 1.06, 0.96);
-    skull.castShadow = true;
-    this.headGroup.add(skull);
+    const headEntries = [];
+    const headEmissive = [];
+    const neckGeo = new THREE.CylinderGeometry(0.052, 0.062, 0.09, 12);
+    const earGeo = new THREE.SphereGeometry(0.026, 8, 8);
+    const noseGeo = new THREE.CapsuleGeometry(0.011, 0.024, 4, 8);
+    const skinShadow = darkenHex(skin, 0.90);
 
-    // Ears
+    headEntries.push({ geometry: neckGeo, matrix: mat4(0, -0.13, 0), color: skinShadow });
+    headEntries.push({ geometry: this.assets.headLathe, matrix: mat4(0, 0, 0, 0, 0, 0, 0.94, 1.02, 0.96), color: skin });
     for (const side of [-1, 1]) {
-      const ear = new THREE.Mesh(new THREE.SphereGeometry(0.028, 8, 8), skinMat);
-      ear.position.set(side * 0.12, -0.005, 0.01);
-      this.headGroup.add(ear);
+      headEntries.push({ geometry: earGeo, matrix: mat4(side * 0.122, -0.008, 0.012, 0, 0, 0, 0.65, 1.15, 0.85), color: skinShadow });
+    }
+    headEntries.push({ geometry: noseGeo, matrix: mat4(0, -0.014, -0.126, 0.35, 0, 0), color: skinShadow });
+
+    const wearsHat = app.accessory === "beanie" || app.accessory === "chef";
+    this._appendHairEntries(headEntries, app.hair_style || "short", hair, wearsHat);
+    this._appendAccessoryEntries(headEntries, headEmissive, app.accessory || "", accent);
+    this._appendModelHeadGear(headEntries, headEmissive, family, app.accessory || "");
+
+    const headGeo = mergeColoredGeometries(headEntries);
+    [neckGeo, earGeo, noseGeo].forEach((g) => g.dispose());
+    const headMesh = new THREE.Mesh(headGeo, this.assets.bodyMat);
+    headMesh.castShadow = true;
+    headMesh.matrixAutoUpdate = false;
+    headMesh.updateMatrix();
+    this.headGroup.add(headMesh);
+
+    if (headEmissive.length) {
+      const hEm = new THREE.Mesh(mergeColoredGeometries(headEmissive), this.assets.emissiveMat);
+      hEm.matrixAutoUpdate = false;
+      hEm.updateMatrix();
+      this.headGroup.add(hEm);
     }
 
-    // Subtle nose
-    const nose = new THREE.Mesh(new THREE.ConeGeometry(0.016, 0.036, 8), skinMat);
-    nose.rotation.x = -Math.PI / 2;
-    nose.position.set(0, -0.01, -0.132);
-    this.headGroup.add(nose);
-
-    // Expressive Eyes (sclera + pupils + brows)
-    const scleraMat = mat("#f8fafc", 0.25, 0.0);
-    const pupilMat = mat("#111827", 0.2, 0.1);
+    // 4. ANIMATED FACE GROUP (LOD-culled beyond 14m — saves 5 draw calls on distant workers!)
+    this.faceGroup = new THREE.Group();
+    this.headGroup.add(this.faceGroup);
+    const browMat = getMat(hair, 0.82, 0.04);
     this.eyeSockets = [];
     this.brows = [];
     for (const side of [-1, 1]) {
-      const eye = new THREE.Group();
-      eye.position.set(side * 0.044, 0.02, -0.114);
-      const white = new THREE.Mesh(new THREE.SphereGeometry(0.02, 10, 10), scleraMat);
-      white.scale.set(1.0, 0.85, 0.6);
-      eye.add(white);
-      const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.011, 8, 8), pupilMat);
-      pupil.position.set(0, 0, -0.011);
-      eye.add(pupil);
-      this.headGroup.add(eye);
+      const eye = new THREE.Mesh(this.assets.eyeGeo, this.assets.eyeMat);
+      eye.position.set(side * 0.043, 0.018, -0.114);
+      this.faceGroup.add(eye);
       this.eyeSockets.push(eye);
 
-      const brow = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.011, 0.012), hairMat);
-      brow.position.set(side * 0.044, 0.052, -0.118);
-      this.headGroup.add(brow);
+      const brow = new THREE.Mesh(this.assets.browGeo, browMat);
+      brow.position.set(side * 0.043, 0.050, -0.118);
+      this.faceGroup.add(brow);
       this.brows.push(brow);
     }
+    this.mouth = new THREE.Mesh(this.assets.mouthGeo, this.assets.mouthMat);
+    this.mouth.position.set(0, -0.056, -0.114);
+    this.faceGroup.add(this.mouth);
 
-    // Mouth (flat normally, opens into "O" when shocked/slapped)
-    this.mouth = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.012, 0.012), mat("#6b3232", 0.7, 0));
-    this.mouth.position.set(0, -0.055, -0.116);
-    this.headGroup.add(this.mouth);
-
-    // Hair styles (tuck bangs cleanly under hats)
-    const wearsHat = app.accessory === "beanie" || app.accessory === "chef";
-    this._buildHair(app.hair_style || "short", hairMat, wearsHat);
-
-    // Personality accessory + distinct model-family uniform gear
-    this._buildAccessory(app.accessory || "", app.accent || "#ffd866");
-    this._buildModelGear(app.model_family || "other", app.accessory || "");
-
-    // Articulated Arms
-    this.leftArm = this._buildArm(-1, shirtMat, skinMat);
-    this.rightArm = this._buildArm(1, shirtMat, skinMat);
+    // 5. ARTICULATED ARMS (4 draw calls total for both arms using pooled upperArmGeo + merged forearm/cuff/mitten!)
+    const shirtMat = getMat(shirt, 0.78, 0.04);
+    this.leftArm = this._buildArm(-1, shirtMat, shirt, skin, cuffCol);
+    this.rightArm = this._buildArm(1, shirtMat, shirt, skin, cuffCol);
     this.torsoPivot.add(this.leftArm.shoulder);
     this.torsoPivot.add(this.rightArm.shoulder);
 
-    // Slacking phone prop attached to right hand (shown only while waiting & unspotted)
-    this.phoneProp = new THREE.Mesh(
-      new THREE.BoxGeometry(0.055, 0.095, 0.01),
-      mat("#0f172a", 0.2, 0.4, { emissive: "#38bdf8", emissiveIntensity: 0.55 }),
-    );
+    // Shared slacking phone prop
+    this.phoneProp = new THREE.Mesh(this.assets.phoneGeo, this.assets.phoneMat);
     this.phoneProp.position.set(0, -0.22, -0.03);
     this.phoneProp.rotation.x = -0.7;
     this.phoneProp.visible = false;
     this.rightArm.forearm.add(this.phoneProp);
   }
 
-  _buildHair(style, hairMat, wearsHat = false) {
-    const cap = new THREE.Mesh(new THREE.SphereGeometry(0.136, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.46), hairMat);
-    cap.scale.set(0.95, 1.04, 0.99);
-    cap.position.set(0, 0.028, 0.012);
-    this.headGroup.add(cap);
+  _appendHairEntries(entries, style, hairCol, wearsHat) {
+    const hairHi = darkenHex(hairCol, 1.12);
+    const capGeo = new THREE.SphereGeometry(0.136, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.50);
+    entries.push({ geometry: capGeo, matrix: mat4(0, 0.026, 0.014, -0.08, 0, 0, 0.96, 1.03, 1.0), color: hairCol });
+    capGeo.dispose();
+
+    // Sculpted sideburns for natural hairline framing
+    const burnGeo = new THREE.CapsuleGeometry(0.014, 0.05, 3, 6);
+    for (const side of [-1, 1]) {
+      entries.push({ geometry: burnGeo, matrix: mat4(side * 0.114, 0.02, -0.02), color: hairCol });
+    }
+    burnGeo.dispose();
 
     if (style === "curly") {
-      for (let i = 0; i < 8; i++) {
-        const a = (i / 8) * Math.PI * 2;
-        const puff = new THREE.Mesh(new THREE.SphereGeometry(0.048, 8, 8), hairMat);
-        puff.position.set(Math.sin(a) * 0.098, 0.095 + (i % 2) * 0.02, Math.cos(a) * 0.088);
-        this.headGroup.add(puff);
+      const puffGeo = new THREE.SphereGeometry(0.046, 8, 8);
+      for (let i = 0; i < 9; i++) {
+        const a = (i / 9) * Math.PI * 2;
+        entries.push({
+          geometry: puffGeo,
+          matrix: mat4(Math.sin(a) * 0.095, 0.095 + (i % 2) * 0.022, Math.cos(a) * 0.088),
+          color: i % 2 === 0 ? hairCol : hairHi,
+        });
       }
+      puffGeo.dispose();
     } else if (style === "bob") {
+      const lockGeo = new THREE.CapsuleGeometry(0.032, 0.14, 5, 8);
       for (const side of [-1, 1]) {
-        const sideLock = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.16, 0.13), hairMat);
-        sideLock.position.set(side * 0.118, -0.02, 0.028);
-        this.headGroup.add(sideLock);
+        entries.push({ geometry: lockGeo, matrix: mat4(side * 0.115, -0.01, 0.028, 0, 0, side * 0.08, 0.8, 1.0, 1.5), color: hairCol });
       }
-      const back = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.17, 0.06), hairMat);
-      back.position.set(0, -0.02, 0.11);
-      this.headGroup.add(back);
+      const backGeo = new THREE.CapsuleGeometry(0.068, 0.12, 5, 10);
+      entries.push({ geometry: backGeo, matrix: mat4(0, -0.015, 0.098, 0, 0, 0, 1.65, 1.0, 0.72), color: hairCol });
+      lockGeo.dispose();
+      backGeo.dispose();
     } else if (style === "bun") {
-      const bun = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 10), hairMat);
-      bun.position.set(0, 0.11, 0.11);
-      this.headGroup.add(bun);
+      const bunGeo = new THREE.SphereGeometry(0.056, 10, 10);
+      const bandGeo = new THREE.TorusGeometry(0.042, 0.008, 6, 12);
+      entries.push({ geometry: bunGeo, matrix: mat4(0, 0.112, 0.112), color: hairCol });
+      entries.push({ geometry: bandGeo, matrix: mat4(0, 0.096, 0.088, 0.65, 0, 0), color: "#334155" });
+      bunGeo.dispose();
+      bandGeo.dispose();
     } else if (style === "parted" && !wearsHat) {
-      const swoop = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.038, 0.08), hairMat);
-      swoop.position.set(0.025, 0.118, -0.052);
-      swoop.rotation.z = -0.16;
-      this.headGroup.add(swoop);
+      const swoopGeo = new THREE.CapsuleGeometry(0.026, 0.12, 4, 8);
+      entries.push({ geometry: swoopGeo, matrix: mat4(0.024, 0.116, -0.055, 0, 0.12, Math.PI / 2 - 0.18, 1.0, 1.0, 1.3), color: hairHi });
+      swoopGeo.dispose();
     }
   }
 
-  _buildAccessory(kind, accentHex) {
+  _appendAccessoryEntries(entries, emissives, kind, accentHex) {
     if (!kind) return;
-    const accentMat = mat(accentHex, 0.5, 0.15);
     if (kind === "specs") {
-      const frameMat = mat("#1e293b", 0.3, 0.6);
+      const ringGeo = new THREE.TorusGeometry(0.028, 0.0042, 6, 16);
+      const bridgeGeo = new THREE.BoxGeometry(0.032, 0.0045, 0.0045);
+      const armGeo = new THREE.BoxGeometry(0.004, 0.004, 0.12);
       for (const side of [-1, 1]) {
-        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.028, 0.0045, 8, 16), frameMat);
-        ring.position.set(side * 0.044, 0.02, -0.132);
-        this.headGroup.add(ring);
+        entries.push({ geometry: ringGeo, matrix: mat4(side * 0.043, 0.018, -0.132), color: "#1e293b" });
+        entries.push({ geometry: armGeo, matrix: mat4(side * 0.098, 0.022, -0.068, 0, side * 0.22, 0), color: "#1e293b" });
       }
-      const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.005, 0.005), frameMat);
-      bridge.position.set(0, 0.024, -0.132);
-      this.headGroup.add(bridge);
+      entries.push({ geometry: bridgeGeo, matrix: mat4(0, 0.022, -0.132), color: "#1e293b" });
+      [ringGeo, bridgeGeo, armGeo].forEach((g) => g.dispose());
     } else if (kind === "beanie") {
-      const dome = new THREE.Mesh(new THREE.SphereGeometry(0.148, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.46), accentMat);
-      dome.position.set(0, 0.05, 0.008);
-      this.headGroup.add(dome);
-      const cuff = new THREE.Mesh(new THREE.TorusGeometry(0.136, 0.018, 8, 20), accentMat);
-      cuff.rotation.x = Math.PI / 2;
-      cuff.position.set(0, 0.072, 0.008);
-      this.headGroup.add(cuff);
-      const pom = new THREE.Mesh(new THREE.SphereGeometry(0.034, 8, 8), mat("#f8fafc", 0.9, 0));
-      pom.position.set(0, 0.20, 0.01);
-      this.headGroup.add(pom);
+      const domeGeo = new THREE.SphereGeometry(0.146, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.48);
+      const cuffGeo = new THREE.TorusGeometry(0.135, 0.019, 8, 20);
+      const pomGeo = new THREE.SphereGeometry(0.034, 8, 8);
+      entries.push({ geometry: domeGeo, matrix: mat4(0, 0.05, 0.008), color: accentHex });
+      entries.push({ geometry: cuffGeo, matrix: mat4(0, 0.072, 0.008, Math.PI / 2, 0, 0), color: darkenHex(accentHex, 0.84) });
+      entries.push({ geometry: pomGeo, matrix: mat4(0, 0.20, 0.01), color: "#f8fafc" });
+      [domeGeo, cuffGeo, pomGeo].forEach((g) => g.dispose());
     } else if (kind === "crown") {
-      const gold = mat("#facc15", 0.25, 0.85, { emissive: "#ca8a04", emissiveIntensity: 0.28 });
-      const band = new THREE.Mesh(new THREE.CylinderGeometry(0.092, 0.085, 0.045, 12), gold);
-      band.position.set(0, 0.165, 0);
-      this.headGroup.add(band);
+      const bandGeo = new THREE.CylinderGeometry(0.092, 0.084, 0.044, 12);
+      const tipGeo = new THREE.ConeGeometry(0.019, 0.048, 5);
+      entries.push({ geometry: bandGeo, matrix: mat4(0, 0.165, 0), color: "#facc15" });
       for (let i = 0; i < 5; i++) {
         const a = (i / 5) * Math.PI * 2;
-        const tip = new THREE.Mesh(new THREE.ConeGeometry(0.02, 0.05, 5), gold);
-        tip.position.set(Math.sin(a) * 0.075, 0.205, Math.cos(a) * 0.075);
-        this.headGroup.add(tip);
+        entries.push({ geometry: tipGeo, matrix: mat4(Math.sin(a) * 0.075, 0.205, Math.cos(a) * 0.075), color: "#fde047" });
       }
+      [bandGeo, tipGeo].forEach((g) => g.dispose());
     } else if (kind === "chef") {
-      const white = mat("#ffffff", 0.7, 0.02, { emissive: "#fef3c7", emissiveIntensity: 0.12 });
-      const band = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.105, 0.07, 14), white);
-      band.position.set(0, 0.17, 0);
-      this.headGroup.add(band);
+      const bandGeo = new THREE.CylinderGeometry(0.105, 0.105, 0.07, 14);
+      const puffGeo = new THREE.SphereGeometry(0.068, 10, 10);
+      entries.push({ geometry: bandGeo, matrix: mat4(0, 0.17, 0), color: "#ffffff" });
       for (let i = 0; i < 4; i++) {
         const a = (i / 4) * Math.PI * 2;
-        const puff = new THREE.Mesh(new THREE.SphereGeometry(0.068, 10, 10), white);
-        puff.position.set(Math.sin(a) * 0.05, 0.23, Math.cos(a) * 0.05);
-        this.headGroup.add(puff);
+        entries.push({ geometry: puffGeo, matrix: mat4(Math.sin(a) * 0.05, 0.23, Math.cos(a) * 0.05), color: "#fefce8" });
       }
+      [bandGeo, puffGeo].forEach((g) => g.dispose());
     } else if (kind === "halo") {
-      const halo = new THREE.Mesh(
-        new THREE.TorusGeometry(0.11, 0.01, 8, 24),
-        mat("#fde047", 0.2, 0.5, { emissive: "#facc15", emissiveIntensity: 0.75 }),
-      );
-      halo.rotation.x = Math.PI / 2;
-      halo.position.set(0, 0.22, 0);
-      this.headGroup.add(halo);
-    } else if (kind === "scarf") {
-      const scarf = new THREE.Mesh(new THREE.TorusGeometry(0.095, 0.028, 8, 16), accentMat);
-      scarf.rotation.x = Math.PI / 2;
-      scarf.position.set(0, 0.44, -0.01);
-      this.torsoPivot.add(scarf);
+      const haloGeo = new THREE.TorusGeometry(0.11, 0.010, 8, 22);
+      emissives.push({ geometry: haloGeo, matrix: mat4(0, 0.225, 0, Math.PI / 2, 0, 0), color: "#fde047" });
+      haloGeo.dispose();
     } else if (kind === "bow") {
-      const bow = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.036, 0.025), accentMat);
-      bow.position.set(0.09, 0.13, -0.05);
-      bow.rotation.z = -0.35;
-      this.headGroup.add(bow);
+      const wingGeo = new THREE.ConeGeometry(0.022, 0.05, 4);
+      entries.push({ geometry: wingGeo, matrix: mat4(0.075, 0.13, -0.05, 0, 0, Math.PI / 2 - 0.35), color: accentHex });
+      entries.push({ geometry: wingGeo, matrix: mat4(0.108, 0.12, -0.05, 0, 0, -Math.PI / 2 - 0.35), color: accentHex });
+      wingGeo.dispose();
     }
   }
 
-  _buildModelGear(family, existingAccessory) {
-    if (family === "claude") {
-      // Warm terracotta cardigan lapel + golden Claude starburst pin + round specs
-      const gold = mat("#fbbf24", 0.25, 0.7, { emissive: "#f59e0b", emissiveIntensity: 0.45 });
-      const pin = new THREE.Mesh(new THREE.OctahedronGeometry(0.022, 0), gold);
-      pin.position.set(-0.085, 0.31, -0.13);
-      this.torsoPivot.add(pin);
-      if (existingAccessory !== "specs") {
-        const wire = mat("#b45309", 0.3, 0.75);
-        for (const side of [-1, 1]) {
-          const ring = new THREE.Mesh(new THREE.TorusGeometry(0.027, 0.004, 8, 16), wire);
-          ring.position.set(side * 0.044, 0.02, -0.132);
-          this.headGroup.add(ring);
-        }
-        const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.004, 0.004), wire);
-        bridge.position.set(0, 0.024, -0.132);
-        this.headGroup.add(bridge);
+  _appendModelHeadGear(entries, emissives, family, existingAccessory) {
+    if (family === "claude" && existingAccessory !== "specs") {
+      const ringGeo = new THREE.TorusGeometry(0.027, 0.0038, 6, 16);
+      const bridgeGeo = new THREE.BoxGeometry(0.032, 0.004, 0.004);
+      for (const side of [-1, 1]) {
+        entries.push({ geometry: ringGeo, matrix: mat4(side * 0.043, 0.018, -0.132), color: "#d97706" });
       }
+      entries.push({ geometry: bridgeGeo, matrix: mat4(0, 0.022, -0.132), color: "#d97706" });
+      [ringGeo, bridgeGeo].forEach((g) => g.dispose());
     } else if (family === "codex") {
-      // Emerald tech vest trim + green hexagonal emblem + sleek comms headset
-      const vestMat = mat("#0f766e", 0.65, 0.12);
-      for (const side of [-1, 1]) {
-        const panel = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.34, 0.02), vestMat);
-        panel.position.set(side * 0.095, 0.25, -0.116);
-        this.torsoPivot.add(panel);
-      }
-      const hex = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.022, 0.022, 0.01, 6),
-        mat("#34d399", 0.3, 0.4, { emissive: "#10b981", emissiveIntensity: 0.55 }),
-      );
-      hex.rotation.x = Math.PI / 2;
-      hex.position.set(-0.09, 0.32, -0.132);
-      this.torsoPivot.add(hex);
-      const ear = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.018, 10), mat("#0f172a", 0.3, 0.5));
-      ear.rotation.z = Math.PI / 2;
-      ear.position.set(0.136, 0.0, 0.0);
-      this.headGroup.add(ear);
-      const mic = new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.01, 0.11), mat("#10b981", 0.3, 0.5));
-      mic.position.set(0.11, -0.045, -0.075);
-      mic.rotation.y = 0.45;
-      this.headGroup.add(mic);
+      const earGeo = new THREE.CylinderGeometry(0.028, 0.028, 0.018, 10);
+      const micGeo = new THREE.CapsuleGeometry(0.005, 0.095, 3, 6);
+      entries.push({ geometry: earGeo, matrix: mat4(0.136, 0, 0, 0, 0, Math.PI / 2), color: "#0f172a" });
+      entries.push({ geometry: micGeo, matrix: mat4(0.108, -0.044, -0.072, Math.PI / 2, 0.45, 0), color: "#10b981" });
+      [earGeo, micGeo].forEach((g) => g.dispose());
     } else if (family === "gemini") {
-      // Cosmic indigo lapels + glowing 4-point Gemini star chest pin & shoulder emblem
-      const starMat = mat("#93c5fd", 0.2, 0.6, { emissive: "#60a5fa", emissiveIntensity: 0.95 });
-      const gemPin = new THREE.Mesh(new THREE.OctahedronGeometry(0.028, 0), starMat);
-      gemPin.scale.set(1.0, 1.35, 0.45);
-      gemPin.position.set(-0.085, 0.31, -0.132);
-      this.torsoPivot.add(gemPin);
-      const twinStar = new THREE.Mesh(
-        new THREE.OctahedronGeometry(0.022, 0),
-        mat("#c4b5fd", 0.2, 0.5, { emissive: "#a78bfa", emissiveIntensity: 0.85 }),
-      );
-      twinStar.position.set(0.15, 0.15, -0.04);
-      this.headGroup.add(twinStar);
+      const starGeo = new THREE.OctahedronGeometry(0.022, 0);
+      emissives.push({ geometry: starGeo, matrix: mat4(0.15, 0.15, -0.04, 0, 0, 0, 1.0, 1.35, 0.6), color: "#c4b5fd" });
+      starGeo.dispose();
     } else if (family === "deepseek") {
-      // Local Studio over-ear headphones with glowing cyan rings
-      const band = new THREE.Mesh(
-        new THREE.TorusGeometry(0.142, 0.016, 8, 22, Math.PI),
-        mat("#0f172a", 0.4, 0.4),
-      );
-      band.position.set(0, 0.02, 0.005);
-      this.headGroup.add(band);
-      const cupMat = mat("#1e293b", 0.35, 0.45);
-      const ringMat = mat("#38bdf8", 0.2, 0.5, { emissive: "#0ea5e9", emissiveIntensity: 0.9 });
+      const bandGeo = new THREE.TorusGeometry(0.144, 0.015, 8, 22, Math.PI);
+      const cupGeo = new THREE.CylinderGeometry(0.046, 0.044, 0.034, 14);
+      const padGeo = new THREE.TorusGeometry(0.036, 0.010, 6, 14);
+      const ringGeo = new THREE.TorusGeometry(0.036, 0.0055, 6, 16);
+      entries.push({ geometry: bandGeo, matrix: mat4(0, 0.02, 0.005), color: "#0f172a" });
       for (const side of [-1, 1]) {
-        const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.046, 0.032, 12), cupMat);
-        cup.rotation.z = Math.PI / 2;
-        cup.position.set(side * 0.142, 0.0, 0.005);
-        this.headGroup.add(cup);
-        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.036, 0.006, 6, 16), ringMat);
-        ring.rotation.y = Math.PI / 2;
-        ring.position.set(side * 0.159, 0.0, 0.005);
-        this.headGroup.add(ring);
+        entries.push({ geometry: cupGeo, matrix: mat4(side * 0.144, 0, 0.005, 0, 0, Math.PI / 2), color: "#1e293b" });
+        entries.push({ geometry: padGeo, matrix: mat4(side * 0.128, 0, 0.005, 0, Math.PI / 2, 0), color: "#0b111c" });
+        emissives.push({ geometry: ringGeo, matrix: mat4(side * 0.161, 0, 0.005, 0, Math.PI / 2, 0), color: "#38bdf8" });
       }
+      [bandGeo, cupGeo, padGeo, ringGeo].forEach((g) => g.dispose());
     }
   }
 
-  _buildArm(side, shirtMat, skinMat) {
+  _buildArm(side, shirtMat, shirtCol, skinCol, cuffCol) {
     const shoulder = new THREE.Group();
-    shoulder.position.set(side * 0.22, 0.40, -0.01);
+    shoulder.position.set(side * 0.215, 0.40, -0.01);
 
-    const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.048, 0.20, 6, 10), shirtMat);
-    upper.position.set(0, -0.12, 0);
+    const upper = new THREE.Mesh(this.assets.upperArmGeo, shirtMat);
+    upper.matrixAutoUpdate = false;
+    upper.updateMatrix();
     shoulder.add(upper);
 
     const forearm = new THREE.Group();
-    forearm.position.set(0, -0.23, 0);
+    forearm.position.set(0, -0.225, 0);
     shoulder.add(forearm);
 
-    const lower = new THREE.Mesh(new THREE.CapsuleGeometry(0.042, 0.18, 6, 10), shirtMat);
-    lower.position.set(0, -0.10, 0);
-    forearm.add(lower);
+    const forearmGeo = buildForearmMerged(this.assets, side, shirtCol, skinCol, cuffCol);
+    const lowerMesh = new THREE.Mesh(forearmGeo, this.assets.bodyMat);
+    lowerMesh.matrixAutoUpdate = false;
+    lowerMesh.updateMatrix();
+    forearm.add(lowerMesh);
 
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 10), skinMat);
-    hand.position.set(0, -0.22, 0);
-    forearm.add(hand);
-
-    return { shoulder, forearm, hand };
+    return { shoulder, forearm };
   }
 
-  _buildBankerBox() {
-    // Placed on the desk (relative to chair) when worker is retired/gone
-    this.bankerBox = new THREE.Group();
-    const cardboard = mat("#d6c29f", 0.9, 0.0);
-    const lidMat = mat("#c5ae86", 0.88, 0.0);
-    const box = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.26, 0.30), cardboard);
-    box.position.set(0, 0.13, 0);
-    this.bankerBox.add(box);
-    const lid = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.05, 0.32), lidMat);
-    lid.position.set(0, 0.26, 0);
-    this.bankerBox.add(lid);
-    this.bankerBox.position.set(-0.22, 0.76, -0.68);
-    this.bankerBox.visible = false;
-    this.root.add(this.bankerBox);
+  _syncInstancedChair(angle, empty) {
+    if (!this.chairHook) return;
+    const angleChanged = Math.abs(angle - this._lastChairAngle) > 0.0008;
+    const emptyChanged = empty !== this._lastEmpty;
+    if (angleChanged || emptyChanged) {
+      this._lastChairAngle = angle;
+      _tmpPos.set(this.chairHook.worldX, 0, this.chairHook.worldZ);
+      _tmpEuler.set(0, this.chairHook.rotY + angle, 0, "YXZ");
+      _tmpQuat.setFromEuler(_tmpEuler);
+      if (angleChanged) {
+        _tmpMat.compose(_tmpPos, _tmpQuat, _tmpScale);
+        this.chairHook.swivelMesh.setMatrixAt(this.chairHook.index, _tmpMat);
+        this.chairHook.swivelDirty();
+      }
+      if (this.chairHook.lowerMesh) {
+        _tmpMat.compose(_tmpPos, _tmpQuat, empty ? _zeroScale : _tmpScale);
+        this.chairHook.lowerMesh.setMatrixAt(this.chairHook.index, _tmpMat);
+        this.chairHook.lowerDirty();
+      }
+    }
+    if (emptyChanged) {
+      this._lastEmpty = empty;
+      _tmpPos.set(this.chairHook.boxWorldX, 0.76, this.chairHook.boxWorldZ);
+      _tmpEuler.set(0, this.chairHook.rotY, 0, "YXZ");
+      _tmpQuat.setFromEuler(_tmpEuler);
+      _tmpMat.compose(_tmpPos, _tmpQuat, empty ? _tmpScale : _zeroScale);
+      this.chairHook.bankerMesh.setMatrixAt(this.chairHook.index, _tmpMat);
+      this.chairHook.bankerDirty();
+    }
   }
 
   applyMemberState(member) {
     this.member = member;
     const empty = member.state === "retired" || member.state === "gone";
     this.bodyGroup.visible = !empty;
-    this.bankerBox.visible = empty;
+    if (this.bankerBox) this.bankerBox.visible = empty;
+    this._syncInstancedChair(this.spinAngle, empty);
   }
 
   triggerSlap(impulse = 1.0) {
@@ -449,7 +685,7 @@ export class OfficeWorkerRig {
     this.panicTimer = 6.5;
   }
 
-  update(dt, time, playerWorldPos) {
+  update(dt, time, playerWorldPos, distSq = 0) {
     const empty = this.member.state === "retired" || this.member.state === "gone";
 
     // Chair spin damping (works even on empty chair!)
@@ -457,14 +693,27 @@ export class OfficeWorkerRig {
       this.spinAngle += this.spinVel * dt;
       this.spinVel *= Math.exp(-3.4 * dt);
     } else if (Math.abs(this.spinAngle) > 0.005) {
-      // Gently self-center swivel chair back toward monitor
       this.spinAngle = THREE.MathUtils.lerp(this.spinAngle, 0, Math.min(1, dt * 2.2));
     }
-    this.chairPivot.rotation.y = this.spinAngle;
 
     if (empty) {
-      // Subtle eerie empty chair drift
-      this.chairPivot.rotation.y = this.spinAngle + Math.sin(time * 0.45) * 0.14;
+      const a = this.spinAngle + Math.sin(time * 0.45) * 0.14;
+      this.chairPivot.rotation.y = a;
+      this._syncInstancedChair(a, true);
+      return;
+    }
+
+    this.chairPivot.rotation.y = this.spinAngle;
+    this._syncInstancedChair(this.spinAngle, false);
+
+    // Distance-tiered animation & facial LOD (saves huge CPU + 5 draw calls/worker beyond 10m!)
+    const showFace = distSq < 100; // 10m^2
+    if (this.faceGroup.visible !== showFace) {
+      this.faceGroup.visible = showFace;
+    }
+
+    // Beyond 26m and not spinning/shocked, skip per-frame skeleton updates
+    if (distSq > 676 && this.shockTimer <= 0 && this.panicTimer <= 0 && Math.abs(this.spinVel) <= 0.01) {
       return;
     }
 
@@ -472,9 +721,13 @@ export class OfficeWorkerRig {
     this.shockTimer = Math.max(0, this.shockTimer - dt);
     this.panicTimer = Math.max(0, this.panicTimer - dt);
 
-    const localPlayer = this.root.worldToLocal(playerWorldPos.clone());
-    const dist = localPlayer.length();
-    const nearNow = dist < 3.1;
+    // Zero-alloc player distance check (only invert root matrix when within 4.5m!)
+    let nearNow = false;
+    if (distSq < 20.25) {
+      _tmpLocal.copy(playerWorldPos);
+      this.root.worldToLocal(_tmpLocal);
+      nearNow = _tmpLocal.lengthSq() < 9.61; // 3.1m^2
+    }
     if (nearNow && !this.bossNear && this.member.state === "waiting") {
       this.panicTimer = Math.max(this.panicTimer, 4.2);
     }
@@ -485,40 +738,37 @@ export class OfficeWorkerRig {
     const blocked = this.member.state === "blocked" && this.panicTimer <= 0;
     const slacking = this.member.state === "waiting" && this.panicTimer <= 0;
 
-    // 1. Torso posture (negative X leans forward toward -Z desk; positive X reclines back)
-    let targetTorsoX = -0.08;
+    // 1. Torso posture + subtle breathing life
+    const breath = Math.sin(time * 2.1 + phase) * 0.012;
+    let targetTorsoX = -0.08 + breath;
     if (blocked) {
-      targetTorsoX = -0.28; // slumped forward over desk
+      targetTorsoX = -0.28 + breath;
     } else if (slacking) {
-      targetTorsoX = 0.18; // leaning back chilling
+      targetTorsoX = 0.18 + breath;
     } else if (effectivelyWorking) {
       targetTorsoX = -0.14 - Math.sin(time * (this.panicTimer > 0 ? 18 : 7) + phase) * 0.025;
     }
     targetTorsoX += this.recoil * 0.75;
     this.torsoPivot.rotation.x = THREE.MathUtils.lerp(this.torsoPivot.rotation.x, targetTorsoX, Math.min(1, dt * 9));
 
-    // 2. Arms & Phone prop (positive X swings -Y arm FORWARD toward -Z keyboard!)
+    // 2. Arms & Phone prop
     this.phoneProp.visible = slacking;
     if (this.shockTimer > 0.7) {
-      // Hands up defensively in the air after getting slapped!
       this.leftArm.shoulder.rotation.set(2.35, 0, -0.45);
       this.leftArm.forearm.rotation.set(0.45, 0, 0);
       this.rightArm.shoulder.rotation.set(2.35, 0, 0.45);
       this.rightArm.forearm.rotation.set(0.45, 0, 0);
     } else if (blocked) {
-      // Elbows forward on desk, hands up by head in despair
       this.leftArm.shoulder.rotation.set(1.15, -0.22, -0.14);
       this.leftArm.forearm.rotation.set(1.55, 0, 0);
       this.rightArm.shoulder.rotation.set(1.15, 0.22, 0.14);
       this.rightArm.forearm.rotation.set(1.55, 0, 0);
     } else if (slacking) {
-      // Reclined: left arm resting on armrest, right hand holding glowing phone in front of chest
       this.leftArm.shoulder.rotation.set(0.28, 0, -0.08);
       this.leftArm.forearm.rotation.set(1.05, 0, 0);
       this.rightArm.shoulder.rotation.set(0.58, 0.25, 0.10);
       this.rightArm.forearm.rotation.set(1.38 + Math.sin(time * 2.2 + phase) * 0.05, 0, 0);
     } else {
-      // Active typing right on top of the keyboard & mouse!
       const spd = this.panicTimer > 0 ? 28 : 13;
       const amp = this.panicTimer > 0 ? 0.14 : 0.07;
       this.leftArm.shoulder.rotation.set(0.46 + Math.sin(time * spd + phase) * amp, -0.14, -0.06);
@@ -527,12 +777,13 @@ export class OfficeWorkerRig {
       this.rightArm.forearm.rotation.set(1.08 + Math.sin(time * spd + phase + 1.1) * amp, 0, 0);
     }
 
+    // 3. Head tracking (glances up smoothly at player when nearby!)
     let targetYaw = Math.sin(time * 0.9 + phase) * 0.08;
     let targetPitch = blocked ? 0.35 : slacking ? 0.14 : 0.05;
     if (nearNow && this.shockTimer <= 0.6) {
-      const dx = localPlayer.x;
-      const dy = localPlayer.y - 1.28;
-      const dz = localPlayer.z;
+      const dx = _tmpLocal.x;
+      const dy = _tmpLocal.y - 1.28;
+      const dz = _tmpLocal.z;
       const rawYaw = Math.atan2(-dx, -dz);
       targetYaw = THREE.MathUtils.clamp(rawYaw, -2.15, 2.15);
       const horiz = Math.max(0.4, Math.hypot(dx, dz));
@@ -541,19 +792,29 @@ export class OfficeWorkerRig {
     this.neckPivot.rotation.y = THREE.MathUtils.lerp(this.neckPivot.rotation.y, targetYaw, Math.min(1, dt * 8.5));
     this.neckPivot.rotation.x = THREE.MathUtils.lerp(this.neckPivot.rotation.x, targetPitch, Math.min(1, dt * 8.5));
 
-    // 4. Facial expressions (wide nervous eyes when watched or shocked, O-mouth on slap)
-    const eyeScale = this.shockTimer > 0 ? 1.45 : nearNow ? 1.22 : 1.0;
-    for (const eye of this.eyeSockets) {
-      eye.scale.setScalar(eyeScale);
-    }
-    this.brows[0].rotation.z = blocked ? 0.28 : this.shockTimer > 0 ? 0.32 : nearNow ? 0.14 : 0;
-    this.brows[1].rotation.z = blocked ? -0.28 : this.shockTimer > 0 ? -0.32 : nearNow ? -0.14 : 0;
-    if (this.shockTimer > 0) {
-      this.mouth.scale.set(0.75, 2.6, 1.0);
-    } else if (nearNow) {
-      this.mouth.scale.set(0.85, 0.85, 1.0);
-    } else {
-      this.mouth.scale.set(1.0, 1.0, 1.0);
+    // 4. Facial expressions + natural periodic eye blinking (only when face LOD visible)
+    if (showFace) {
+      this._blinkTimer -= dt;
+      if (this._blinkTimer <= 0) {
+        this._blinkDur = 0.11;
+        this._blinkTimer = 2.8 + Math.random() * 3.4;
+      }
+      if (this._blinkDur > 0) this._blinkDur = Math.max(0, this._blinkDur - dt);
+      const blinkScaleY = this._blinkDur > 0 ? 0.12 : 1.0;
+
+      const eyeScale = this.shockTimer > 0 ? 1.38 : nearNow ? 1.18 : 1.0;
+      for (let i = 0; i < 2; i++) {
+        this.eyeSockets[i].scale.set(eyeScale, eyeScale * blinkScaleY, eyeScale);
+      }
+      this.brows[0].rotation.z = blocked ? 0.28 : this.shockTimer > 0 ? 0.32 : nearNow ? 0.14 : 0;
+      this.brows[1].rotation.z = blocked ? -0.28 : this.shockTimer > 0 ? -0.32 : nearNow ? -0.14 : 0;
+      if (this.shockTimer > 0) {
+        this.mouth.scale.set(0.75, 2.5, 1.0);
+      } else if (nearNow) {
+        this.mouth.scale.set(0.85, 0.85, 1.0);
+      } else {
+        this.mouth.scale.set(1.0, 1.0, 1.0);
+      }
     }
   }
 }

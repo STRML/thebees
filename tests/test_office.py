@@ -717,6 +717,38 @@ class TestOfficeStateAndServer(unittest.TestCase):
         self.assertEqual(office_server.main(["--host", "0.0.0.0", "--demo", "--no-open"]), 2)
         self.assertEqual(office_server.main(["--port", "70000", "--demo", "--no-open"]), 2)
 
+    def test_office_webgl_perf_and_fidelity_ratchets(self):
+        static_dir = REPO_ROOT / "apps" / "office" / "src" / "thebees_office" / "static"
+        pbr_js = (static_dir / "pbr.js").read_text(encoding="utf-8")
+        office3d_js = (static_dir / "office3d.js").read_text(encoding="utf-8")
+        chars_js = (static_dir / "characters.js").read_text(encoding="utf-8")
+        monitors_js = (static_dir / "monitors.js").read_text(encoding="utf-8")
+
+        # 1. Never reintroduce transmission double-render pass on glass
+        self.assertNotIn("transmission:", pbr_js)
+        self.assertNotIn("transmission:", office3d_js)
+
+        # 2. Structural instancing, IBL, AgX tone mapping, sign atlas, and dirty-driven shadow updates
+        self.assertIn("PMREMGenerator", pbr_js)
+        self.assertIn("class InstancedBatchBuilder", pbr_js)
+        self.assertIn("class SignAtlas", pbr_js)
+        self.assertIn("AgXToneMapping", office3d_js)
+        self.assertIn("shadowMap.autoUpdate = false", office3d_js)
+        self.assertIn("flushDisplayQueue", office3d_js)
+        # Exactly 1 dynamic bay PointLight (never revert to 16+ per-bay/hallway PointLights)
+        self.assertEqual(office3d_js.count("new THREE.PointLight"), 1)
+
+        # 3. Characters merge static sub-trees, mark cached assets shared, and avoid per-frame clone()
+        self.assertIn("mergeColoredGeometries", chars_js)
+        self.assertIn("userData.shared = true", chars_js)
+        self.assertNotIn("playerWorldPos.clone()", chars_js)
+
+        # 4. Monitor & Kanban dirty-check completeness fixes remain intact
+        self.assertIn("tail.slice(-18)", monitors_js)
+        self.assertIn("m.failure_reason", monitors_js)
+        self.assertIn("m.verdict?.sha", monitors_js)
+        self.assertIn("generateMipmaps = false", monitors_js)
+
 
 if __name__ == "__main__":
     unittest.main()
