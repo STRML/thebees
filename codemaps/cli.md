@@ -1,6 +1,6 @@
 # CLI: thebees command
 
-> Generated: 2026-12-26 | Base commit: 5f54f5e | Token-lean codemap
+> Generated: 2026-12-28 | Base commit: d3f940e | Token-lean codemap
 
 Entry: `thebees = thebees.cli:main` (`pyproject.toml`), `python -m thebees` (`src/thebees/__main__.py`).
 

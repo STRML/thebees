@@ -1,6 +1,6 @@
 # Worker: Headless Member Runtime
 
-> Generated: 2026-12-26 | Base commit: 5f54f5e | Token-lean codemap
+> Generated: 2026-12-28 | Base commit: d3f940e | Token-lean codemap
 
 Sources: `src/thebees/worker.py`, `src/thebees/transcript.py`, `src/thebees/blocks.py`, `src/thebees/isolate.py`, `src/thebees/session_model.py`, `src/thebees/omp_providers.py`.
 

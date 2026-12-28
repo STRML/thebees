@@ -1,6 +1,6 @@
 # Architecture: thebees
 
-> Generated: 2026-12-26 | Base commit: 5f54f5e | Token-lean codemap
+> Generated: 2026-12-28 | Base commit: d3f940e | Token-lean codemap
 
 Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/thebees/cli.py::main`).
 
@@ -39,10 +39,10 @@ Redis Streams, verifier panels, and Textual UI (`Python >=3.10`; CLI entry `src/
 
 | File | Size | Read when... |
 |---|---|---|
-| `codemaps/cli.md` | 49 lines / 6.3 KB | CLI verbs, flags, worker scope, `init`, `selfupdate`, `climb`, `queens` |
+| `codemaps/cli.md` | 49 lines / 6.4 KB | CLI verbs, flags, worker scope, `init`, `selfupdate`, `climb`, `queens` |
 | `codemaps/store.md` | 39 lines / 5.0 KB | Redis keys, streams, cursors, verdicts, room lifecycle |
-| `codemaps/worker.md` | 45 lines / 4.8 KB | Worker loops, launcher, failover, transcripts, session sync |
-| `codemaps/routing.md` | 42 lines / 7.0 KB | Spawn, seats, headroom, vendors, lenses, panels |
+| `codemaps/worker.md` | 45 lines / 5.2 KB | Worker loops, launcher, failover, transcripts, session sync |
+| `codemaps/routing.md` | 42 lines / 7.5 KB | Spawn, seats, headroom, vendors, lenses, panels |
 | `codemaps/board.md` | 39 lines / 4.4 KB | TUI screens, picker, preview, hive |
 
 ## System Flow
