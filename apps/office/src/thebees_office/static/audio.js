@@ -31,14 +31,14 @@ export class OfficeAudio {
   toggleMute() {
     this.muted = !this.muted;
     if (this.hvacGain && this.ctx) {
-      this.hvacGain.gain.setTargetAtTime(this.muted ? 0 : 0.018, this.ctx.currentTime, 0.08);
+      this.hvacGain.gain.setTargetAtTime(this.muted ? 0 : 1, this.ctx.currentTime, 0.08);
     }
     if (this.muted) {
       if (this._cueTimer) {
         clearTimeout(this._cueTimer);
         this._cueTimer = null;
       }
-    } else if (this.ctx && this.ctx.state === "running") {
+    } else if (this.ctx) {
       this._scheduleAmbientCue();
     }
     return this.muted;
@@ -49,14 +49,14 @@ export class OfficeAudio {
     const ctx = this.ctx;
     const sr = ctx.sampleRate;
 
-    // Single master gain so toggleMute fades every continuous layer together.
+    // Single master gain so toggleMute fades every continuous layer and active cue together.
     const master = ctx.createGain();
-    master.gain.value = this.muted ? 0 : 0.018;
+    master.gain.value = this.muted ? 0 : 1;
     master.connect(ctx.destination);
     this.hvacGain = master;
 
     const bus = ctx.createGain();
-    bus.gain.value = 1;
+    bus.gain.value = 0.018;
     bus.connect(master);
 
     // Slow air drift LFO (~0.17Hz).
@@ -64,7 +64,7 @@ export class OfficeAudio {
     lfo.type = "sine";
     lfo.frequency.value = 0.17;
     const lfoDepth = ctx.createGain();
-    lfoDepth.gain.value = 0.14;
+    lfoDepth.gain.value = 0.018 * 0.14;
     lfo.connect(lfoDepth);
     lfoDepth.connect(bus.gain);
     lfo.start();
@@ -131,15 +131,18 @@ export class OfficeAudio {
     const delay = 18000 + Math.random() * 20000;
     this._cueTimer = setTimeout(() => {
       this._cueTimer = null;
-      if (this.muted || !this.ctx || this.ctx.state !== "running") return;
-      if (Math.random() < 0.5) this._playBallastSputter();
-      else this._playDuctCreak();
+      if (this.muted || !this.ctx) return;
+      if (this.ctx.state === "running") {
+        if (Math.random() < 0.5) this._playBallastSputter();
+        else this._playDuctCreak();
+      }
       this._scheduleAmbientCue();
     }, delay);
   }
 
   _playBallastSputter() {
     const ctx = this.ctx;
+    const dest = this.hvacGain || ctx.destination;
     const now = ctx.currentTime;
     const dur = 0.09;
     const buf = ctx.createBuffer(1, Math.max(1, Math.floor(ctx.sampleRate * dur)), ctx.sampleRate);
@@ -160,7 +163,7 @@ export class OfficeAudio {
     gain.gain.exponentialRampToValueAtTime(0.0004, now + dur);
     src.connect(filt);
     filt.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(dest);
     src.start(now);
 
     const buzz = ctx.createOscillator();
@@ -170,13 +173,14 @@ export class OfficeAudio {
     buzzGain.gain.setValueAtTime(0.006, now);
     buzzGain.gain.exponentialRampToValueAtTime(0.0003, now + dur);
     buzz.connect(buzzGain);
-    buzzGain.connect(ctx.destination);
+    buzzGain.connect(dest);
     buzz.start(now);
     buzz.stop(now + dur);
   }
 
   _playDuctCreak() {
     const ctx = this.ctx;
+    const dest = this.hvacGain || ctx.destination;
     const now = ctx.currentTime;
     const dur = 0.7;
     const creak = ctx.createOscillator();
@@ -194,7 +198,7 @@ export class OfficeAudio {
     gain.gain.exponentialRampToValueAtTime(0.0004, now + dur);
     creak.connect(filt);
     filt.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(dest);
     creak.start(now);
     creak.stop(now + dur);
 
@@ -206,7 +210,7 @@ export class OfficeAudio {
     thudGain.gain.setValueAtTime(0.01, now + 0.02);
     thudGain.gain.exponentialRampToValueAtTime(0.0003, now + 0.26);
     thud.connect(thudGain);
-    thudGain.connect(ctx.destination);
+    thudGain.connect(dest);
     thud.start(now + 0.02);
     thud.stop(now + 0.27);
   }
@@ -262,7 +266,6 @@ export class OfficeAudio {
       cd[i] = (Math.random() * 2 - 1) * Math.exp(-(i / cd.length) * 9);
     }
 
-    // First detent: crisp high-passed transient.
     const click = this.ctx.createBufferSource();
     click.buffer = clickBuf;
     const clickFilter = this.ctx.createBiquadFilter();
@@ -276,7 +279,6 @@ export class OfficeAudio {
     clickGain.connect(this.ctx.destination);
     click.start(now);
 
-    // Second detent: muted metal spring resonance.
     const second = this.ctx.createBufferSource();
     second.buffer = clickBuf;
     const secondFilter = this.ctx.createBiquadFilter();

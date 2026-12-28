@@ -38,6 +38,7 @@ thebees-office --demo
 | `N` | Glide directly to the next `BLOCKED` worker |
 | `Hold V` | Push-to-talk (or quick-type) directive to the worker in front of you |
 | `R` | Open Full Room Rundown (clickable workers + full stream + `@all` broadcast) |
+| `L` | Toggle flashlight |
 | `F` / `Left-Click` | Throw hands at nearby worker (arms `G` quick-nudge on idle workers) |
 | `1`–`9` / `0` | Jump straight to Bay 01–09 / Break Room |
 | `Tab` | Toggle overhead 2D floor minimap |

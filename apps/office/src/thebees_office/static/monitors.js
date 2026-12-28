@@ -37,33 +37,15 @@ export function applyCrtFinish(ctx, W, H, { scanAlpha = 0.11, vignetteAlpha = 0.
     ctx.fillRect(0, y, W, 1);
   }
 
-  if (typeof ctx.createRadialGradient === "function") {
-    const glass = ctx.createRadialGradient(
-      W / 2, H / 2, Math.min(W, H) * 0.36,
-      W / 2, H / 2, Math.hypot(W, H) * 0.52,
-    );
-    glass.addColorStop(0, "rgba(2, 6, 12, 0)");
-    glass.addColorStop(0.62, "rgba(2, 6, 12, 0)");
-    glass.addColorStop(1, `rgba(2, 6, 12, ${vignetteAlpha})`);
-    ctx.fillStyle = glass;
-    ctx.fillRect(0, 0, W, H);
-  } else {
-    const bandX = Math.min(W, H) * 0.16;
-    const bandY = Math.min(W, H) * 0.14;
-    const edges = [
-      [0, 0, 0, bandY, 0, 0, W, bandY],
-      [0, H, 0, H - bandY, 0, H - bandY, W, bandY],
-      [0, 0, bandX, 0, 0, 0, bandX, H],
-      [W, 0, W - bandX, 0, W - bandX, 0, bandX, H],
-    ];
-    for (const [x0, y0, x1, y1, rx, ry, rw, rh] of edges) {
-      const edge = ctx.createLinearGradient(x0, y0, x1, y1);
-      edge.addColorStop(0, `rgba(2, 6, 12, ${vignetteAlpha})`);
-      edge.addColorStop(1, "rgba(2, 6, 12, 0)");
-      ctx.fillStyle = edge;
-      ctx.fillRect(rx, ry, rw, rh);
-    }
-  }
+  const glass = ctx.createRadialGradient(
+    W / 2, H / 2, Math.min(W, H) * 0.36,
+    W / 2, H / 2, Math.hypot(W, H) * 0.52,
+  );
+  glass.addColorStop(0, "rgba(2, 6, 12, 0)");
+  glass.addColorStop(0.62, "rgba(2, 6, 12, 0)");
+  glass.addColorStop(1, `rgba(2, 6, 12, ${vignetteAlpha})`);
+  ctx.fillStyle = glass;
+  ctx.fillRect(0, 0, W, H);
 
   const sheen = ctx.createLinearGradient(0, 0, 0, H * 0.18);
   sheen.addColorStop(0, "rgba(205, 238, 246, 0.12)");
@@ -143,14 +125,14 @@ export function drawSign(ctx, x, y, width, height, text, {
     ctx.fillRect(x, by, width, 1);
   }
 
+  const accentW = accent ? Math.max(8, Math.round(width * 0.024)) : 0;
   if (accent) {
-    const aw = Math.max(8, Math.round(width * 0.024));
     ctx.fillStyle = accent;
-    ctx.fillRect(x, y, aw, height);
+    ctx.fillRect(x, y, accentW, height);
     ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
-    ctx.fillRect(x + aw - 1, y, 1, height);
+    ctx.fillRect(x + accentW - 1, y, 1, height);
     ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
-    ctx.fillRect(x + aw, y, 1, height);
+    ctx.fillRect(x + accentW, y, 1, height);
   }
 
   ctx.strokeStyle = "rgba(255,255,255,0.16)";
@@ -174,7 +156,6 @@ export function drawSign(ctx, x, y, width, height, text, {
 
   const rivetR = Math.max(2.5, height * 0.035);
   const rivetInset = Math.max(6, height * 0.07);
-  const accentW = accent ? Math.max(8, Math.round(width * 0.024)) : 0;
   const rivets = [
     [x + accentW + rivetInset, y + rivetInset],
     [x + width - rivetInset - rivetR * 2, y + rivetInset],

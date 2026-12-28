@@ -61,7 +61,7 @@ export function heightCanvasToNormalCanvas(heightCanvas, strength) {
 /**
  * Deterministic PRNG (Mulberry32) so procedural wood/carpet/fabric maps never shimmer across reloads.
  */
-function mulberry32(seed) {
+export function mulberry32(seed) {
   let a = seed >>> 0;
   return () => {
     a |= 0;
@@ -160,7 +160,7 @@ function buildCarpetMaps(maxAniso) {
   roughC.width = roughC.height = S;
   const roughCtx = roughC.getContext("2d");
 
-  // 2x2 quarter-turn architectural carpet tiles (Lumon/Armacham slate-petrol, muted industrial teal-navy)
+  // 2x2 quarter-turn modular carpet tiles (muted slate-petrol teal-navy)
   const tile = S / 2;
   const rand = mulberry32(1013);
   for (let ty = 0; ty < 2; ty++) {
@@ -234,26 +234,34 @@ function buildCarpetMaps(maxAniso) {
     }
   }
 
-  // Foot-traffic wear paths: burnished pile sheen and subtle matted albedo lightening
+  // Foot-traffic wear paths wrapped across tile borders so seams never clip
   const wearSpots = [
     [0.28 * S, 0.44 * S, 0.3 * S],
     [0.7 * S, 0.7 * S, 0.25 * S],
     [0.52 * S, 0.1 * S, 0.18 * S],
   ];
-  for (const [cx, cy, r] of wearSpots) {
-    const wearGrad = colCtx.createRadialGradient(cx, cy, 0, cx, cy, r);
-    wearGrad.addColorStop(0, "rgba(116,142,146,0.10)");
-    wearGrad.addColorStop(0.6, "rgba(112,138,144,0.045)");
-    wearGrad.addColorStop(1, "rgba(112,138,144,0)");
-    colCtx.fillStyle = wearGrad;
-    colCtx.fillRect(cx - r, cy - r, r * 2, r * 2);
+  for (const [cx0, cy0, r] of wearSpots) {
+    for (const ox of [-S, 0, S]) {
+      const cx = cx0 + ox;
+      if (cx + r < 0 || cx - r > S) continue;
+      for (const oy of [-S, 0, S]) {
+        const cy = cy0 + oy;
+        if (cy + r < 0 || cy - r > S) continue;
+        const wearGrad = colCtx.createRadialGradient(cx, cy, 0, cx, cy, r);
+        wearGrad.addColorStop(0, "rgba(116,142,146,0.10)");
+        wearGrad.addColorStop(0.6, "rgba(112,138,144,0.045)");
+        wearGrad.addColorStop(1, "rgba(112,138,144,0)");
+        colCtx.fillStyle = wearGrad;
+        colCtx.fillRect(cx - r, cy - r, r * 2, r * 2);
 
-    const sheenGrad = roughCtx.createRadialGradient(cx, cy, 0, cx, cy, r);
-    sheenGrad.addColorStop(0, "rgba(108,108,108,0.45)");
-    sheenGrad.addColorStop(0.55, "rgba(128,128,128,0.28)");
-    sheenGrad.addColorStop(1, "rgba(140,140,140,0)");
-    roughCtx.fillStyle = sheenGrad;
-    roughCtx.fillRect(cx - r, cy - r, r * 2, r * 2);
+        const sheenGrad = roughCtx.createRadialGradient(cx, cy, 0, cx, cy, r);
+        sheenGrad.addColorStop(0, "rgba(108,108,108,0.45)");
+        sheenGrad.addColorStop(0.55, "rgba(128,128,128,0.28)");
+        sheenGrad.addColorStop(1, "rgba(140,140,140,0)");
+        roughCtx.fillStyle = sheenGrad;
+        roughCtx.fillRect(cx - r, cy - r, r * 2, r * 2);
+      }
+    }
   }
 
   for (let ty = 0; ty < 2; ty++) {
@@ -710,7 +718,7 @@ function buildFeltMaps(maxAniso) {
   bumpC.width = bumpC.height = S;
   const bumpCtx = bumpC.getContext("2d");
 
-  // Muted Armacham industrial slate-charcoal / petrol felt
+  // Slate-charcoal / petrol wool cubicle felt
   colCtx.fillStyle = "#2f3a43";
   colCtx.fillRect(0, 0, S, S);
   bumpCtx.fillStyle = "#808080";

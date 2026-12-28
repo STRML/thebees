@@ -248,12 +248,19 @@ class TestOfficeStateAndServer(unittest.TestCase):
             self.assertEqual(r4b.status, 403)
             c4b.close()
 
-            # 2. Vendored Three.js served cleanly
+            # 2. Vendored Three.js and CSP-safe SVG film grain served cleanly
             conn.request("GET", "/static/vendor/three.module.min.js")
             resp = conn.getresponse()
             js_bytes = resp.read()
             self.assertEqual(resp.status, 200)
             self.assertGreater(len(js_bytes), 100_000)
+
+            conn.request("GET", "/static/grain.svg")
+            resp = conn.getresponse()
+            svg_bytes = resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("image/svg+xml", resp.getheader("Content-Type") or "")
+            self.assertIn(b"feTurbulence", svg_bytes)
 
             # 3. Path traversal to real file outside STATIC_DIR must return exact 403, plus null/long paths handled safely
             conn.request("GET", "/static/../../../pyproject.toml")
@@ -724,10 +731,12 @@ class TestOfficeStateAndServer(unittest.TestCase):
         pbr_js = (static_dir / "pbr.js").read_text(encoding="utf-8")
         office3d_js = (static_dir / "office3d.js").read_text(encoding="utf-8")
         chars_js = (static_dir / "characters.js").read_text(encoding="utf-8")
+        style_css = (static_dir / "style.css").read_text(encoding="utf-8")
 
         # Hard negative/count lint ratchets
         self.assertNotIn("transmission:", pbr_js)
         self.assertNotIn("transmission:", office3d_js)
+        self.assertNotIn("data:image/", style_css)
         self.assertEqual(office3d_js.count("new THREE.PointLight"), 1)
         # 2 shadow-casting overhead troffer SpotLights + 1 non-shadow tactical flashlight
         self.assertEqual(office3d_js.count("new THREE.SpotLight"), 3)
@@ -752,7 +761,7 @@ function makeCanvas() {{
   const ctx = {{
     calls,
     save() {{}}, restore() {{}}, beginPath() {{}}, closePath() {{}}, rect() {{}}, clip() {{}},
-    moveTo() {{}}, lineTo() {{}}, quadraticCurveTo() {{}}, stroke() {{}}, fill() {{}},
+    moveTo() {{}}, lineTo() {{}}, quadraticCurveTo() {{}}, bezierCurveTo() {{}}, arc() {{}}, stroke() {{}}, fill() {{}},
     setLineDash() {{}}, strokeRect() {{}},
     fillRect(...a) {{
       if (failNextFillRect) {{ failNextFillRect = false; throw new Error("injected paint failure"); }}
@@ -761,6 +770,7 @@ function makeCanvas() {{
     fillText(t) {{ calls.push(["fillText", String(t)]); }},
     measureText(t) {{ return {{ width: String(t).length * 10 }}; }},
     createLinearGradient() {{ return {{ addColorStop() {{}} }}; }},
+    createRadialGradient() {{ calls.push(["createRadialGradient"]); return {{ addColorStop() {{}} }}; }},
     createImageData(w, h) {{ return {{ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }}; }},
     getImageData(x, y, w, h) {{ return imgBuf || {{ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }}; }},
     putImageData(im) {{ imgBuf = im; }},
@@ -890,6 +900,16 @@ assert.equal(tvLoop.canvas._ctx.calls.length, 0);
 const hallSpot = new THREE.SpotLight("#edf5ff", 28, 18, 1.04, 0.72, 1.72);
 const baySpot = new THREE.SpotLight("#f2f7ff", 28, 19, 1.08, 0.72, 1.68);
 const accentLight = new THREE.PointLight("#dcebff", 2.2, 15, 1.75);
+const loopFlashlight = new THREE.SpotLight("#e8f4ff", 18, 18, 0.44, 0.58, 1.55);
+loopFlashlight.castShadow = false;
+const loopDustMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial(), 160);
+const dustVer0 = loopDustMesh.instanceMatrix.version;
+const loopDustBase = new Float32Array(160 * 3);
+const loopDustPhase = new Float32Array(160 * 2);
+const loopLedMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial(), 2);
+loopLedMesh.setColorAt(0, new THREE.Color("#ffffff"));
+const ledVer0 = loopLedMesh.instanceColor.version;
+const loopFlickerMat = {{ emissiveIntensity: 1.55 }};
 const fakeDesk = {{
   worldPos: new THREE.Vector3(0, 1.1, 1.0),
   member: {{ state: "working" }},
@@ -900,11 +920,22 @@ const fakeLoopScene = {{
   _running: true,
   _clock: {{ getDelta: () => 0.20, elapsedTime: 1.0 }},
   playerPos: new THREE.Vector3(0, 1.62, 0),
+  yaw: 0.4,
+  pitch: -0.1,
   desks: new Map([["r1::w1", fakeDesk]]),
   bays: new Map(),
   hallSpot,
   baySpot,
   bayAccentLight: accentLight,
+  flashlight: loopFlashlight,
+  _dustMesh: loopDustMesh,
+  _dustBase: loopDustBase,
+  _dustPhase: loopDustPhase,
+  _pcLedMesh: loopLedMesh,
+  _cameraLedIndices: [0],
+  _cameraLedOn: true,
+  _flickerTileMat: loopFlickerMat,
+  _flickerTileBase: 1.55,
   _hallTroffers: [{{ x: 0, z: 0 }}, {{ x: 0, z: -8 }}],
   _bayTroffers: [{{ x: -4, z: 0, ultra: false, warm: false }}, {{ x: -4, z: -8, ultra: true, warm: false }}],
   _activeHallTroffer: null,
@@ -916,12 +947,15 @@ const fakeLoopScene = {{
   _lowerBodyNeedsUpload: false,
   _bankerBoxNeedsUpload: false,
   scene: {{}},
-  camera: {{}},
+  camera: {{ position: new THREE.Vector3(0, 1.62, 0), quaternion: new THREE.Quaternion() }},
   renderer: {{ render() {{}}, shadowMap: {{ needsUpdate: false }} }},
   _updateMovement() {{}},
   _updateFirstPersonHands() {{}},
   _updateTargetPrompt() {{}},
   _updateParticles() {{}},
+  _updateDustMotes: OfficeScene.prototype._updateDustMotes,
+  _updateFlashlight: OfficeScene.prototype._updateFlashlight,
+  _updateCameraLeds: OfficeScene.prototype._updateCameraLeds,
   _snapSpotToTroffer: OfficeScene.prototype._snapSpotToTroffer,
   _updateInteriorLights: OfficeScene.prototype._updateInteriorLights,
 }};
@@ -931,6 +965,13 @@ assert.ok(
   tvLoop.canvas._ctx.calls.some((c) => c[0] === "fillText" && c[1].includes("$2.00 SPENT")),
   "OfficeScene.start() frame loop must drain queued HeadroomTvDisplay updates",
 );
+assert.ok(
+  tvLoop.canvas._ctx.calls.some((c) => c[0] === "createRadialGradient"),
+  "applyCrtFinish must exercise the real createRadialGradient vignette path",
+);
+assert.ok(loopDustMesh.instanceMatrix.version > dustVer0, "_updateDustMotes must upload dust matrices");
+assert.ok(loopFlashlight.target.position.length() > 1, "_updateFlashlight must orient active flashlight target");
+assert.ok(loopLedMesh.instanceColor.version > ledVer0, "_updateCameraLeds must update camera LED color");
 assert.equal(hallSpot.position.z, 0, "hallSpot must snap to nearest troffer at z=0");
 assert.equal(baySpot.position.z, 0, "baySpot must snap to nearest bay troffer at z=0");
 assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, true, "troffer snap + animated worker must dirty shadowMap");
@@ -963,20 +1004,47 @@ assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, false, "shadow refres
 for (let k = 0; k < 3; k++) scheduledTick();
 assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, true, "nearby animated worker must refresh shadowMap within bounded interval");
 
-// 5d. Tactical flashlight toggle + audio click + flicker ballast modulation without shadow churn
+// 5d. Tactical flashlight toggle + keydown guards + flicker sag (must actually drop below 20 without shadow churn)
 let clickCount = 0;
 const flashSpot = new THREE.SpotLight("#e8f4ff", 0, 18, 0.44, 0.58, 1.55);
 flashSpot.castShadow = false;
-const fakeFlash = {{
+const listeners = new Map();
+globalThis.window = {{
+  innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1,
+  addEventListener: (ev, fn) => {{ listeners.set(ev, fn); }},
+}};
+globalThis.document.addEventListener = () => {{}};
+const fakeBindScene = {{
+  canvas: {{ addEventListener() {{}} }},
+  camera: {{ aspect: 1, updateProjectionMatrix() {{}} }},
+  renderer: {{ setPixelRatio() {{}}, setSize() {{}} }},
+  audio: {{ unlock() {{}}, playFlashlightClick() {{ clickCount++; }} }},
+  callbacks: {{}},
+  keys: new Set(),
+  inspecting: false,
+  pointerLocked: false,
   flashlightOn: false,
   flashlight: flashSpot,
-  audio: {{ playFlashlightClick() {{ clickCount++; }} }},
+  toggleFlashlight: OfficeScene.prototype.toggleFlashlight,
+  throwHands() {{}},
+  teleportToBay() {{}},
+  teleportToKitchenette() {{}},
 }};
-assert.equal(OfficeScene.prototype.toggleFlashlight.call(fakeFlash), true);
+OfficeScene.prototype._bindEvents.call(fakeBindScene);
+const onKeyDown = listeners.get("keydown");
+onKeyDown({{ code: "KeyL", metaKey: true, ctrlKey: false, altKey: false, repeat: false, target: {{ tagName: "BODY" }} }});
+onKeyDown({{ code: "KeyL", metaKey: false, ctrlKey: true, altKey: false, repeat: false, target: {{ tagName: "BODY" }} }});
+onKeyDown({{ code: "KeyL", metaKey: false, ctrlKey: false, altKey: false, repeat: true, target: {{ tagName: "BODY" }} }});
+onKeyDown({{ code: "KeyL", metaKey: false, ctrlKey: false, altKey: false, repeat: false, target: {{ tagName: "SELECT" }} }});
+assert.equal(fakeBindScene.flashlightOn, false, "Cmd/Ctrl/repeat/SELECT KeyL must not toggle flashlight");
+assert.equal(clickCount, 0);
+onKeyDown({{ code: "KeyL", metaKey: false, ctrlKey: false, altKey: false, repeat: false, target: {{ tagName: "BODY" }} }});
+assert.equal(fakeBindScene.flashlightOn, true);
 assert.equal(flashSpot.intensity, 18);
 assert.equal(flashSpot.castShadow, false);
 assert.equal(clickCount, 1);
-assert.equal(OfficeScene.prototype.toggleFlashlight.call(fakeFlash), false);
+onKeyDown({{ code: "KeyL", metaKey: false, ctrlKey: false, altKey: false, repeat: false, target: {{ tagName: "BODY" }} }});
+assert.equal(fakeBindScene.flashlightOn, false);
 assert.equal(flashSpot.intensity, 0);
 assert.equal(clickCount, 2);
 
@@ -984,17 +1052,69 @@ fakeLoopScene.renderer.shadowMap.needsUpdate = false;
 fakeLoopScene.desks.clear();
 fakeLoopScene._hallTroffers = [{{ x: 0, z: -8, flicker: true, phase: 0.2 }}];
 fakeLoopScene._activeHallTroffer = fakeLoopScene._hallTroffers[0];
-fakeLoopScene._clock = {{ getDelta: () => 0.016, elapsedTime: 0.4 }};
+fakeLoopScene._clock = {{ getDelta: () => 0.016, elapsedTime: 0.28 }};
 scheduledTick();
 assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, false, "flicker intensity sag must not dirty shadowMap");
-assert.ok(hallSpot.intensity >= 10 && hallSpot.intensity <= 30, `expected bounded flicker intensity, got ${{hallSpot.intensity}}`);
+assert.ok(hallSpot.intensity >= 10 && hallSpot.intensity < 20, `expected ballast sag < 20, got ${{hallSpot.intensity}}`);
+assert.ok(loopFlickerMat.emissiveIntensity < 1.55, `expected flicker tile dimming, got ${{loopFlickerMat.emissiveIntensity}}`);
 
-// 5e. OfficeAudio mute/click safety without AudioContext
+// 5e. OfficeAudio with live mock AudioContext: flashlight click, master-routed ambient cues, suspended reschedule
 const {{ OfficeAudio }} = await import(pathToFileURL({str(static_dir / "audio.js")!r}).href);
-const audioInst = new OfficeAudio();
-audioInst.playFlashlightClick();
-assert.equal(audioInst.toggleMute(), true);
-assert.equal(audioInst.toggleMute(), false);
+let startedSources = 0;
+let directDestCues = 0;
+const fakeDest = {{ _isDest: true }};
+const makeParam = () => ({{ value: 0, setValueAtTime() {{}}, exponentialRampToValueAtTime() {{}}, setTargetAtTime() {{}} }});
+const makeNode = () => ({{
+  gain: makeParam(), frequency: makeParam(), Q: makeParam(),
+  connect(target) {{ if (target === fakeDest) this._toDest = true; }},
+  start() {{ startedSources++; }}, stop() {{}},
+}});
+class FakeAudioContext {{
+  constructor() {{ this.state = "running"; this.sampleRate = 48000; this.currentTime = 1.0; this.destination = fakeDest; }}
+  createGain() {{ return makeNode(); }}
+  createOscillator() {{ return makeNode(); }}
+  createBiquadFilter() {{ return makeNode(); }}
+  createBuffer(c, len) {{ return {{ getChannelData: () => new Float32Array(len) }}; }}
+  createBufferSource() {{ return makeNode(); }}
+  resume() {{ return Promise.resolve(); }}
+}}
+globalThis.window.AudioContext = FakeAudioContext;
+let lastTimerFn = null;
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+globalThis.setTimeout = (fn) => {{ lastTimerFn = fn; return 42; }};
+globalThis.clearTimeout = () => {{ lastTimerFn = null; }};
+try {{
+  const audioInst = new OfficeAudio();
+  audioInst.unlock();
+  assert.ok(lastTimerFn, "_startAmbience must schedule ambient cue timer");
+  const beforeClick = startedSources;
+  audioInst.playFlashlightClick();
+  assert.ok(startedSources >= beforeClick + 3, "playFlashlightClick must start transient + spring nodes");
+  // Verify ambient cues route through master hvacGain (never directly to ctx.destination)
+  const origCreateGain = audioInst.ctx.createGain.bind(audioInst.ctx);
+  audioInst.ctx.createGain = () => {{
+    const g = origCreateGain();
+    const origConn = g.connect.bind(g);
+    g.connect = (t) => {{ if (t === fakeDest) directDestCues++; origConn(t); }};
+    return g;
+  }};
+  audioInst._playBallastSputter();
+  audioInst._playDuctCreak();
+  assert.equal(directDestCues, 0, "ambient cues must connect to master hvacGain, not ctx.destination");
+  // Suspended timer firing must reschedule instead of dying
+  audioInst.ctx.state = "suspended";
+  const fn = lastTimerFn;
+  lastTimerFn = null;
+  fn();
+  assert.ok(lastTimerFn, "ambient cue timer must reschedule while AudioContext is suspended");
+  assert.equal(audioInst.toggleMute(), true);
+  assert.equal(audioInst.toggleMute(), false);
+  assert.ok(lastTimerFn, "unmuting must re-arm ambient cue timer even while suspended");
+}} finally {{
+  globalThis.setTimeout = realSetTimeout;
+  globalThis.clearTimeout = realClearTimeout;
+}}
 fakeLoopScene._running = false;
 """
         proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=20)
