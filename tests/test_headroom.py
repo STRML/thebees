@@ -791,7 +791,17 @@ class AgyMeterTest(CliCase):
             legacy_calls,
             [
                 ["usage", "--json"],
-                ["-p", "/usage", "--output-format", "json"],
+                [
+                    "-p",
+                    "/usage",
+                    "--output-format",
+                    "json",
+                    "--print-timeout",
+                    f"{headroom.AGY_TIMEOUT}s",
+                    "--settings",
+                    '{"disableSlashCommands":false}',
+                    "--disable-slash-commands=false",
+                ],
                 ["conversations", "clean", "--yes", "legacy-usage-conv"],
             ],
         )
@@ -854,6 +864,118 @@ class AgyMeterTest(CliCase):
         shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
         self.use(self.config(legacy))
         self.assertAlmostEqual(self.seats()["agy"]["score"], 60 - 14 * 3, delta=1.0)
+
+    def test_agy_quota_skips_disabled_and_null_buckets_without_failing_pool(self):
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * DAY))
+        payload = json.dumps({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "num_turns": 0,
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "5h", "remaining_fraction": 0.0, "disabled": True},
+                            {"window": "5h", "remaining_fraction": None},
+                            {"window": "weekly", "remaining_fraction": 0.65, "reset_time": week},
+                        ],
+                    }],
+                },
+            },
+        })
+        json_file = self.script("disabled-buckets.json", payload, executable=False)
+        self.use(self.config(self.fake_agy(f"cat {json_file}")))
+        seat = self.seats()["agy"]
+        self.assertAlmostEqual(seat["score"], 65 - 14 * 3, delta=0.5)
+
+        # Present non-null invalid values (like bool or string) still fail closed.
+        for bad_rf in (True, "0.5"):
+            bad_payload = json.dumps({
+                "status": "SUCCESS",
+                "num_turns": 0,
+                "command": {"name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": bad_rf, "reset_time": week},
+                ]}]}},
+            })
+            bad_file = self.script(f"bad-rf-{type(bad_rf).__name__}.json", bad_payload, executable=False)
+            shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
+            self.use(self.config(self.fake_agy(f"cat {bad_file}")))
+            self.assertEqual(self.seats()["agy"]["score"], FAILED)
+
+    def test_agy_probe_aborts_immediately_on_auth_error_blocks_browser_and_skips_fallbacks(self):
+        env_log = os.path.join(self.tmp, "agy-auth-env.log")
+        calls_log = os.path.join(self.tmp, "agy-auth-calls.log")
+        signed_out = self.script(
+            "agy-signed-out",
+            f"#!/usr/bin/env python3\nimport json, os, shutil, sys, time\n"
+            f"open({calls_log!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"open({env_log!r}, 'w').write(json.dumps({{'auto_update': os.environ.get('AGY_CLI_DISABLE_AUTO_UPDATE'), 'open': shutil.which('open'), 'xdg_open': shutil.which('xdg-open')}}))\n"
+            f"sys.stderr.write('Authentication required: run agy login\\n')\n"
+            f"sys.stderr.flush()\n"
+            f"time.sleep(30)\n",
+        )
+        self.use(self.config(signed_out))
+        t0 = time.monotonic()
+        seat = self.seats()["agy"]
+        elapsed = time.monotonic() - t0
+        self.assertEqual(seat["score"], FAILED)
+        self.assertLess(elapsed, 4.0)
+        self.assertIn("authentication required", seat["note"].lower())
+        with open(calls_log) as f:
+            calls = [json.loads(line) for line in f]
+        self.assertEqual(calls, [["usage", "--json"]])
+        with open(env_log) as f:
+            seen_env = json.load(f)
+        self.assertEqual(seen_env["auto_update"], "true")
+        self.assertTrue((seen_env["open"] or "").endswith("/no-browser/open"))
+        self.assertTrue((seen_env["xdg_open"] or "").endswith("/no-browser/xdg-open"))
+
+        # JSON invalid_grant error also fails closed in 1 call without fallbacks.
+        grant_calls = os.path.join(self.tmp, "agy-grant-calls.log")
+        invalid_grant = self.script(
+            "agy-invalid-grant",
+            f"#!/usr/bin/env python3\nimport json, sys\n"
+            f"open({grant_calls!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"print(json.dumps({{'status': 'ERROR', 'num_turns': 0, 'error': 'oauth invalid_grant'}}))\n",
+        )
+        shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
+        self.use(self.config(invalid_grant))
+        seat2 = self.seats()["agy"]
+        self.assertEqual(seat2["score"], FAILED)
+        with open(grant_calls) as f:
+            self.assertEqual(len(f.readlines()), 1)
+
+    def test_agy_probe_rejects_model_turn_and_stops_before_quota_fallback(self):
+        calls_log = os.path.join(self.tmp, "agy-turn-calls.log")
+        model_turn_reply = json.dumps({
+            "conversation_id": "burned-conv-1",
+            "status": "SUCCESS",
+            "num_turns": 1,
+            "response": "Gemini Models\tWeekly Limit Remaining\t80%\t2099-01-01T00:00:00Z\n",
+        })
+        old_agy = self.script(
+            "agy-burns-turn",
+            f"#!/usr/bin/env python3\nimport json, sys\n"
+            f"open({calls_log!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"if sys.argv[1:3] == ['usage', '--json']:\n"
+            f"    sys.stderr.write('Error: unexpected argument \"usage\"\\n')\n"
+            f"    sys.exit(2)\n"
+            f"if sys.argv[1:3] == ['conversations', 'clean']:\n"
+            f"    sys.exit(0)\n"
+            f"print({model_turn_reply!r})\n",
+        )
+        self.use(self.config(old_agy))
+        seat = self.seats()["agy"]
+        self.assertEqual(seat["score"], FAILED)
+        self.assertIn("model turn", seat["note"].lower())
+        with open(calls_log) as f:
+            calls = [json.loads(line) for line in f]
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], ["usage", "--json"])
+        self.assertEqual(calls[1][:2], ["-p", "/usage"])
+        self.assertEqual(calls[2], ["conversations", "clean", "--yes", "burned-conv-1"])
 
 
 class SeatsInBandTest(unittest.TestCase):

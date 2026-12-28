@@ -627,47 +627,87 @@ def read_best_cached_text(cache, now):
     return text, age
 
 
-def _agy_json_conversation_id(stdout):
-    """Return the non-empty `conversation_id` from an `agy` JSON envelope, or ''."""
-    stripped = stdout.lstrip()
+AGY_AUTH_ABORT_STRINGS = ("authentication required", "invalid_grant")
+
+
+def _parse_agy_json(stdout):
+    """Parse an `agy` JSON object envelope from `stdout`, or return None."""
+    stripped = (stdout or "").lstrip()
     if not stripped.startswith("{"):
-        return ""
+        return None
     try:
         obj = json.loads(stripped)
     except ValueError:
-        return ""
-    cid = obj.get("conversation_id") if isinstance(obj, dict) else None
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _agy_json_conversation_id(stdout):
+    """Return the non-empty `conversation_id` from an `agy` JSON envelope, or ''."""
+    obj = _parse_agy_json(stdout)
+    cid = obj.get("conversation_id") if obj is not None else None
     return cid.strip() if isinstance(cid, str) else ""
+
+
+def _agy_took_model_turn(stdout):
+    """True when an `agy` JSON envelope reports `num_turns != 0` (meaning a prompt hit the model)."""
+    obj = _parse_agy_json(stdout)
+    if obj is None:
+        return False
+    nt = obj.get("num_turns")
+    return nt is not None and (isinstance(nt, bool) or nt != 0)
+
+
+def _agy_is_auth_error(stdout, stderr=""):
+    """True when `agy` reported a missing/invalid login so retries and fallback probes should stop immediately."""
+    obj = _parse_agy_json(stdout)
+    if obj is not None and str(obj.get("status") or "").upper() == "ERROR":
+        err = str(obj.get("error") or "").lower()
+        if "authenticat" in err or "invalid_grant" in err:
+            return True
+    combined = f"{stdout or ''}\n{stderr or ''}".lower()
+    return any(tok in combined for tok in AGY_AUTH_ABORT_STRINGS)
 
 
 def _is_valid_agy_quota_output(stdout):
     """True when `stdout` is either `agy usage --json` / `-p /usage --output-format json` JSON or legacy TSV quota text."""
-    stripped = stdout.lstrip()
+    stripped = (stdout or "").lstrip()
     if stripped.startswith("{"):
-        try:
-            obj = json.loads(stripped)
-        except ValueError:
+        obj = _parse_agy_json(stripped)
+        if obj is None:
             return False
-        if not isinstance(obj, dict):
+        if str(obj.get("status") or "").upper() == "ERROR":
+            return False
+        nt = obj.get("num_turns")
+        if nt is not None and (isinstance(nt, bool) or nt != 0):
             return False
         cmd = obj.get("command")
-        if isinstance(cmd, dict) and isinstance((cmd.get("data") or {}).get("groups"), list):
-            return True
+        if isinstance(cmd, dict):
+            name = cmd.get("name")
+            if name is not None and name not in ("usage", "quota"):
+                return False
+            if isinstance((cmd.get("data") or {}).get("groups"), list):
+                return True
         resp = obj.get("response")
         return isinstance(resp, str) and "Remaining" in resp
-    return "Remaining" in stdout
+    return "Remaining" in stdout and not _agy_is_auth_error(stdout)
 
 
 def parse_agy_quota(text, pool, now):
     """Parse agy quota windows for `pool` from either `/usage --output-format json` or legacy TSV."""
-    stripped = text.lstrip()
+    stripped = (text or "").lstrip()
     if stripped.startswith("{"):
-        try:
-            obj = json.loads(stripped)
-        except ValueError:
-            obj = None
-        if isinstance(obj, dict):
+        obj = _parse_agy_json(stripped)
+        if obj is not None:
+            if str(obj.get("status") or "").upper() == "ERROR":
+                return []
+            nt = obj.get("num_turns")
+            if nt is not None and (isinstance(nt, bool) or nt != 0):
+                return []
             cmd = obj.get("command")
+            cmd_name = cmd.get("name") if isinstance(cmd, dict) else None
+            if cmd_name is not None and cmd_name not in ("usage", "quota"):
+                return []
             groups = (cmd.get("data") or {}).get("groups") if isinstance(cmd, dict) else None
             if isinstance(groups, list):
                 windows = []
@@ -677,10 +717,14 @@ def parse_agy_quota(text, pool, now):
                     for bucket in group.get("buckets") or ():
                         if not isinstance(bucket, dict):
                             continue
+                        if bucket.get("disabled"):
+                            continue
                         length_h = AGY_WINDOW_KEYS.get(bucket.get("window")) or AGY_WINDOWS.get(bucket.get("name"))
                         if length_h is None:
                             continue
                         rf = bucket.get("remaining_fraction")
+                        if rf is None:
+                            continue
                         if not finite(rf) or rf < 0.0 or rf > 1.0:
                             label = bucket.get("name") or bucket.get("window") or "bucket"
                             raise Unreadable(f"{label} remaining_fraction is {rf!r}, not a fraction in [0, 1]")
@@ -756,7 +800,17 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
             deadline = time.monotonic() + AGY_TIMEOUT
             attempts = (
                 ("usage", "--json"),
-                ("-p", "/usage", "--output-format", "json"),
+                (
+                    "-p",
+                    "/usage",
+                    "--output-format",
+                    "json",
+                    "--print-timeout",
+                    f"{AGY_TIMEOUT}s",
+                    "--settings",
+                    '{"disableSlashCommands":false}',
+                    "--disable-slash-commands=false",
+                ),
                 ("-p", "/quota"),
             )
             for idx, args in enumerate(attempts):
@@ -769,15 +823,30 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
                         return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
                     return "", 0, "", "failed", None
                 stderr_text = ""
+                aborted = None
                 try:
                     with tempfile.TemporaryDirectory() as folder:
-                        err_path = os.path.join(folder, "stderr.log")
-                        with open(err_path, "wb") as err_file:
-                            returncode, stdout, overflow = usage_live.run_bounded_stdout(
-                                [*command, *args], rem, max_bytes=usage_live.MAX_LIVE_STDOUT, cancel=cancel, stderr=err_file, cwd=folder,
-                            )
-                        with open(err_path, "rb") as err_file:
-                            stderr_text = err_file.read(4096).decode("utf-8", errors="replace")
+                        probe_env = usage_live.agy_probe_env(folder)
+                        returncode, stdout, stderr_text, overflow, aborted = usage_live.run_bounded_streams(
+                            [*command, *args],
+                            rem,
+                            max_bytes=usage_live.MAX_LIVE_STDOUT,
+                            cancel=cancel,
+                            abort_substrings=AGY_AUTH_ABORT_STRINGS,
+                            cwd=folder,
+                            env=probe_env,
+                        )
+                        if args[0] == "-p":
+                            cid = _agy_json_conversation_id(stdout)
+                            rem_clean = deadline - time.monotonic()
+                            if cid and rem_clean > 0.25 and not (cancel is not None and cancel.is_set()):
+                                usage_live.clean_agy_conversation(
+                                    command,
+                                    cid,
+                                    timeout=min(2.0, rem_clean),
+                                    cancel=cancel,
+                                    env=probe_env,
+                                )
                 except (OSError, subprocess.TimeoutExpired):
                     if cancel is not None and cancel.is_set():
                         return fallback_text, fallback_age, "", "cancelled", fallback_ts
@@ -785,21 +854,19 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
                     if fallback_text:
                         return fallback_text, fallback_age, "live refresh failed; keeping cached reading", "failed", fallback_ts
                     return "", 0, "", "failed", None
-                if args[0] == "-p":
-                    cid = _agy_json_conversation_id(stdout)
-                    rem_clean = deadline - time.monotonic()
-                    if cid and rem_clean > 0.25 and not (cancel is not None and cancel.is_set()):
-                        usage_live.clean_agy_conversation(
-                            command,
-                            cid,
-                            timeout=min(2.0, rem_clean),
-                            cancel=cancel,
-                        )
                 if cancel is not None and cancel.is_set():
                     return fallback_text, fallback_age, "", "cancelled", fallback_ts
                 if overflow:
                     remember_failure(failed)
                     msg = f"live read output exceeded {usage_live.MAX_LIVE_STDOUT // 1024} KB"
+                    return (fallback_text, fallback_age, msg, "failed", fallback_ts) if fallback_text else ("", 0, msg, "failed", None)
+                if aborted or _agy_is_auth_error(stdout, stderr_text):
+                    remember_failure(failed)
+                    msg = "agy authentication required; keeping cached reading" if fallback_text else "agy authentication required"
+                    return (fallback_text, fallback_age, msg, "failed", fallback_ts) if fallback_text else ("", 0, msg, "failed", None)
+                if args[0] == "-p" and _agy_took_model_turn(stdout):
+                    remember_failure(failed)
+                    msg = "agy /usage ran a model turn; keeping cached reading" if fallback_text else "agy /usage ran a model turn"
                     return (fallback_text, fallback_age, msg, "failed", fallback_ts) if fallback_text else ("", 0, msg, "failed", None)
                 if returncode == 0 and _is_valid_agy_quota_output(stdout):
                     break

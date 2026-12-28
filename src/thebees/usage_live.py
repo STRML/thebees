@@ -143,6 +143,158 @@ def run_bounded_stdout(argv, timeout, max_bytes=MAX_LIVE_STDOUT, cancel=None, st
     return proc.returncode, text, overflow
 
 
+def no_browser_env(temp_dir, base_env=None, *, extra=None):
+    """Build a probe environment whose PATH leads with no-op `open`/`xdg-open` stubs so signed-out CLIs cannot pop a browser."""
+    env = dict(os.environ if base_env is None else base_env)
+    bin_dir = os.path.join(temp_dir, "no-browser")
+    os.makedirs(bin_dir, mode=0o700, exist_ok=True)
+    for name in ("open", "xdg-open"):
+        stub = os.path.join(bin_dir, name)
+        with open(stub, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(stub, 0o700)
+    path = env.get("PATH") or ""
+    env["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
+    if extra:
+        env.update(extra)
+    return env
+
+
+def agy_probe_env(temp_dir, base_env=None):
+    """Probe environment for `agy`: blocks browser popups and disables background CLI auto-updates."""
+    return no_browser_env(temp_dir, base_env, extra={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+
+
+def run_bounded_streams(
+    argv,
+    timeout,
+    *,
+    max_bytes=MAX_LIVE_STDOUT,
+    stderr_max_bytes=4096,
+    cancel=None,
+    abort_substrings=(),
+    cwd=None,
+    env=None,
+):
+    """Run a command with no stdin, draining stdout and stderr concurrently with byte caps, timeout, and early abort patterns.
+
+    Returns (returncode, stdout_text, stderr_text, overflow, aborted_match). Raises subprocess.TimeoutExpired or OSError.
+    """
+    if cancel is not None and cancel.is_set():
+        return -signal.SIGKILL, "", "", False, None
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+    )
+    if not register_live(proc, cancel):
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        with contextlib.suppress(OSError):
+            proc.stderr.close()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        return -signal.SIGKILL, "", "", False, None
+    timed_out = threading.Event()
+    state_lock = threading.Lock()
+    overflow = [False]
+    aborted = [None]
+    out_chunks = []
+    err_chunks = []
+    needles = tuple((s, s.lower().encode("utf-8")) for s in abort_substrings if s)
+    carry_len = max((len(n) - 1 for _, n in needles), default=0)
+
+    def on_timeout():
+        timed_out.set()
+        kill_group(proc)
+
+    def scan_abort(buf, carry):
+        if not needles:
+            return b""
+        hay = (carry + buf).lower()
+        for raw_label, needle in needles:
+            if needle in hay:
+                with state_lock:
+                    if aborted[0] is None:
+                        aborted[0] = raw_label
+                kill_group(proc)
+                return b""
+        return hay[-carry_len:] if carry_len > 0 else b""
+
+    def read_stdout():
+        remaining = max_bytes
+        carry = b""
+        try:
+            while True:
+                chunk = proc.stdout.read(min(8192, remaining + 1))
+                if not chunk:
+                    break
+                carry = scan_abort(chunk, carry)
+                if len(chunk) > remaining:
+                    out_chunks.append(chunk[:remaining])
+                    with state_lock:
+                        overflow[0] = True
+                    kill_group(proc)
+                    break
+                out_chunks.append(chunk)
+                remaining -= len(chunk)
+        except OSError:
+            pass
+
+    def read_stderr():
+        kept = 0
+        scanned = 0
+        carry = b""
+        try:
+            while True:
+                chunk = proc.stderr.read(8192)
+                if not chunk:
+                    break
+                if kept < stderr_max_bytes:
+                    take = min(len(chunk), stderr_max_bytes - kept)
+                    err_chunks.append(chunk[:take])
+                    kept += take
+                if scanned < max_bytes:
+                    carry = scan_abort(chunk[: max_bytes - scanned], carry)
+                    scanned += len(chunk)
+        except OSError:
+            pass
+
+    t_out = threading.Thread(target=read_stdout, daemon=True)
+    t_err = threading.Thread(target=read_stderr, daemon=True)
+    timer = threading.Timer(timeout, on_timeout)
+    t_out.start()
+    t_err.start()
+    timer.start()
+    try:
+        proc.wait()
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+    finally:
+        timer.cancel()
+        kill_group(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        with contextlib.suppress(OSError):
+            proc.stderr.close()
+        with REGISTRY_LOCK:
+            LIVE_PROCS.discard(proc)
+    if timed_out.is_set() and aborted[0] is None:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    stdout_text = b"".join(out_chunks).decode("utf-8", errors="replace")
+    stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace")
+    return proc.returncode, stdout_text, stderr_text, overflow[0], aborted[0]
+
+
 # ---- cache, locks and cooldowns ----------------------------------------------------------------------
 
 def mtime(path):
@@ -674,8 +826,17 @@ def ask_claude(argv, timeout, env=None, now=None, cancel=None):
         return {}, "meter deadline exceeded"
     try:
         with tempfile.TemporaryDirectory() as folder:
+            probe_env = no_browser_env(
+                folder,
+                env,
+                extra={
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    "DISABLE_AUTOUPDATER": "1",
+                    "DISABLE_TELEMETRY": "1",
+                },
+            )
             returncode, stdout, overflow = run_bounded_stdout(
-                argv, timeout, max_bytes=MAX_LIVE_STDOUT, cancel=cancel, cwd=folder, env=env,
+                argv, timeout, max_bytes=MAX_LIVE_STDOUT, cancel=cancel, cwd=folder, env=probe_env,
             )
     except subprocess.TimeoutExpired:
         return {}, f"live read timed out after {timeout:g}s"
@@ -1116,9 +1277,11 @@ def clean_agy_conversation(command, session_id, *, timeout=AGY_CLEAN_TIMEOUT, ca
     if "--" in cmd:
         return False
     argv = [*cmd, "conversations", "clean", "--yes", sid]
+    clean_env = dict(os.environ if env is None else env)
+    clean_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     try:
         rc, _out, overflow = run_bounded_stdout(
-            argv, max(0.5, float(timeout)), cancel=cancel, env=env,
+            argv, max(0.5, float(timeout)), cancel=cancel, env=clean_env,
         )
         return rc == 0 and not overflow
     except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -1142,9 +1305,10 @@ def ask_agy_acp_usage(command, *, session_id=None, cwd=None, timeout=LIVE_READ_T
     try:
         with tempfile.TemporaryDirectory() as folder:
             work_cwd = cwd or folder
+            probe_env = agy_probe_env(folder, env)
             proc = subprocess.Popen(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                cwd=work_cwd, env=env, start_new_session=True,
+                cwd=work_cwd, env=probe_env, start_new_session=True,
             )
             if not register_live(proc, cancel):
                 with contextlib.suppress(OSError):
