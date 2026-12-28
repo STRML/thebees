@@ -24,7 +24,7 @@ from thebees import config as thebees_config
 from thebees import headroom, store, worker
 
 try:
-    from tests.e2e_isolation import isolate_redis_keys
+    from tests.e2e_isolation import isolate_redis_keys, read_complete_jsonl
 except ModuleNotFoundError:
     from e2e_isolation import isolate_redis_keys
 
@@ -422,9 +422,7 @@ class WorkerLoopE2E(unittest.TestCase):
         return [f for _, f in self.r.xrange(store.k_stream(self.room))]
 
     def seat_calls(self):
-        if not os.path.exists(self.log):
-            return []
-        return [json.loads(line) for line in read_text(self.log).splitlines() if line.strip()]
+        return read_complete_jsonl(self.log)
 
     # ---- Item 3 E2E ----
 

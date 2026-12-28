@@ -22,7 +22,7 @@ from thebees import codex_rule, store, worker
 from thebees import config as thebees_config
 
 try:
-    from tests.e2e_isolation import isolate_redis_keys
+    from tests.e2e_isolation import isolate_redis_keys, read_complete_jsonl
 except ModuleNotFoundError:
     from e2e_isolation import isolate_redis_keys
 
@@ -356,9 +356,7 @@ class TokenSavingsE2EBase:
         return self.r.hgetall(store.k_member(self.room, agent))
 
     def seat_calls(self):
-        if not os.path.exists(self.log):
-            return []
-        return [json.loads(line) for line in read_text(self.log).splitlines() if line.strip()]
+        return read_complete_jsonl(self.log)
 
 
 @unittest.skipUnless(redis_up(), "local Redis not reachable")

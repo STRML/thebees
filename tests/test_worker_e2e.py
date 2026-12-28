@@ -17,10 +17,10 @@ except ImportError:  # pragma: no cover
     redis = None
 
 try:
-    from tests.e2e_isolation import isolate_redis_keys
+    from tests.e2e_isolation import isolate_redis_keys, read_complete_jsonl
     from tests.inproc_cli import run_cli_inproc
 except ImportError:  # run from inside tests/
-    from e2e_isolation import isolate_redis_keys
+    from e2e_isolation import isolate_redis_keys, read_complete_jsonl
     from inproc_cli import run_cli_inproc
 from thebees import store
 
@@ -223,10 +223,28 @@ class ThebeesE2E(unittest.TestCase):
         return self.r.hgetall(store.k_member(self.room, agent))
 
     def seat_calls(self):
-        if not os.path.exists(self.log):
-            return []
-        with open(self.log) as f:
-            return [json.loads(line) for line in f]
+        return read_complete_jsonl(self.log)
+
+
+class ReadCompleteJsonlTest(unittest.TestCase):
+    def test_skips_unterminated_trailing_line_until_newline_lands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "seat.log")
+            self.assertEqual(read_complete_jsonl(path), [])
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"n": 1}\n{"n": 2, "prompt": "partial')
+            self.assertEqual(read_complete_jsonl(path), [{"n": 1}])
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(' done"}\n')
+            self.assertEqual(read_complete_jsonl(path), [{"n": 1}, {"n": 2, "prompt": "partial done"}])
+
+    def test_still_raises_on_corrupt_complete_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "seat.log")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{corrupt\n")
+            with self.assertRaises(json.JSONDecodeError):
+                read_complete_jsonl(path)
 
 
 RUNNING_TOTAL_SEAT = textwrap.dedent("""\
