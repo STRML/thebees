@@ -1100,11 +1100,38 @@ class ReviewFixTest(LiveCase):
             [sleeper], 10.0, abort_substrings=("authentication required",),
         )
         self.assertLess(time.monotonic() - t0, 3.0)
-        self.assertEqual(aborted, "authentication required")
+        self.assertTrue(aborted)
         self.assertFalse(overflow)
         self.assertNotEqual(rc, 0)
         self.assertEqual(out, "")
         self.assertIn("Authentication required", err)
+
+    def test_run_bounded_streams_handles_detached_grandchild_and_abort_before_overflow(self):
+        import sys
+
+        # Child exits 0 while a detached grandchild keeps stdout/stderr open: must return immediately with no TimeoutExpired.
+        spawner = self.script(
+            "detached-grandchild",
+            f"#!{sys.executable}\nimport subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], start_new_session=True)\n"
+            "sys.stdout.write('hello\\n')\nsys.stdout.flush()\n",
+        )
+        t0 = time.monotonic()
+        rc, out, err, overflow, aborted = usage_live.run_bounded_streams([spawner], 0.5)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertEqual((rc, out, err, overflow, aborted), (0, "hello\n", "", False, False))
+
+        # Abort pattern in a chunk larger than max_bytes must report aborted=True without overflow masking it.
+        burst = self.script(
+            "auth-burst",
+            f"#!{sys.executable}\nimport sys\n"
+            "sys.stdout.write('Authentication required\\n' + 'X' * 200)\nsys.stdout.flush()\n",
+        )
+        _rc, _out, _err, ovf, abt = usage_live.run_bounded_streams(
+            [burst], 5.0, max_bytes=50, abort_substrings=("authentication required",),
+        )
+        self.assertTrue(abt)
+        self.assertFalse(ovf)
 
     def test_probe_env_blocks_browser_and_disables_auto_updates_for_claude_and_agy_acp(self):
         import sys
@@ -1113,39 +1140,61 @@ class ReviewFixTest(LiveCase):
         fake_claude = self.script(
             "fake-claude-env",
             f"#!{sys.executable}\nimport json, os, shutil\n"
-            f"open({claude_env_log!r}, 'w').write(json.dumps({{'open': shutil.which('open'), 'quiet': os.environ.get('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'), 'updater': os.environ.get('DISABLE_AUTOUPDATER')}}))\n"
+            f"open({claude_env_log!r}, 'w').write(json.dumps({{'open': shutil.which('open'), 'browser': os.environ.get('BROWSER'), 'quiet': os.environ.get('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'), 'updater': os.environ.get('DISABLE_AUTOUPDATER')}}))\n"
             "print('Current session: 10% used')\n",
         )
-        limits, err = usage_live.ask_claude([fake_claude], 5.0, now=time.time())
+        with mock.patch.dict(os.environ, {"BROWSER": "/usr/bin/open"}):
+            limits, err = usage_live.ask_claude([fake_claude], 5.0, now=time.time())
         self.assertEqual(err, "")
         self.assertIn("five_hour", limits)
         with open(claude_env_log) as f:
             c_env = json.load(f)
         self.assertTrue((c_env["open"] or "").endswith("/no-browser/open"))
+        self.assertTrue((c_env["browser"] or "").endswith("/no-browser/open"))
         self.assertEqual(c_env["quiet"], "1")
         self.assertEqual(c_env["updater"], "1")
 
+        # Direct clean_agy_conversation always disables auto-update.
+        clean_env_log = os.path.join(self.tmp, "direct-clean-env.json")
+        fake_clean = self.script(
+            "fake-clean-env",
+            f"#!{sys.executable}\nimport json, os\n"
+            f"open({clean_env_log!r}, 'w').write(json.dumps({{'auto_update': os.environ.get('AGY_CLI_DISABLE_AUTO_UPDATE')}}))\n",
+        )
+        self.assertTrue(usage_live.clean_agy_conversation([fake_clean], "conv-1"))
+        with open(clean_env_log) as f:
+            self.assertEqual(json.load(f)["auto_update"], "true")
+
+        # ask_agy_acp_usage passes no-browser stubs to both ACP and ephemeral conversation cleanup.
         acp_env_log = os.path.join(self.tmp, "acp-env.json")
+        acp_clean_log = os.path.join(self.tmp, "acp-clean-env.json")
         fake_acp = self.script(
             "fake-acp-env",
             f"#!{sys.executable}\nimport json, os, shutil, sys\n"
+            f"if sys.argv[1:3] == ['conversations', 'clean']:\n"
+            f"    open({acp_clean_log!r}, 'w').write(json.dumps({{'open': shutil.which('open'), 'auto_update': os.environ.get('AGY_CLI_DISABLE_AUTO_UPDATE')}}))\n"
+            f"    sys.exit(0)\n"
             f"open({acp_env_log!r}, 'w').write(json.dumps({{'open': shutil.which('open'), 'auto_update': os.environ.get('AGY_CLI_DISABLE_AUTO_UPDATE')}}))\n"
             "for line in sys.stdin:\n"
             "    msg = json.loads(line)\n"
             "    m, mid = msg.get('method'), msg.get('id')\n"
             "    if m == 'initialize': print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1}}), flush=True)\n"
-            "    elif m == 'session/resume': print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'s1'}}), flush=True)\n"
+            "    elif m == 'session/new': print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'ephemeral-1'}}), flush=True)\n"
             "    elif m == 'session/prompt':\n"
-            "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s1','update':{'sessionUpdate':'usage_update','used':100,'size':1000}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'ephemeral-1','update':{'sessionUpdate':'usage_update','used':100,'size':1000}}}), flush=True)\n"
             "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}), flush=True)\n",
         )
-        info, acp_err = usage_live.ask_agy_acp_usage([fake_acp], session_id="s1", cwd=self.tmp, timeout=5.0)
+        info, acp_err = usage_live.ask_agy_acp_usage([fake_acp], cwd=self.tmp, timeout=5.0)
         self.assertEqual(acp_err, "")
         self.assertEqual(info["context_tokens"], 100)
         with open(acp_env_log) as f:
             a_env = json.load(f)
         self.assertTrue((a_env["open"] or "").endswith("/no-browser/open"))
         self.assertEqual(a_env["auto_update"], "true")
+        with open(acp_clean_log) as f:
+            ac_env = json.load(f)
+        self.assertTrue((ac_env["open"] or "").endswith("/no-browser/open"))
+        self.assertEqual(ac_env["auto_update"], "true")
 
     def test_archive_agy_conversation_posts_update_and_enforces_loopback_and_opt_out(self):
         import http.server

@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -27,6 +28,7 @@ from thebees import config as thebees_config
 LIVE_READ_TIMEOUT = 8
 LIVE_FAIL_SECS = 60
 MAX_LIVE_STDOUT = 256 * 1024
+STDERR_CAPTURE_BYTES = 4096
 CODEX_MAX_LINES = 512
 ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir", "-P", "-S")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -89,72 +91,187 @@ def run_bounded(argv, timeout, cancel=None, **options):
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-def run_bounded_stdout(argv, timeout, max_bytes=MAX_LIVE_STDOUT, cancel=None, stderr=subprocess.DEVNULL, **options):
-    """Run a command with no stdin, capping stdout at `max_bytes` and killing its process group past the cap or timeout.
+def _run_bounded_pipes(
+    argv,
+    timeout,
+    *,
+    max_bytes=MAX_LIVE_STDOUT,
+    capture_stderr=False,
+    cancel=None,
+    abort_substrings=(),
+    **options,
+):
+    """Run a command with no stdin under one selector loop and monotonic deadline.
 
-    Returns (returncode, stdout_text, overflow). Raises subprocess.TimeoutExpired or OSError."""
+    Returns (returncode, stdout_text, stderr_text, overflow, aborted). Raises subprocess.TimeoutExpired or OSError.
+    """
     if cancel is not None and cancel.is_set():
-        return -signal.SIGKILL, "", False
+        return -signal.SIGKILL, "", "", False, False
     proc = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
-        start_new_session=True, **options,
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
+        bufsize=0,
+        start_new_session=True,
+        **options,
     )
     if not register_live(proc, cancel):
         with contextlib.suppress(OSError):
             proc.stdout.close()
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=2)
-        return -signal.SIGKILL, "", False
-    timed_out = threading.Event()
+        return -signal.SIGKILL, "", "", False, False
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    needles = tuple(s.lower().encode("utf-8") for s in abort_substrings if s)
+    carry_len = max((len(n) - 1 for n in needles), default=0)
+    out_chunks = []
+    err_chunks = []
+    out_rem = max_bytes
+    err_kept = 0
+    err_scanned = 0
+    carries = {"out": b"", "err": b""}
+    timed_out = False
     overflow = False
-    chunks = []
-    remaining = max_bytes
+    aborted = False
+    sel = selectors.DefaultSelector()
 
-    def on_timeout():
-        timed_out.set()
-        kill_group(proc)
+    def scan_abort(tag, data):
+        if not needles or not data:
+            return False
+        hay = (carries[tag] + data).lower()
+        if any(needle in hay for needle in needles):
+            carries[tag] = b""
+            return True
+        carries[tag] = hay[-carry_len:] if carry_len > 0 else b""
+        return False
 
-    timer = threading.Timer(timeout, on_timeout)
-    timer.start()
     try:
-        while True:
-            chunk = proc.stdout.read(min(8192, remaining + 1))
-            if not chunk:
-                break
-            if len(chunk) > remaining:
-                chunks.append(chunk[:remaining])
-                overflow = True
+        os.set_blocking(proc.stdout.fileno(), False)
+        sel.register(proc.stdout, selectors.EVENT_READ, "out")
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            sel.register(proc.stderr, selectors.EVENT_READ, "err")
+
+        while sel.get_map():
+            if cancel is not None and cancel.is_set():
                 kill_group(proc)
                 break
-            chunks.append(chunk)
-            remaining -= len(chunk)
+            exited = proc.poll() is not None
+            rem = deadline - time.monotonic()
+            if rem <= 0 and not exited:
+                timed_out = True
+                kill_group(proc)
+                break
+            events = sel.select(timeout=0.0 if exited else min(0.05, rem))
+            if not events:
+                if exited:
+                    break
+                continue
+            stop = False
+            for key, _ in events:
+                tag = key.data
+                read_size = min(8192, out_rem + 1) if tag == "out" else 8192
+                try:
+                    chunk = os.read(key.fd, read_size)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    sel.unregister(key.fileobj)
+                    continue
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                if tag == "out":
+                    if scan_abort("out", chunk):
+                        aborted = True
+                        kill_group(proc)
+                        stop = True
+                        break
+                    if len(chunk) > out_rem:
+                        out_chunks.append(chunk[:out_rem])
+                        overflow = True
+                        kill_group(proc)
+                        stop = True
+                        break
+                    out_chunks.append(chunk)
+                    out_rem -= len(chunk)
+                else:
+                    if err_kept < STDERR_CAPTURE_BYTES:
+                        take = min(len(chunk), STDERR_CAPTURE_BYTES - err_kept)
+                        err_chunks.append(chunk[:take])
+                        err_kept += take
+                    if err_scanned < max_bytes:
+                        scan_slice = chunk[: max_bytes - err_scanned]
+                        err_scanned += len(chunk)
+                        if scan_abort("err", scan_slice):
+                            aborted = True
+                            kill_group(proc)
+                            stop = True
+                            break
+            if stop:
+                break
+
+        while proc.poll() is None and not (timed_out or aborted or overflow or (cancel is not None and cancel.is_set())):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                kill_group(proc)
+                break
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=min(0.05, rem))
     finally:
-        timer.cancel()
+        sel.close()
         kill_group(proc)
         with contextlib.suppress(OSError):
             proc.stdout.close()
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=2)
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+        if proc.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2)
         with REGISTRY_LOCK:
             LIVE_PROCS.discard(proc)
-    if timed_out.is_set():
+
+    if timed_out and not aborted and not overflow and not (cancel is not None and cancel.is_set()):
         raise subprocess.TimeoutExpired(argv, timeout)
-    text = b"".join(chunks).decode("utf-8", errors="replace")
-    return proc.returncode, text, overflow
+    stdout_text = b"".join(out_chunks).decode("utf-8", errors="replace")
+    stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace")
+    return proc.returncode, stdout_text, stderr_text, overflow, aborted
+
+
+def run_bounded_stdout(argv, timeout, max_bytes=MAX_LIVE_STDOUT, cancel=None, **options):
+    """Run a command with no stdin, capping stdout at `max_bytes` and killing its process group past the cap or timeout.
+
+    Returns (returncode, stdout_text, overflow). Raises subprocess.TimeoutExpired or OSError."""
+    rc, stdout_text, _stderr, overflow, _aborted = _run_bounded_pipes(
+        argv, timeout, max_bytes=max_bytes, capture_stderr=False, cancel=cancel, **options,
+    )
+    return rc, stdout_text, overflow
 
 
 def no_browser_env(temp_dir, base_env=None, *, extra=None):
     """Build a probe environment whose PATH leads with no-op `open`/`xdg-open` stubs so signed-out CLIs cannot pop a browser."""
     env = dict(os.environ if base_env is None else base_env)
-    bin_dir = os.path.join(temp_dir, "no-browser")
-    os.makedirs(bin_dir, mode=0o700, exist_ok=True)
+    holder = tempfile.mkdtemp(prefix="nb-", dir=temp_dir)
+    bin_dir = os.path.join(holder, "no-browser")
+    os.mkdir(bin_dir, 0o700)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     for name in ("open", "xdg-open"):
         stub = os.path.join(bin_dir, name)
-        with open(stub, "w", encoding="utf-8") as f:
-            f.write("#!/bin/sh\nexit 0\n")
-        os.chmod(stub, 0o700)
+        fd = os.open(stub, flags, 0o700)
+        try:
+            os.write(fd, b"#!/bin/sh\nexit 0\n")
+        finally:
+            os.close(fd)
     path = env.get("PATH") or ""
     env["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
+    env["BROWSER"] = os.path.join(bin_dir, "open")
     if extra:
         env.update(extra)
     return env
@@ -170,129 +287,25 @@ def run_bounded_streams(
     timeout,
     *,
     max_bytes=MAX_LIVE_STDOUT,
-    stderr_max_bytes=4096,
     cancel=None,
     abort_substrings=(),
     cwd=None,
     env=None,
 ):
-    """Run a command with no stdin, draining stdout and stderr concurrently with byte caps, timeout, and early abort patterns.
+    """Run a command with no stdin, draining stdout and stderr with byte caps, deadline, and early abort substrings.
 
-    Returns (returncode, stdout_text, stderr_text, overflow, aborted_match). Raises subprocess.TimeoutExpired or OSError.
+    Returns (returncode, stdout_text, stderr_text, overflow, aborted). Raises subprocess.TimeoutExpired or OSError.
     """
-    if cancel is not None and cancel.is_set():
-        return -signal.SIGKILL, "", "", False, None
-    proc = subprocess.Popen(
+    return _run_bounded_pipes(
         argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=0,
+        timeout,
+        max_bytes=max_bytes,
+        capture_stderr=True,
+        cancel=cancel,
+        abort_substrings=abort_substrings,
         cwd=cwd,
         env=env,
-        start_new_session=True,
     )
-    if not register_live(proc, cancel):
-        with contextlib.suppress(OSError):
-            proc.stdout.close()
-        with contextlib.suppress(OSError):
-            proc.stderr.close()
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=2)
-        return -signal.SIGKILL, "", "", False, None
-    timed_out = threading.Event()
-    state_lock = threading.Lock()
-    overflow = [False]
-    aborted = [None]
-    out_chunks = []
-    err_chunks = []
-    needles = tuple((s, s.lower().encode("utf-8")) for s in abort_substrings if s)
-    carry_len = max((len(n) - 1 for _, n in needles), default=0)
-
-    def on_timeout():
-        timed_out.set()
-        kill_group(proc)
-
-    def scan_abort(buf, carry):
-        if not needles:
-            return b""
-        hay = (carry + buf).lower()
-        for raw_label, needle in needles:
-            if needle in hay:
-                with state_lock:
-                    if aborted[0] is None:
-                        aborted[0] = raw_label
-                kill_group(proc)
-                return b""
-        return hay[-carry_len:] if carry_len > 0 else b""
-
-    def read_stdout():
-        remaining = max_bytes
-        carry = b""
-        try:
-            while True:
-                chunk = proc.stdout.read(min(8192, remaining + 1))
-                if not chunk:
-                    break
-                carry = scan_abort(chunk, carry)
-                if len(chunk) > remaining:
-                    out_chunks.append(chunk[:remaining])
-                    with state_lock:
-                        overflow[0] = True
-                    kill_group(proc)
-                    break
-                out_chunks.append(chunk)
-                remaining -= len(chunk)
-        except OSError:
-            pass
-
-    def read_stderr():
-        kept = 0
-        scanned = 0
-        carry = b""
-        try:
-            while True:
-                chunk = proc.stderr.read(8192)
-                if not chunk:
-                    break
-                if kept < stderr_max_bytes:
-                    take = min(len(chunk), stderr_max_bytes - kept)
-                    err_chunks.append(chunk[:take])
-                    kept += take
-                if scanned < max_bytes:
-                    carry = scan_abort(chunk[: max_bytes - scanned], carry)
-                    scanned += len(chunk)
-        except OSError:
-            pass
-
-    t_out = threading.Thread(target=read_stdout, daemon=True)
-    t_err = threading.Thread(target=read_stderr, daemon=True)
-    timer = threading.Timer(timeout, on_timeout)
-    t_out.start()
-    t_err.start()
-    timer.start()
-    try:
-        proc.wait()
-        t_out.join(timeout=2)
-        t_err.join(timeout=2)
-    finally:
-        timer.cancel()
-        kill_group(proc)
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=2)
-        t_out.join(timeout=2)
-        t_err.join(timeout=2)
-        with contextlib.suppress(OSError):
-            proc.stdout.close()
-        with contextlib.suppress(OSError):
-            proc.stderr.close()
-        with REGISTRY_LOCK:
-            LIVE_PROCS.discard(proc)
-    if timed_out.is_set() and aborted[0] is None:
-        raise subprocess.TimeoutExpired(argv, timeout)
-    stdout_text = b"".join(out_chunks).decode("utf-8", errors="replace")
-    stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace")
-    return proc.returncode, stdout_text, stderr_text, overflow[0], aborted[0]
 
 
 # ---- cache, locks and cooldowns ----------------------------------------------------------------------
@@ -1403,11 +1416,10 @@ def ask_agy_acp_usage(command, *, session_id=None, cwd=None, timeout=LIVE_READ_T
                     proc.wait(timeout=2)
                 with REGISTRY_LOCK:
                     LIVE_PROCS.discard(proc)
+                if not session_id and resolved_sid:
+                    clean_agy_conversation(command, resolved_sid, env=probe_env)
     except OSError as exc:
         return None, f"cannot run {safe_exe(argv[0])}: {exc.strerror or exc}"
-    finally:
-        if not session_id and resolved_sid:
-            clean_agy_conversation(command, resolved_sid, env=env)
     if cancel is not None and cancel.is_set():
         return None, "cancelled"
     if timed_out.is_set():
