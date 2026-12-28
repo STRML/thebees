@@ -22,7 +22,7 @@ html, body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #dce5f2;
+  background: #141c24;
   color: var(--text);
   font-family: var(--font-sans);
   user-select: none;
@@ -40,7 +40,20 @@ html, body {
   inset: 0;
   pointer-events: none;
   z-index: 2;
-  background: radial-gradient(ellipse at center, rgba(8, 12, 22, 0) 62%, rgba(8, 12, 22, 0.24) 100%);
+  background:
+    radial-gradient(ellipse at center, rgba(4, 8, 13, 0) 50%, rgba(4, 8, 13, 0.44) 100%),
+    linear-gradient(to bottom, rgba(110, 150, 170, 0.07), rgba(4, 8, 13, 0) 16%, rgba(4, 8, 13, 0) 84%, rgba(4, 8, 13, 0.18));
+}
+
+.viewport-grain {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  opacity: 0.045;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23grain)'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
 }
 
 .hidden { display: none !important; }
@@ -53,8 +66,8 @@ html, body {
   height: 7px;
   margin: -3.5px 0 0 -3.5px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.85);
-  box-shadow: 0 0 0 1.5px rgba(15, 23, 42, 0.65);
+  background: rgba(214, 246, 248, 0.92);
+  box-shadow: 0 0 0 1.5px rgba(8, 14, 21, 0.78), 0 0 8px rgba(110, 185, 195, 0.5);
   pointer-events: none;
   z-index: 10;
 }
@@ -69,10 +82,11 @@ html, body {
   align-items: center;
   gap: 10px;
   padding: 7px 12px;
-  background: var(--bg-panel);
+  background: rgba(8, 14, 21, 0.90);
   backdrop-filter: blur(10px);
-  border: 1px solid var(--border);
+  border: 1px solid rgba(110, 185, 195, 0.24);
   border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(190, 232, 240, 0.07), 0 10px 28px rgba(0, 0, 0, 0.38);
   z-index: 20;
   white-space: nowrap;
 }
@@ -283,9 +297,10 @@ html, body {
   gap: 4px;
   padding: 10px 18px;
   border-radius: 10px;
-  background: rgba(15, 23, 42, 0.84);
+  background: rgba(8, 14, 21, 0.90);
   backdrop-filter: blur(8px);
-  border: 1px solid var(--border);
+  border: 1px solid rgba(110, 185, 195, 0.24);
+  box-shadow: inset 0 1px 0 rgba(190, 232, 240, 0.06), 0 12px 30px rgba(0, 0, 0, 0.35);
   font-size: 13px;
   z-index: 15;
   pointer-events: none;
@@ -293,7 +308,7 @@ html, body {
 .banner-keys {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--muted);
+  color: #9fb8c0;
 }
 
 /* Empty floor notice */
@@ -323,9 +338,9 @@ html, body {
   min-width: 270px;
   padding: 10px 16px;
   border-radius: 9px;
-  background: rgba(18, 25, 36, 0.92);
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  background: rgba(8, 14, 21, 0.90);
+  border: 1px solid rgba(110, 185, 195, 0.24);
+  box-shadow: inset 0 1px 0 rgba(190, 232, 240, 0.06), 0 10px 30px rgba(0, 0, 0, 0.4), 0 0 18px rgba(110, 185, 195, 0.08);
   text-align: center;
   z-index: 18;
   pointer-events: none;
@@ -342,7 +357,7 @@ html, body {
   margin-top: 3px;
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--muted);
+  color: #9bb4be;
 }
 .prompt-hint {
   margin-top: 5px;
