@@ -359,21 +359,22 @@ function buildWallMaps(maxAniso) {
     roughCtx.fillRect(x, y0, width, len);
   }
 
-  colCtx.strokeStyle = "rgba(72, 82, 76, 0.34)";
-  bumpCtx.strokeStyle = "rgba(38, 38, 38, 0.45)";
-  for (let c = 0; c < 5; c++) {
-    let x = 20 + rand() * (S - 40);
-    let y = 30 + rand() * (S - 140);
-    colCtx.lineWidth = 0.8 + rand() * 0.5;
-    bumpCtx.lineWidth = 1;
+  // Subtle hairline plaster stress fissures (kept fine so large walls never look stamped)
+  colCtx.strokeStyle = "rgba(72, 82, 76, 0.14)";
+  bumpCtx.strokeStyle = "rgba(56, 56, 56, 0.18)";
+  for (let c = 0; c < 3; c++) {
+    let x = 28 + rand() * (S - 56);
+    let y = 36 + rand() * (S - 160);
+    colCtx.lineWidth = 0.55 + rand() * 0.3;
+    bumpCtx.lineWidth = 0.7;
     colCtx.beginPath();
     bumpCtx.beginPath();
     colCtx.moveTo(x, y);
     bumpCtx.moveTo(x, y);
-    const segs = 4 + Math.floor(rand() * 4);
+    const segs = 3 + Math.floor(rand() * 3);
     for (let s = 0; s < segs; s++) {
-      x += (rand() - 0.5) * 26;
-      y += 8 + rand() * 18;
+      x += (rand() - 0.5) * 11;
+      y += 6 + rand() * 14;
       colCtx.lineTo(x, y);
       bumpCtx.lineTo(x, y);
     }
@@ -1366,6 +1367,7 @@ export function createPBRMaterials(renderer) {
     scuffDecal: new THREE.MeshBasicMaterial({
       map: grimeDecalTex,
       transparent: true,
+      opacity: 0.46,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -1,

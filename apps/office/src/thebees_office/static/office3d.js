@@ -69,9 +69,6 @@ const _scratchRight = new THREE.Vector3();
 const _scratchTarget = new THREE.Vector3();
 const _upAxis = new THREE.Vector3(0, 1, 0);
 
-// Non-shadow tactical flashlight uses an aliased constructor; only hallSpot/baySpot cast shadows.
-const SpotLightCtor = THREE.SpotLight;
-
 function ballastSag(elapsed, phase) {
   // Deterministic fluorescent ballast hum with an occasional smooth voltage sag (never rapid strobe).
   const t = elapsed + phase;
@@ -292,7 +289,7 @@ export class OfficeScene {
     this.scene.add(this.bayAccentLight);
 
     this.flashlightOn = false;
-    this.flashlight = new SpotLightCtor("#e8f4ff", 0, 18, 0.44, 0.58, 1.55);
+    this.flashlight = new THREE.SpotLight("#e8f4ff", 0, 18, 0.44, 0.58, 1.55);
     this.flashlight.castShadow = false;
     this.flashlight.position.set(0, EYE_Y, 0);
     this.scene.add(this.flashlight);
@@ -396,21 +393,16 @@ export class OfficeScene {
     });
     this.sharedMats.add(this._beaconMat);
 
-    // Fallback-safe cross-track materials (pbr.js adds these keys in a sibling track).
-    this._ductMat = this.mats.ductSteel || this.mats.brushedSteel;
-    this._ductKey = this.mats.ductSteel ? "ductSteel" : "brushedSteel";
+    this._ductMat = this.mats.ductSteel;
+    this._ductKey = "ductSteel";
     this._conduitKey = "conduitPipe";
     this._cameraLensKey = "cameraLens";
-    this._scuffMat = this.mats.scuffDecal || this.mats.contactShadow;
-    this._scuffKey = this.mats.scuffDecal ? "scuffDecal" : "contactShadow";
-    this._exitRedMat = this.mats.exitSignRed || this._beaconMat;
+    this._scuffMat = this.mats.scuffDecal;
+    this._scuffKey = "scuffDecal";
+    this._exitRedMat = this.mats.exitSignRed;
     this._exitKey = "exitSignRed";
-    this._exitBoxKey = "exitSignRedBox";
-    this._flickerTileMat =
-      this.mats.flickerLightTile && this.mats.flickerLightTile !== this.mats.lightTile
-        ? this.mats.flickerLightTile
-        : null;
-    this._flickerTileBase = this._flickerTileMat ? this._flickerTileMat.emissiveIntensity : 0;
+    this._flickerTileMat = this.mats.flickerLightTile;
+    this._flickerTileBase = this._flickerTileMat.emissiveIntensity;
     this._attentionBeamMat = new THREE.MeshStandardMaterial({
       color: "#ef4444",
       emissive: "#ef4444",
@@ -1087,8 +1079,6 @@ export class OfficeScene {
 
   _addCorridorFixtures(batch, signAtlas, northZ, southZ, rowsCount) {
     const northFace = northZ + 0.125;
-    const exitMat = this._exitRedMat;
-    const exitBoxKey = this._exitBoxKey;
     const ductKey = this._ductKey;
     const ductMat = this._ductMat;
     const scuffKey = this._scuffKey;
@@ -1127,17 +1117,18 @@ export class OfficeScene {
       batch.addBox("pcLed", this.geos.unitBox, this.mats.pcLed, 0.022, 0.022, 0.022, padX - side * 0.050, 1.395, padZ, 0, { color: bay.room.ultra ? "#ef4444" : "#34d399" });
     }
 
-    // Fire-alarm pull station + extinguisher cabinets on corridor/end walls
+    // Fire-alarm pull station + extinguisher cabinets on corridor/end walls (painted crimson enamel, non-emissive)
     batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.20, 0.30, 0.05, 2.05, 1.45, northFace + 0.03, 0, { castShadow: true });
-    batch.addBox(exitBoxKey, this.geos.unitBox, exitMat, 0.13, 0.20, 0.045, 2.05, 1.45, northFace + 0.06, 0, { castShadow: true });
+    batch.addBox("fireCabinet", this.geos.unitBox, this.mats.cabinet, 0.13, 0.20, 0.045, 2.05, 1.45, northFace + 0.06, 0, { color: "#991b1b", castShadow: true, receiveShadow: true });
     batch.addBox("brushedSteel", this.geos.unitBox, this.mats.brushedSteel, 0.07, 0.035, 0.05, 2.05, 1.42, northFace + 0.09, 0, { castShadow: true });
     batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.38, 0.66, 0.14, -2.05, 1.25, northFace + 0.075, 0, { castShadow: true });
-    batch.addBox(exitBoxKey, this.geos.unitBox, exitMat, 0.30, 0.56, 0.025, -2.05, 1.25, northFace + 0.155, 0, { castShadow: false });
+    batch.addBox("fireCabinet", this.geos.unitBox, this.mats.cabinet, 0.30, 0.56, 0.025, -2.05, 1.25, northFace + 0.155, 0, { color: "#8f1d1d", receiveShadow: true });
     batch.addBox("brushedSteel", this.geos.unitBox, this.mats.brushedSteel, 0.045, 0.22, 0.035, -1.90, 1.22, northFace + 0.175, 0, { castShadow: false });
     batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.38, 0.66, 0.14, -4.5, 1.25, southZ - 0.20, 0, { castShadow: true });
-    batch.addBox(exitBoxKey, this.geos.unitBox, exitMat, 0.30, 0.56, 0.025, -4.5, 1.25, southZ - 0.27, 0, { castShadow: false });
+    batch.addBox("fireCabinet", this.geos.unitBox, this.mats.cabinet, 0.30, 0.56, 0.025, -4.5, 1.25, southZ - 0.27, 0, { color: "#8f1d1d", receiveShadow: true });
+    batch.addBox("brushedSteel", this.geos.unitBox, this.mats.brushedSteel, 0.045, 0.22, 0.035, -4.35, 1.22, southZ - 0.285, 0, { castShadow: false });
     batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.20, 0.30, 0.05, 4.9, 1.45, 2.06, 0, { castShadow: true });
-    batch.addBox(exitBoxKey, this.geos.unitBox, exitMat, 0.13, 0.20, 0.045, 4.9, 1.45, 2.09, 0, { castShadow: true });
+    batch.addBox("fireCabinet", this.geos.unitBox, this.mats.cabinet, 0.13, 0.20, 0.045, 4.9, 1.45, 2.09, 0, { color: "#991b1b", castShadow: true, receiveShadow: true });
 
     // Grounded floor grime / scuff decals at high-traffic choke points
     const addGrime = (x, z, sx, sy, rot) => {

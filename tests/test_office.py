@@ -729,7 +729,9 @@ class TestOfficeStateAndServer(unittest.TestCase):
         self.assertNotIn("transmission:", pbr_js)
         self.assertNotIn("transmission:", office3d_js)
         self.assertEqual(office3d_js.count("new THREE.PointLight"), 1)
-        self.assertEqual(office3d_js.count("new THREE.SpotLight"), 2)
+        # 2 shadow-casting overhead troffer SpotLights + 1 non-shadow tactical flashlight
+        self.assertEqual(office3d_js.count("new THREE.SpotLight"), 3)
+        self.assertIn("this.flashlight.castShadow = false", office3d_js)
         self.assertIn("shadowMap.autoUpdate = false", office3d_js)
         self.assertNotIn("playerWorldPos.clone()", chars_js)
 
@@ -960,6 +962,39 @@ scheduledTick();
 assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, false, "shadow refresh must stay bounded across single frame");
 for (let k = 0; k < 3; k++) scheduledTick();
 assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, true, "nearby animated worker must refresh shadowMap within bounded interval");
+
+// 5d. Tactical flashlight toggle + audio click + flicker ballast modulation without shadow churn
+let clickCount = 0;
+const flashSpot = new THREE.SpotLight("#e8f4ff", 0, 18, 0.44, 0.58, 1.55);
+flashSpot.castShadow = false;
+const fakeFlash = {{
+  flashlightOn: false,
+  flashlight: flashSpot,
+  audio: {{ playFlashlightClick() {{ clickCount++; }} }},
+}};
+assert.equal(OfficeScene.prototype.toggleFlashlight.call(fakeFlash), true);
+assert.equal(flashSpot.intensity, 18);
+assert.equal(flashSpot.castShadow, false);
+assert.equal(clickCount, 1);
+assert.equal(OfficeScene.prototype.toggleFlashlight.call(fakeFlash), false);
+assert.equal(flashSpot.intensity, 0);
+assert.equal(clickCount, 2);
+
+fakeLoopScene.renderer.shadowMap.needsUpdate = false;
+fakeLoopScene.desks.clear();
+fakeLoopScene._hallTroffers = [{{ x: 0, z: -8, flicker: true, phase: 0.2 }}];
+fakeLoopScene._activeHallTroffer = fakeLoopScene._hallTroffers[0];
+fakeLoopScene._clock = {{ getDelta: () => 0.016, elapsedTime: 0.4 }};
+scheduledTick();
+assert.equal(fakeLoopScene.renderer.shadowMap.needsUpdate, false, "flicker intensity sag must not dirty shadowMap");
+assert.ok(hallSpot.intensity >= 10 && hallSpot.intensity <= 30, `expected bounded flicker intensity, got ${{hallSpot.intensity}}`);
+
+// 5e. OfficeAudio mute/click safety without AudioContext
+const {{ OfficeAudio }} = await import(pathToFileURL({str(static_dir / "audio.js")!r}).href);
+const audioInst = new OfficeAudio();
+audioInst.playFlashlightClick();
+assert.equal(audioInst.toggleMute(), true);
+assert.equal(audioInst.toggleMute(), false);
 fakeLoopScene._running = false;
 """
         proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=20)
