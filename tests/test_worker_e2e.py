@@ -17,10 +17,10 @@ except ImportError:  # pragma: no cover
     redis = None
 
 try:
-    from tests.e2e_isolation import isolate_redis_keys
+    from tests.e2e_isolation import isolate_redis_keys, read_complete_jsonl
     from tests.inproc_cli import run_cli_inproc
 except ImportError:  # run from inside tests/
-    from e2e_isolation import isolate_redis_keys
+    from e2e_isolation import isolate_redis_keys, read_complete_jsonl
     from inproc_cli import run_cli_inproc
 from thebees import store
 
@@ -223,10 +223,31 @@ class ThebeesE2E(unittest.TestCase):
         return self.r.hgetall(store.k_member(self.room, agent))
 
     def seat_calls(self):
-        if not os.path.exists(self.log):
-            return []
-        with open(self.log) as f:
-            return [json.loads(line) for line in f]
+        return read_complete_jsonl(self.log)
+
+
+class ReadCompleteJsonlTest(unittest.TestCase):
+    def test_skips_unterminated_trailing_line_until_newline_lands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "seat.log")
+            self.assertEqual(read_complete_jsonl(path), [])
+            with open(path, "wb") as f:
+                f.write(b'{"n": 1}\n\n{"n": 2, "prompt": "partial \xc3')
+            self.assertEqual(read_complete_jsonl(path), [{"n": 1}])
+            with open(path, "ab") as f:
+                f.write(b'\xa9 done"}\r')
+            self.assertEqual(read_complete_jsonl(path), [{"n": 1}])
+            with open(path, "ab") as f:
+                f.write(b"\n")
+            self.assertEqual(read_complete_jsonl(path), [{"n": 1}, {"n": 2, "prompt": "partial \u00e9 done"}])
+
+    def test_still_raises_on_corrupt_complete_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "seat.log")
+            with open(path, "wb") as f:
+                f.write(b"{corrupt\n")
+            with self.assertRaises(json.JSONDecodeError):
+                read_complete_jsonl(path)
 
 
 RUNNING_TOTAL_SEAT = textwrap.dedent("""\

@@ -4,6 +4,7 @@ Every E2E test gets a unique ``THEBEES_KEY_PREFIX`` for the duration of the test
 archives are then scoped to that prefix, so tests that touch global Redis state can run next to each other
 on one DB without deleting or counting each other's keys.
 """
+import json
 import os
 import uuid
 from unittest import mock
@@ -16,3 +17,17 @@ def isolate_redis_keys(testcase):
     patcher.start()
     testcase.addCleanup(patcher.stop)
     return prefix
+
+
+def read_complete_jsonl(path):
+    """Parse only LF-terminated JSONL records so polling helpers never trip on a mid-write tail."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return []
+    return [
+        json.loads(line.decode("utf-8"))
+        for line in raw.split(b"\n")[:-1]
+        if line.strip()
+    ]
