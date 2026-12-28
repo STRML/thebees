@@ -32,6 +32,11 @@ const PLAYER_RADIUS = 0.38;
 const STICKY_COLORS = ["#fef08a", "#fca5a5", "#93c5fd", "#86efac", "#fdba74"];
 const MAX_STICKY_PARTICLES = 28;
 const ANIM_SHADOW_INTERVAL = 0.16;
+const DUST_MOTE_COUNT = 160;
+const DUST_SPAN = 16;
+const DUST_HALF_SPAN = 8;
+const DUST_Y_MIN = 0.15;
+const DUST_Y_SPAN = 3.2;
 
 function nearestTroffer(troffers, pos) {
   let best = null;
@@ -60,7 +65,26 @@ const _scratchQuat = new THREE.Quaternion();
 const _scratchScale = new THREE.Vector3(1, 1, 1);
 const _scratchZero = new THREE.Vector3(0, 0, 0);
 const _scratchCol = new THREE.Color();
+const _scratchRight = new THREE.Vector3();
+const _scratchTarget = new THREE.Vector3();
 const _upAxis = new THREE.Vector3(0, 1, 0);
+
+// Non-shadow tactical flashlight uses an aliased constructor; only hallSpot/baySpot cast shadows.
+const SpotLightCtor = THREE.SpotLight;
+
+function ballastSag(elapsed, phase) {
+  // Deterministic fluorescent ballast hum with an occasional smooth voltage sag (never rapid strobe).
+  const t = elapsed + phase;
+  let level = 0.965 + 0.035 * Math.sin(t * 1.9) + 0.012 * Math.sin(t * 6.7 + 1.3);
+  const period = 5.8;
+  const u = ((t % period) + period) % period;
+  if (u < 0.95) {
+    const envelope = Math.sin((u / 0.95) * Math.PI);
+    const dip = 0.44 + 0.10 * Math.sin(t * 0.27 + 0.8);
+    level *= 1 - envelope * envelope * dip;
+  }
+  return Math.max(0.42, Math.min(1.0, level));
+}
 
 function buildSharedPrimitives() {
   const unitBox = new THREE.BoxGeometry(1, 1, 1);
@@ -171,8 +195,8 @@ export class OfficeScene {
     this.callbacks = callbacks;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color("#b8c5d9");
-    this.scene.fog = new THREE.Fog("#b8c5d9", 36, 92);
+    this.scene.background = new THREE.Color("#141c24");
+    this.scene.fog = new THREE.Fog("#141c24", 11, 44);
 
     this.camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.08, 100);
     this.camera.rotation.order = "YXZ";
@@ -186,7 +210,7 @@ export class OfficeScene {
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
     this.renderer.toneMapping = THREE.AgXToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 0.96;
 
     // Studio Severance HDRI environment map (gives glass, mullions, chrome & monitors physical reflections!)
     this.envRT = createOfficeEnvironment(this.renderer);
@@ -226,10 +250,10 @@ export class OfficeScene {
       this.charAssets.phoneMat,
     ]);
 
-    this.hemiLight = new THREE.HemisphereLight("#d8e6ff", "#14203d", 0.24);
+    this.hemiLight = new THREE.HemisphereLight("#8fb2be", "#0a121a", 0.15);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight("#f7faff", 1.12);
+    this.sunLight = new THREE.DirectionalLight("#c5dceb", 0.72);
     this.sunLight.position.set(11, 13, 9);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
@@ -247,9 +271,9 @@ export class OfficeScene {
     this._lastShadowSnapX = 9999;
     this._lastShadowSnapZ = 9999;
 
-    this.hallSpot = new THREE.SpotLight("#edf5ff", 28, 18, 1.04, 0.72, 1.72);
+    this.hallSpot = new THREE.SpotLight("#d8f0ec", 28, 18, 1.04, 0.72, 1.72);
     this.hallSpot.position.set(0, CEILING_Y - 0.14, 0);
-    this.baySpot = new THREE.SpotLight("#f2f7ff", 28, 19, 1.08, 0.72, 1.68);
+    this.baySpot = new THREE.SpotLight("#d8f0ec", 28, 19, 1.08, 0.72, 1.68);
     this.baySpot.position.set(-5, CEILING_Y - 0.14, -5);
     for (const [spot, far] of [[this.hallSpot, 16], [this.baySpot, 17]]) {
       spot.castShadow = true;
@@ -266,6 +290,13 @@ export class OfficeScene {
     this.bayAccentLight = new THREE.PointLight("#dcebff", 2.2, 15, 1.75);
     this.bayAccentLight.position.set(0, 2.7, 0);
     this.scene.add(this.bayAccentLight);
+
+    this.flashlightOn = false;
+    this.flashlight = new SpotLightCtor("#e8f4ff", 0, 18, 0.44, 0.58, 1.55);
+    this.flashlight.castShadow = false;
+    this.flashlight.position.set(0, EYE_Y, 0);
+    this.scene.add(this.flashlight);
+    this.scene.add(this.flashlight.target);
 
     this._hallTroffers = [];
     this._bayTroffers = [];
@@ -300,6 +331,35 @@ export class OfficeScene {
     this.scene.add(this.particlePool);
     this._activeParticleCount = 0;
 
+    // Pooled drifting dust motes wrapped seamlessly around the player (1 draw call, zero per-frame GC).
+    this._dustMat = this.mats.dustMote || this.mats.glowHalo;
+    this._dustMesh = new THREE.InstancedMesh(this.geos.unitPlane, this._dustMat, DUST_MOTE_COUNT);
+    this._dustMesh.frustumCulled = false;
+    this._dustMesh.matrixAutoUpdate = false;
+    this._dustMesh.updateMatrix();
+    this._dustMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this._dustBase = new Float32Array(DUST_MOTE_COUNT * 3);
+    this._dustPhase = new Float32Array(DUST_MOTE_COUNT * 2);
+    let dustSeed = 0x1f123bb5;
+    const dustRand = () => {
+      dustSeed = (dustSeed + 0x6d2b79f5) >>> 0;
+      let t = dustSeed;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    for (let i = 0; i < DUST_MOTE_COUNT; i++) {
+      this._dustBase[i * 3] = dustRand() * DUST_SPAN;
+      this._dustBase[i * 3 + 1] = DUST_Y_MIN + dustRand() * DUST_Y_SPAN;
+      this._dustBase[i * 3 + 2] = dustRand() * DUST_SPAN;
+      this._dustPhase[i * 2] = dustRand() * Math.PI * 2;
+      this._dustPhase[i * 2 + 1] = dustRand();
+      _scratchMat.compose(_scratchPos.set(0, -20, 0), _scratchQuat.identity(), _scratchZero);
+      this._dustMesh.setMatrixAt(i, _scratchMat);
+    }
+    this._dustMesh.instanceMatrix.needsUpdate = true;
+    this.scene.add(this._dustMesh);
+
     // First-person hands + optional coffee mug attached to camera
     this._buildFirstPersonRig();
     this.scene.add(this.camera);
@@ -318,6 +378,8 @@ export class OfficeScene {
     this._chairSwivelMesh = null;
     this._lowerBodyMesh = null;
     this._bankerBoxMesh = null;
+    this._cameraLedIndices = [];
+    this._cameraLedOn = null;
     this._chairSwivelNeedsUpload = false;
     this._lowerBodyNeedsUpload = false;
     this._bankerBoxNeedsUpload = false;
@@ -333,6 +395,22 @@ export class OfficeScene {
       roughness: 0.25,
     });
     this.sharedMats.add(this._beaconMat);
+
+    // Fallback-safe cross-track materials (pbr.js adds these keys in a sibling track).
+    this._ductMat = this.mats.ductSteel || this.mats.brushedSteel;
+    this._ductKey = this.mats.ductSteel ? "ductSteel" : "brushedSteel";
+    this._conduitKey = "conduitPipe";
+    this._cameraLensKey = "cameraLens";
+    this._scuffMat = this.mats.scuffDecal || this.mats.contactShadow;
+    this._scuffKey = this.mats.scuffDecal ? "scuffDecal" : "contactShadow";
+    this._exitRedMat = this.mats.exitSignRed || this._beaconMat;
+    this._exitKey = "exitSignRed";
+    this._exitBoxKey = "exitSignRedBox";
+    this._flickerTileMat =
+      this.mats.flickerLightTile && this.mats.flickerLightTile !== this.mats.lightTile
+        ? this.mats.flickerLightTile
+        : null;
+    this._flickerTileBase = this._flickerTileMat ? this._flickerTileMat.emissiveIntensity : 0;
     this._attentionBeamMat = new THREE.MeshStandardMaterial({
       color: "#ef4444",
       emissive: "#ef4444",
@@ -471,6 +549,9 @@ export class OfficeScene {
         this.teleportToBay(idx);
       } else if (e.code === "Digit0") {
         this.teleportToKitchenette();
+      } else if (e.code === "KeyL") {
+        this.audio.unlock();
+        this.toggleFlashlight();
       }
     });
 
@@ -496,6 +577,13 @@ export class OfficeScene {
     this.coffeeMug.visible = this.holdingCoffee;
     if (this.holdingCoffee) this.audio.playCoffee();
     return this.holdingCoffee;
+  }
+
+  toggleFlashlight() {
+    this.flashlightOn = !this.flashlightOn;
+    this.flashlight.intensity = this.flashlightOn ? 18 : 0;
+    this.audio.playFlashlightClick?.();
+    return this.flashlightOn;
   }
 
   teleportToBay(index) {
@@ -639,6 +727,8 @@ export class OfficeScene {
     this._chairSwivelMesh = null;
     this._lowerBodyMesh = null;
     this._bankerBoxMesh = null;
+    this._cameraLedIndices = [];
+    this._cameraLedOn = null;
     this._hallTroffers = [];
     this._bayTroffers = [];
     this._activeHallTroffer = null;
@@ -787,6 +877,8 @@ export class OfficeScene {
       this._addTroffer(batch, 0, z, 2.55, 1.22, false, "hall");
     }
 
+    this._addIndustrialCeiling(batch, northZ);
+
     // Build South Kitchenette & Headroom Lounge
     this._buildKitchenette(batch, signAtlas, southZ);
 
@@ -826,6 +918,8 @@ export class OfficeScene {
       this._addCreviceAO(batch, side * (HALL_HALF_W - 0.36), 0.4, 3.0, 0.48, side === -1 ? Math.PI / 2 : -Math.PI / 2);
       this._addCreviceAO(batch, side * (HALL_HALF_W - 0.36), northZ + 1.7, 3.4, 0.48, side === -1 ? Math.PI / 2 : -Math.PI / 2);
     }
+
+    this._addCorridorFixtures(batch, signAtlas, northZ, southZ, rowsCount);
 
     // Flush ALL batched static architecture, cubicles, desks, props, chairs, lower bodies, LEDs, and AO decals!
     const instanced = batch.flush(this.worldGroup);
@@ -890,16 +984,21 @@ export class OfficeScene {
   }
 
   _addTroffer(batch, x, z, w, d, ultra, zone = "bay") {
+    const list = zone === "hall" ? this._hallTroffers : this._bayTroffers;
+    const idx = list.length;
+    const flicker = zone === "hall" ? idx % 3 === 1 : (zone === "bay" && !ultra && idx % 4 === 3);
+    const phase = idx * 1.37 + (zone === "hall" ? 0 : 2.1);
     if (zone === "hall") {
-      this._hallTroffers.push({ x, z });
+      this._hallTroffers.push({ x, z, flicker, phase });
     } else {
-      this._bayTroffers.push({ x, z, ultra: Boolean(ultra), warm: zone === "lounge" });
+      this._bayTroffers.push({ x, z, ultra: Boolean(ultra), warm: zone === "lounge", flicker, phase });
     }
     batch.addBox("trofferFrame", this.geos.unitBox, this.mats.trofferFrame, w + 0.14, 0.045, d + 0.14, x, CEILING_Y - 0.012, z, 0);
+    const useFlickerMat = flicker && this._flickerTileMat;
     batch.addTRS(
-      ultra ? "ultraLightTile" : "lightTile",
+      useFlickerMat ? "flickerLightTile" : ultra ? "ultraLightTile" : "lightTile",
       this.geos.unitPlane,
-      ultra ? this.mats.ultraLightTile : this.mats.lightTile,
+      useFlickerMat ? this._flickerTileMat : ultra ? this.mats.ultraLightTile : this.mats.lightTile,
       x, CEILING_Y - 0.036, z,
       Math.PI / 2, 0, 0,
       w, d, 1,
@@ -927,6 +1026,184 @@ export class OfficeScene {
     const shaftH = 2.65;
     batch.addTRS("lightShaft", this.geos.unitPlane, this.mats.lightShaft, x, CEILING_Y - shaftH / 2 - 0.04, z, 0, 0, 0, w * 1.45, shaftH, 1, { color: shaftColor });
     batch.addTRS("lightShaft", this.geos.unitPlane, this.mats.lightShaft, x, CEILING_Y - shaftH / 2 - 0.04, z, 0, Math.PI / 2, 0, d * 1.65, shaftH, 1, { color: shaftColor });
+  }
+
+  _addExitBulkhead(batch, signAtlas, x, y, z, rotY) {
+    const nx = Math.sin(rotY);
+    const nz = Math.cos(rotY);
+    batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.92, 0.30, 0.12, x, y, z, rotY, { castShadow: true });
+    batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.08, 0.16, 0.08, x, y + 0.23, z, rotY);
+    batch.addTRS(this._exitKey, this.geos.unitPlane, this._exitRedMat, x + nx * 0.064, y, z + nz * 0.064, 0, rotY, 0, 0.76, 0.21, 1);
+    batch.addTRS("glowHalo", this.geos.unitPlane, this.mats.glowHalo, x + nx * 0.070, y, z + nz * 0.070, 0, rotY, 0, 1.5, 0.52, 1, { color: "#ef4444" });
+    signAtlas.addSignQuad(
+      "EXIT",
+      { bg: "#3f0a0a", fg: "#fee2e2", accent: "#ef4444", width: 160, height: 56 },
+      0.60, 0.20, x + nx * 0.078, y, z + nz * 0.078, rotY,
+    );
+  }
+
+  _addIndustrialCeiling(batch, northZ) {
+    const startZ = northZ + 0.35;
+    const endZ = 1.82;
+    const len = Math.max(0.5, endZ - startZ);
+    const midZ = (startZ + endZ) / 2;
+    const ductX = -1.85;
+    const ductY = CEILING_Y - 0.14;
+
+    // Galvanized rectangular HVAC main trunk + seam flanges + hanger straps + bottom return grilles
+    batch.addTRS(this._ductKey, this.geos.unitBox, this._ductMat, ductX, ductY, midZ, 0, 0, 0, 0.50, 0.24, len, { castShadow: true, receiveShadow: true });
+    for (let z = startZ + 0.9; z < endZ - 0.4; z += 2.7) {
+      batch.addTRS(this._ductKey, this.geos.unitBox, this._ductMat, ductX, ductY, z, 0, 0, 0, 0.56, 0.28, 0.06, { castShadow: true, receiveShadow: true });
+      for (const dx of [-0.24, 0.24]) {
+        batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.035, 0.16, 0.035, ductX + dx, CEILING_Y - 0.07, z, 0, { castShadow: true });
+      }
+    }
+    for (let z = startZ + 1.8; z < endZ - 0.6; z += 5.4) {
+      batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.34, 0.022, 0.26, ductX, ductY - 0.13, z, 0, { castShadow: true });
+      for (let k = -2; k <= 2; k++) {
+        batch.addBox("brushedSteel", this.geos.unitBox, this.mats.brushedSteel, 0.30, 0.012, 0.022, ductX, ductY - 0.145, z + k * 0.045, 0, { castShadow: false });
+      }
+    }
+
+    // Twin parallel electrical conduit pipes + junction clamps
+    const conduitY = CEILING_Y - 0.14;
+    for (const cx of [1.74, 1.90]) {
+      batch.addTRS(this._conduitKey, this.geos.cyl10, this._ductMat, cx, conduitY, midZ, Math.PI / 2, 0, 0, 0.064, len, 0.064, { castShadow: true });
+    }
+    for (let z = startZ + 1.2; z < endZ - 0.4; z += 3.1) {
+      batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.28, 0.075, 0.06, 1.82, conduitY, z, 0, { castShadow: true });
+    }
+
+    // Recessed ceiling return-air vent grilles between hallway troffers
+    for (const t of this._hallTroffers) {
+      const vz = t.z - 2.1;
+      if (vz < northZ + 1.1 || vz > 1.4) continue;
+      batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.88, 0.03, 0.48, 0, CEILING_Y - 0.02, vz, 0, { castShadow: false });
+      for (let k = -2; k <= 2; k++) {
+        batch.addBox("brushedSteel", this.geos.unitBox, this.mats.brushedSteel, 0.78, 0.018, 0.035, 0, CEILING_Y - 0.037, vz + k * 0.08, 0, { castShadow: false });
+      }
+    }
+  }
+
+  _addCorridorFixtures(batch, signAtlas, northZ, southZ, rowsCount) {
+    const northFace = northZ + 0.125;
+    const exitMat = this._exitRedMat;
+    const exitBoxKey = this._exitBoxKey;
+    const ductKey = this._ductKey;
+    const ductMat = this._ductMat;
+    const scuffKey = this._scuffKey;
+    const scuffMat = this._scuffMat;
+
+    // Glowing red EXIT bulkheads above Archive Elevator and Break Room archway
+    this._addExitBulkhead(batch, signAtlas, 0, 3.16, northZ + 0.18, 0);
+    this._addExitBulkhead(batch, signAtlas, 0, 3.14, 1.86, Math.PI);
+
+    // Corner ceiling security cameras with blinking recording LEDs
+    const cameras = [{ x: -1.95, z: northZ + 1.25, dir: 1 }];
+    for (let row = 1; row < rowsCount; row++) {
+      cameras.push({
+        x: row % 2 === 0 ? 1.95 : -1.95,
+        z: -(row * (BAY_SPAN + BAY_GAP) + 0.9),
+        dir: row % 2 === 0 ? -1 : 1,
+      });
+    }
+    cameras.push({ x: 1.95, z: 1.55, dir: -1 });
+    for (const cam of cameras) {
+      const cy = CEILING_Y - 0.36;
+      batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.045, 0.34, 0.045, cam.x, CEILING_Y - 0.17, cam.z, 0, { castShadow: true });
+      batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.16, 0.13, 0.30, cam.x, cy, cam.z, 0, { castShadow: true });
+      batch.addTRS(this._cameraLensKey, this.geos.cyl10, this.mats.glass, cam.x, cy - 0.005, cam.z + cam.dir * 0.15, Math.PI / 2, 0, 0, 0.11, 0.06, 0.11, { castShadow: false });
+      const ledRef = batch.addBox("pcLed", this.geos.unitBox, this.mats.pcLed, 0.028, 0.028, 0.022, cam.x + 0.055, cy + 0.035, cam.z + cam.dir * 0.145, 0, { color: "#ef4444" });
+      this._cameraLedIndices.push(ledRef.index);
+    }
+
+    // Access-control badge readers beside bay doorways
+    for (const bay of this.bays.values()) {
+      const side = bay.side;
+      const padX = side * (HALL_HALF_W - 0.085);
+      const padZ = bay.centerZ - DOOR_HALF_W;
+      this._addStaticBox(batch, "blackMetal", 0.065, 0.17, 0.11, padX, 1.34, padZ, this.mats.blackMetal);
+      this._addStaticBox(batch, "brushedSteel", 0.02, 0.10, 0.075, padX - side * 0.038, 1.35, padZ, this.mats.brushedSteel);
+      batch.addBox("pcLed", this.geos.unitBox, this.mats.pcLed, 0.022, 0.022, 0.022, padX - side * 0.050, 1.395, padZ, 0, { color: bay.room.ultra ? "#ef4444" : "#34d399" });
+    }
+
+    // Fire-alarm pull station + extinguisher cabinets on corridor/end walls
+    batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.20, 0.30, 0.05, 2.05, 1.45, northFace + 0.03, 0, { castShadow: true });
+    batch.addBox(exitBoxKey, this.geos.unitBox, exitMat, 0.13, 0.20, 0.045, 2.05, 1.45, northFace + 0.06, 0, { castShadow: true });
+    batch.addBox("brushedSteel", this.geos.unitBox, this.mats.brushedSteel, 0.07, 0.035, 0.05, 2.05, 1.42, northFace + 0.09, 0, { castShadow: true });
+    batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.38, 0.66, 0.14, -2.05, 1.25, northFace + 0.075, 0, { castShadow: true });
+    batch.addBox(exitBoxKey, this.geos.unitBox, exitMat, 0.30, 0.56, 0.025, -2.05, 1.25, northFace + 0.155, 0, { castShadow: false });
+    batch.addBox("brushedSteel", this.geos.unitBox, this.mats.brushedSteel, 0.045, 0.22, 0.035, -1.90, 1.22, northFace + 0.175, 0, { castShadow: false });
+    batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.38, 0.66, 0.14, -4.5, 1.25, southZ - 0.20, 0, { castShadow: true });
+    batch.addBox(exitBoxKey, this.geos.unitBox, exitMat, 0.30, 0.56, 0.025, -4.5, 1.25, southZ - 0.27, 0, { castShadow: false });
+    batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.20, 0.30, 0.05, 4.9, 1.45, 2.06, 0, { castShadow: true });
+    batch.addBox(exitBoxKey, this.geos.unitBox, exitMat, 0.13, 0.20, 0.045, 4.9, 1.45, 2.09, 0, { castShadow: true });
+
+    // Grounded floor grime / scuff decals at high-traffic choke points
+    const addGrime = (x, z, sx, sy, rot) => {
+      batch.addTRS(scuffKey, this.geos.unitPlane, scuffMat, x, 0.0085, z, -Math.PI / 2, rot, 0, sx, sy, 1);
+    };
+    addGrime(0, northZ + 1.05, 1.8, 1.25, 0.15);
+    addGrime(-1.7, northZ + 1.6, 0.9, 0.7, -0.4);
+    addGrime(1.7, northZ + 1.5, 0.85, 0.75, 0.55);
+    addGrime(3.6, southZ - 1.45, 2.6, 1.25, 0.08);
+    addGrime(3.2, southZ - 1.75, 1.0, 0.8, 0.5);
+    addGrime(-1.7, 1.55, 1.0, 0.75, -0.25);
+    addGrime(1.75, 1.45, 0.95, 0.7, 0.35);
+    let gi = 0;
+    for (let z = southZ - 4.2; z > northZ + 2.2; z -= 4.2) {
+      const gx = gi % 2 === 0 ? -(HALL_HALF_W - 0.5) : HALL_HALF_W - 0.5;
+      addGrime(gx, z, 0.95 + (gi % 3) * 0.18, 0.72 + ((gi + 1) % 2) * 0.16, (gi % 2 === 0 ? 1 : -1) * 0.32);
+      gi++;
+    }
+    for (const bay of this.bays.values()) {
+      const dx = bay.side * (HALL_HALF_W - 0.24);
+      addGrime(dx, bay.centerZ + 0.45, 1.15, 0.8, bay.side * 0.18);
+      addGrime(dx, bay.centerZ - 0.5, 1.05, 0.78, -bay.side * 0.24);
+    }
+
+    // Corridor clutter: supply crates + banker-box stacks tucked against walls/alcoves
+    const addCrate = (x, z, w, h, d, rotY, stack) => {
+      for (let i = 0; i < stack; i++) {
+        const y = h / 2 + i * h;
+        const jx = i === 0 ? 0 : 0.04 * (i % 2 === 0 ? 1 : -1);
+        const jz = i === 0 ? 0 : 0.03 * i;
+        const ry = rotY + i * 0.11;
+        batch.addBox(ductKey, this.geos.unitBox, ductMat, w, h, d, x + jx, y, z + jz, ry, { castShadow: true, receiveShadow: true });
+        batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, w + 0.024, 0.05, d + 0.024, x + jx, y, z + jz, ry, { castShadow: true });
+      }
+    };
+    const addBankerStack = (x, z, count, rotY) => {
+      for (let i = 0; i < count; i++) {
+        const y = 0.135 + i * 0.275;
+        const ox = i % 2 === 0 ? -0.015 : 0.02;
+        const oz = i % 3 === 0 ? 0.02 : -0.015;
+        batch.addBox("cabinet", this.geos.unitBox, this.mats.cabinet, 0.46, 0.27, 0.36, x + ox, y, z + oz, rotY + i * 0.07, { castShadow: true, receiveShadow: true });
+        batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, 0.22, 0.012, 0.20, x + ox, y + 0.141, z + oz, rotY + i * 0.07, { castShadow: false });
+      }
+    };
+    addCrate(-2.16, northZ + 0.62, 0.56, 0.44, 0.52, 0.18, 2);
+    addCrate(-2.18, northZ + 1.38, 0.48, 0.38, 0.44, -0.22, 1);
+    addBankerStack(2.16, northZ + 0.62, 3, -0.15);
+    addBankerStack(-4.85, southZ - 0.58, 2, 0.12);
+    let ci = 0;
+    for (const bay of this.bays.values()) {
+      if (ci % 2 === 0) {
+        const cz = bay.centerZ + (bay.side === -1 ? 2.85 : -2.85);
+        addCrate(bay.side * (HALL_HALF_W - 0.44), cz, 0.5, 0.38, 0.46, bay.side * 0.16, ci % 4 === 0 ? 2 : 1);
+      }
+      ci++;
+    }
+
+    // Dark floor cable-protector ramps near Archive / Break Room walls
+    const addCableRamp = (x, z, length) => {
+      batch.addBox("blackMetal", this.geos.unitBox, this.mats.blackMetal, length, 0.035, 0.24, x, 0.0175, z, 0, { castShadow: true, receiveShadow: true });
+      for (const off of [-0.32, 0, 0.32]) {
+        batch.addBox("brushedSteel", this.geos.unitBox, this.mats.brushedSteel, 0.028, 0.014, 0.22, x + off, 0.040, z, 0, { castShadow: false });
+      }
+    };
+    addCableRamp(0, northZ + 2.25, 2.6);
+    addCableRamp(4.0, 2.22, 2.4);
   }
 
   _buildKitchenette(batch, signAtlas, southZ) {
@@ -1504,15 +1781,29 @@ export class OfficeScene {
   _updateInteriorLights(elapsed) {
     // Re-render shadows only when the active troffer changes.
     this._activeHallTroffer = this._snapSpotToTroffer(this._hallTroffers, this.hallSpot, this._activeHallTroffer);
+    const activeHall = this._activeHallTroffer;
+    if (activeHall) {
+      const sag = activeHall.flicker ? ballastSag(elapsed, activeHall.phase) : 1;
+      this.hallSpot.intensity = 28 * sag;
+    }
 
     const prevBay = this._activeBayTroffer;
     const nextBay = this._snapSpotToTroffer(this._bayTroffers, this.baySpot, prevBay);
     if (nextBay) {
       this._activeBayTroffer = nextBay;
       if (nextBay !== prevBay) {
-        this.baySpot.color.set(nextBay.ultra ? "#ff9e4a" : nextBay.warm ? "#ffebd2" : "#f0f6ff");
+        this.baySpot.color.set(nextBay.ultra ? "#ff9e4a" : nextBay.warm ? "#ffebd2" : "#d8f0ec");
       }
-      this.baySpot.intensity = nextBay.ultra ? (30 + Math.sin(elapsed * 3.8) * 3.8) : nextBay.warm ? 25 : 28;
+      const baseIntensity = nextBay.ultra ? (30 + Math.sin(elapsed * 3.8) * 3.8) : nextBay.warm ? 25 : 28;
+      const sag = nextBay.flicker ? ballastSag(elapsed, nextBay.phase) : 1;
+      this.baySpot.intensity = baseIntensity * sag;
+    }
+
+    if (this._flickerTileMat) {
+      let sag = 1;
+      if (activeHall?.flicker) sag = ballastSag(elapsed, activeHall.phase);
+      else if (nextBay?.flicker) sag = ballastSag(elapsed, nextBay.phase);
+      this._flickerTileMat.emissiveIntensity = this._flickerTileBase * (0.84 + 0.16 * sag);
     }
 
     // Keep bounce fill elevated to avoid eye-level specular hotspots on wall screens.
@@ -1686,6 +1977,66 @@ export class OfficeScene {
     if (active === 0) this.particlePool.visible = false;
   }
 
+  _updateDustMotes(elapsed) {
+    const mesh = this._dustMesh;
+    if (!mesh) return;
+    const px = this.playerPos.x;
+    const pz = this.playerPos.z;
+    const base = this._dustBase;
+    const phase = this._dustPhase;
+    _scratchQuat.copy(this.camera.quaternion);
+    for (let i = 0; i < DUST_MOTE_COUNT; i++) {
+      const i3 = i * 3;
+      const i2 = i * 2;
+      const ph = phase[i2];
+      const freq = phase[i2 + 1];
+      const driftX =
+        Math.sin(elapsed * (0.16 + freq * 0.14) + ph) * 0.34 +
+        Math.sin(elapsed * 0.09 + ph * 2.3) * 0.20;
+      const driftY = Math.sin(elapsed * (0.22 + freq * 0.10) + ph * 1.7) * 0.16;
+      const driftZ =
+        Math.cos(elapsed * (0.14 + freq * 0.13) + ph * 0.9) * 0.34 +
+        Math.cos(elapsed * 0.08 + ph * 1.4) * 0.20;
+      let relX = base[i3] - px + driftX;
+      relX = ((relX % DUST_SPAN) + DUST_SPAN) % DUST_SPAN - DUST_HALF_SPAN;
+      let relZ = base[i3 + 2] - pz + driftZ;
+      relZ = ((relZ % DUST_SPAN) + DUST_SPAN) % DUST_SPAN - DUST_HALF_SPAN;
+      let y = base[i3 + 1] + driftY;
+      y = DUST_Y_MIN + (((y - DUST_Y_MIN) % DUST_Y_SPAN) + DUST_Y_SPAN) % DUST_Y_SPAN;
+      const size = 0.018 + ((i * 7) % 11) * 0.0022;
+      _scratchPos.set(px + relX, y, pz + relZ);
+      _scratchScale.set(size, size, 1);
+      _scratchMat.compose(_scratchPos, _scratchQuat, _scratchScale);
+      mesh.setMatrixAt(i, _scratchMat);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  _updateFlashlight() {
+    if (this.flashlight.intensity <= 0) return;
+    _scratchEuler.set(this.pitch, this.yaw, 0, "YXZ");
+    _scratchForward.set(0, 0, -1).applyEuler(_scratchEuler);
+    _scratchRight.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+    this.flashlight.position.copy(this.camera.position).addScaledVector(_scratchRight, 0.24);
+    this.flashlight.position.y -= 0.16;
+    _scratchTarget.copy(this.flashlight.position).addScaledVector(_scratchForward, 7.0);
+    this.flashlight.target.position.copy(_scratchTarget);
+    this.flashlight.target.updateMatrixWorld();
+  }
+
+  _updateCameraLeds(elapsed) {
+    const indices = this._cameraLedIndices;
+    if (!indices || indices.length === 0 || !this._pcLedMesh?.instanceColor) return;
+    const on = Math.sin(elapsed * 4.2) > 0.15;
+    if (on === this._cameraLedOn) return;
+    this._cameraLedOn = on;
+    _scratchCol.setRGB(on ? 1.0 : 0.12, on ? 0.22 : 0.02, on ? 0.22 : 0.02);
+    for (let i = 0; i < indices.length; i++) {
+      this._pcLedMesh.setColorAt(indices[i], _scratchCol);
+    }
+    this._pcLedMesh.instanceColor.needsUpdate = true;
+  }
+
   getMinimapState() {
     for (let i = 0; i < this._minimapWorkers.length; i++) {
       const w = this._minimapWorkers[i];
@@ -1710,6 +2061,9 @@ export class OfficeScene {
       this._updateFirstPersonHands(dt, elapsed);
       this._updateTargetPrompt();
       this._updateParticles(dt);
+      this._updateDustMotes?.(elapsed);
+      this._updateFlashlight?.();
+      this._updateCameraLeds?.(elapsed);
       this._updateInteriorLights(elapsed);
 
       // Flush up to 2 dirty display canvas uploads per frame (nearest to camera first!)
