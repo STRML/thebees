@@ -70,6 +70,9 @@ CLAUDE_WINDOWS = (("five_hour", 5.0), ("seven_day", 168.0))
 AGY_POOL = "Gemini Models"
 AGY_WINDOWS = {"Weekly Limit Remaining": 168.0, "Five Hour Limit Remaining": 5.0}
 AGY_WINDOW_KEYS = {"weekly": 168.0, "5h": 5.0}
+# Mid-window quota resets can momentarily report remaining_fraction slightly above 1.0 (e.g. 1.006 / 101%).
+AGY_FRACTION_OVERSHOOT_MAX = 1.05
+AGY_PCT_OVERSHOOT_MAX = 105.0
 KIND_METERS = {"claude": "claude", "codex": "codex", "agy": "agy"}
 HARNESSES = ("claude", "codex", "omp", "agy")
 DETECT_TIMEOUT = 1
@@ -727,14 +730,15 @@ def parse_agy_quota(text, pool, now):
                         rf = bucket.get("remaining_fraction")
                         if rf is None:
                             continue
-                        if not finite(rf) or rf < 0.0 or rf > 1.0:
+                        if not finite(rf) or rf < 0.0 or rf > AGY_FRACTION_OVERSHOOT_MAX:
                             label = bucket.get("name") or bucket.get("window") or "bucket"
                             raise Unreadable(f"{label} remaining_fraction is {rf!r}, not a fraction in [0, 1]")
+                        rf = min(float(rf), 1.0)
                         reset_raw = bucket.get("reset_time")
                         resets_at = agy_epoch(reset_raw) if isinstance(reset_raw, str) else None
                         if reset_raw is not None and not isinstance(reset_raw, str):
                             raise Unreadable(f"reset_time is {reset_raw!r}, not a string")
-                        windows.append(window({"used_percent": (1.0 - float(rf)) * 100.0, "resets_at": resets_at}, length_h, now))
+                        windows.append(window({"used_percent": (1.0 - rf) * 100.0, "resets_at": resets_at}, length_h, now))
                 return [w for w in windows if w]
             if resp is None:
                 return []
@@ -748,8 +752,9 @@ def parse_agy_quota(text, pool, now):
         if not re.fullmatch(r"\d+(?:\.\d+)?", raw_pct):
             raise Unreadable(f"{parts[1]} is {parts[2][:20]!r}, not a percent")
         pct = float(raw_pct)
-        if not finite(pct) or pct > 100.0:
+        if not finite(pct) or pct > AGY_PCT_OVERSHOOT_MAX:
             raise Unreadable(f"{parts[1]} is {parts[2][:20]!r}, not a percent")
+        pct = min(pct, 100.0)
         windows.append(window({"used_percent": 100.0 - pct, "resets_at": agy_epoch(parts[3])}, AGY_WINDOWS[parts[1]], now))
     return [w for w in windows if w]
 

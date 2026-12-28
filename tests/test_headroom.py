@@ -904,6 +904,56 @@ class AgyMeterTest(CliCase):
             self.use(self.config(self.fake_agy(f"cat {bad_file}")))
             self.assertEqual(self.seats()["agy"]["score"], FAILED)
 
+    def test_agy_quota_clamps_small_remaining_overshoot_and_rejects_corrupt_values(self):
+        now = time.time()
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3 * DAY))
+        five_h = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 2 * 3600))
+
+        # JSON payload with small >1.0 overshoot (e.g. mid-window quota reset) clamps to 0% used.
+        payload = json.dumps({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "num_turns": 0,
+            "response": f"Gemini Models\tWeekly Limit Remaining\t68%\t{week}\nGemini Models\tFive Hour Limit Remaining\t101%\t{five_h}\n",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": 0.68, "reset_time": week},
+                            {"window": "5h", "remaining_fraction": 1.0054759979248047, "reset_time": five_h},
+                        ],
+                    }],
+                },
+            },
+        })
+        windows = headroom.parse_agy_quota(payload, "Gemini Models", now)
+        by_len = {w["length_h"]: w for w in windows}
+        self.assertAlmostEqual(by_len[5.0]["used"], 0.0)
+        self.assertAlmostEqual(by_len[168.0]["used"], 32.0)
+
+        # Text/TSV fallback with small >100% overshoot (e.g. 101%) clamps to 0% used.
+        tsv = f"Gemini Models\tWeekly Limit Remaining\t68%\t{week}\nGemini Models\tFive Hour Limit Remaining\t101%\t{five_h}\n"
+        tsv_windows = headroom.parse_agy_quota(tsv, "Gemini Models", now)
+        tsv_by_len = {w["length_h"]: w for w in tsv_windows}
+        self.assertAlmostEqual(tsv_by_len[5.0]["used"], 0.0)
+        self.assertAlmostEqual(tsv_by_len[168.0]["used"], 32.0)
+
+        # Overshoot beyond tolerance or negative values still fail closed.
+        for bad_rf in (-0.01, 1.06, 1.5):
+            bad_json = json.dumps({
+                "status": "SUCCESS",
+                "num_turns": 0,
+                "command": {"name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": [
+                    {"window": "5h", "remaining_fraction": bad_rf, "reset_time": five_h},
+                ]}]}},
+            })
+            with self.assertRaises(headroom.Unreadable):
+                headroom.parse_agy_quota(bad_json, "Gemini Models", now)
+        with self.assertRaises(headroom.Unreadable):
+            headroom.parse_agy_quota(f"Gemini Models\tFive Hour Limit Remaining\t106%\t{five_h}\n", "Gemini Models", now)
+
     def test_agy_probe_aborts_immediately_on_auth_error_blocks_browser_and_skips_fallbacks(self):
         env_log = os.path.join(self.tmp, "agy-auth-env.log")
         calls_log = os.path.join(self.tmp, "agy-auth-calls.log")
