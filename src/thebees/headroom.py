@@ -628,7 +628,7 @@ def read_best_cached_text(cache, now):
 
 
 AGY_AUTH_ABORT_STRINGS = ("authentication required", "invalid_grant")
-AGY_GUARD_FLAGS = ("--disable-slash-commands", "--settings", "--print-timeout")
+AGY_GUARD_FLAG_RE = re.compile(r"(?:^|[\s:])-{1,2}(?:disable-slash-commands|settings|print-timeout|output-format)\b")
 
 
 def _parse_agy_json(stdout):
@@ -694,11 +694,10 @@ def _agy_envelope_payload(obj):
     return None, None
 
 
-def _is_valid_agy_quota_output(stdout, obj=None):
+def _is_valid_agy_quota_output(stdout, obj):
     """True when `stdout` is either valid `agy` quota JSON or legacy TSV quota text."""
     if stdout.lstrip().startswith("{"):
-        parsed = _parse_agy_json(stdout) if obj is None else obj
-        groups, resp = _agy_envelope_payload(parsed)
+        groups, resp = _agy_envelope_payload(obj)
         return groups is not None or resp is not None
     return "Remaining" in stdout
 
@@ -793,12 +792,12 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
             if attempt_idx == 1:
                 # Never fall through from guarded `-p /usage` to unguarded `-p /quota` when the CLI
                 # returned a rejected JSON envelope (e.g. non-usage command or ERROR) or rejected one
-                # of our anti-model-turn guard flags.
+                # of our anti-model-turn guard flags (Go `flag` prints single-dash names and a Usage block).
                 if obj is not None:
                     return False
-                if any(flag in low for flag in AGY_GUARD_FLAGS):
+                if AGY_GUARD_FLAG_RE.search(low):
                     return False
-                return rc == 0 or any(tok in low for tok in ("unknown command", "/usage", "output-format"))
+                return rc == 0 or "unknown command" in low or "/usage" in low
             if rc == 0:
                 return obj is None or obj.get("status") is None
             return any(tok in low for tok in ("unknown command", "unexpected argument", "unknown flag", "usage", "output-format", "flag provided"))
@@ -879,7 +878,7 @@ def _agy_quota_reading(command, now, *, max_age=AGY_CACHE_SECS, allow_live=True,
                     remember_failure(failed)
                     msg = "agy /usage ran a model turn; keeping cached reading" if fallback_text else "agy /usage ran a model turn"
                     return (fallback_text, fallback_age, msg, "failed", fallback_ts) if fallback_text else ("", 0, msg, "failed", None)
-                if returncode == 0 and _is_valid_agy_quota_output(stdout, obj=obj):
+                if returncode == 0 and _is_valid_agy_quota_output(stdout, obj):
                     valid = True
                     break
                 if idx < len(attempts) - 1 and not _should_fallback_to_quota(idx, returncode, obj, stdout, stderr_text):

@@ -1121,6 +1121,18 @@ class ReviewFixTest(LiveCase):
         self.assertLess(time.monotonic() - t0, 1.5)
         self.assertEqual((rc, out, err, overflow, aborted), (0, "hello\n", "", False, False))
 
+        # Exited child whose detached grandchild continuously floods stderr must still stop at the deadline.
+        flooder = self.script(
+            "detached-stderr-flood",
+            f"#!{sys.executable}\nimport subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import sys, time\\nend = time.monotonic() + 3\\nwhile time.monotonic() < end: sys.stderr.write(\"x\" * 512); sys.stderr.flush(); time.sleep(0.005)'], start_new_session=True)\n"
+            "sys.stdout.write('ok\\n')\nsys.stdout.flush()\n",
+        )
+        t1 = time.monotonic()
+        rc2, out2, _err2, ovf2, abt2 = usage_live.run_bounded_streams([flooder], 0.2)
+        self.assertLess(time.monotonic() - t1, 0.8)
+        self.assertEqual((rc2, out2, ovf2, abt2), (0, "ok\n", False, False))
+
         # Abort pattern in a chunk larger than max_bytes must report aborted=True without overflow masking it.
         burst = self.script(
             "auth-burst",

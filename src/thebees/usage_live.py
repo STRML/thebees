@@ -163,8 +163,9 @@ def _run_bounded_pipes(
                 break
             exited = proc.poll() is not None
             rem = deadline - time.monotonic()
-            if rem <= 0 and not exited:
-                timed_out = True
+            if rem <= 0:
+                if not exited:
+                    timed_out = True
                 kill_group(proc)
                 break
             events = sel.select(timeout=0.0 if exited else min(0.05, rem))

@@ -1016,7 +1016,8 @@ class AgyMeterTest(CliCase):
         with open(unauth_calls) as f:
             self.assertEqual(len(f.readlines()), 1)
 
-        # Rejecting a slash-command guard flag on `-p /usage` must NOT fall through to unguarded `-p /quota`.
+        # Rejecting a slash-command guard flag on `-p /usage` (including Go `flag` single-dash errors
+        # followed by a Usage block mentioning `--output-format`) must NOT fall through to unguarded `-p /quota`.
         guard_calls = os.path.join(self.tmp, "guard-calls.log")
         guard_reject = self.script(
             "agy-guard-reject",
@@ -1025,7 +1026,7 @@ class AgyMeterTest(CliCase):
             f"if sys.argv[1:3] == ['usage', '--json']:\n"
             f"    sys.stderr.write('unexpected argument \"usage\"\\n'); sys.exit(2)\n"
             f"if '--disable-slash-commands=false' in sys.argv:\n"
-            f"    sys.stderr.write('unknown flag: --disable-slash-commands\\n'); sys.exit(2)\n"
+            f"    sys.stderr.write('flags provided but not defined: -disable-slash-commands\\nUsage of agy:\\n  --output-format  Output format (text, json)\\n  /usage help\\n'); sys.exit(2)\n"
             f"print('Gemini Models\\tWeekly Limit Remaining\\t90%\\t{week}')\n",
         )
         shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
@@ -1063,7 +1064,7 @@ class AgyMeterTest(CliCase):
         self.assertTrue((c_env["open"] or "").endswith("/no-browser/open"))
         self.assertTrue((c_env["browser"] or "").endswith("/no-browser/open"))
 
-        # Auth errors on `-p /usage` skip `conversations clean` instead of blocking on a signed-out CLI.
+        # Auth errors on `-p /usage` skip `conversations clean` even when stdout was not aborted mid-stream.
         auth_clean_calls = os.path.join(self.tmp, "auth-clean-calls.log")
         auth_p_agy = self.script(
             "agy-auth-p",
@@ -1071,7 +1072,7 @@ class AgyMeterTest(CliCase):
             f"open({auth_clean_calls!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
             f"if sys.argv[1:3] == ['usage', '--json']:\n"
             f"    sys.stderr.write('unexpected argument \"usage\"\\n'); sys.exit(2)\n"
-            f"print(json.dumps({{'conversation_id': 'auth-conv-1', 'status': 'ERROR', 'num_turns': 0, 'error': 'Authentication required'}}))\n",
+            f"print(json.dumps({{'conversation_id': 'auth-conv-1', 'status': 'ERROR', 'num_turns': 0, 'error': 'request unauthenticated'}}))\n",
         )
         shutil.rmtree(os.path.join(self.state, ".headroom"), ignore_errors=True)
         self.use(self.config(auth_p_agy))
