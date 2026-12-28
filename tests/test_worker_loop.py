@@ -26,7 +26,7 @@ from thebees import headroom, store, worker
 try:
     from tests.e2e_isolation import isolate_redis_keys, read_complete_jsonl
 except ModuleNotFoundError:
-    from e2e_isolation import isolate_redis_keys
+    from e2e_isolation import isolate_redis_keys, read_complete_jsonl
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 SRC = os.path.join(ROOT, "src")

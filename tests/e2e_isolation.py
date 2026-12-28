@@ -20,17 +20,14 @@ def isolate_redis_keys(testcase):
 
 
 def read_complete_jsonl(path):
-    """Parse only newline-terminated JSONL records so polling helpers never trip on a mid-write tail."""
+    """Parse only LF-terminated JSONL records so polling helpers never trip on a mid-write tail."""
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        with open(path, "rb") as f:
+            raw = f.read()
     except FileNotFoundError:
         return []
-    records = []
-    for line in text.splitlines(keepends=True):
-        if not line.endswith("\n"):
-            continue
-        stripped = line.strip()
-        if stripped:
-            records.append(json.loads(stripped))
-    return records
+    return [
+        json.loads(line.decode("utf-8"))
+        for line in raw.split(b"\n")[:-1]
+        if line.strip()
+    ]

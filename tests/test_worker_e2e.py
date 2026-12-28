@@ -231,18 +231,21 @@ class ReadCompleteJsonlTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "seat.log")
             self.assertEqual(read_complete_jsonl(path), [])
-            with open(path, "w", encoding="utf-8") as f:
-                f.write('{"n": 1}\n{"n": 2, "prompt": "partial')
+            with open(path, "wb") as f:
+                f.write(b'{"n": 1}\n\n{"n": 2, "prompt": "partial \xc3')
             self.assertEqual(read_complete_jsonl(path), [{"n": 1}])
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(' done"}\n')
-            self.assertEqual(read_complete_jsonl(path), [{"n": 1}, {"n": 2, "prompt": "partial done"}])
+            with open(path, "ab") as f:
+                f.write(b'\xa9 done"}\r')
+            self.assertEqual(read_complete_jsonl(path), [{"n": 1}])
+            with open(path, "ab") as f:
+                f.write(b"\n")
+            self.assertEqual(read_complete_jsonl(path), [{"n": 1}, {"n": 2, "prompt": "partial \u00e9 done"}])
 
     def test_still_raises_on_corrupt_complete_line(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "seat.log")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("{corrupt\n")
+            with open(path, "wb") as f:
+                f.write(b"{corrupt\n")
             with self.assertRaises(json.JSONDecodeError):
                 read_complete_jsonl(path)
 
