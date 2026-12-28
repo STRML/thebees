@@ -29,6 +29,52 @@ function truncate(str, max) {
   return str.length > max ? `${str.slice(0, max - 1)}…` : str;
 }
 
+export function applyCrtFinish(ctx, W, H, { scanAlpha = 0.11, vignetteAlpha = 0.32 } = {}) {
+  ctx.save();
+
+  ctx.fillStyle = `rgba(2, 8, 14, ${scanAlpha})`;
+  for (let y = 1; y < H; y += 4) {
+    ctx.fillRect(0, y, W, 1);
+  }
+
+  if (typeof ctx.createRadialGradient === "function") {
+    const glass = ctx.createRadialGradient(
+      W / 2, H / 2, Math.min(W, H) * 0.36,
+      W / 2, H / 2, Math.hypot(W, H) * 0.52,
+    );
+    glass.addColorStop(0, "rgba(2, 6, 12, 0)");
+    glass.addColorStop(0.62, "rgba(2, 6, 12, 0)");
+    glass.addColorStop(1, `rgba(2, 6, 12, ${vignetteAlpha})`);
+    ctx.fillStyle = glass;
+    ctx.fillRect(0, 0, W, H);
+  } else {
+    const bandX = Math.min(W, H) * 0.16;
+    const bandY = Math.min(W, H) * 0.14;
+    const edges = [
+      [0, 0, 0, bandY, 0, 0, W, bandY],
+      [0, H, 0, H - bandY, 0, H - bandY, W, bandY],
+      [0, 0, bandX, 0, 0, 0, bandX, H],
+      [W, 0, W - bandX, 0, W - bandX, 0, bandX, H],
+    ];
+    for (const [x0, y0, x1, y1, rx, ry, rw, rh] of edges) {
+      const edge = ctx.createLinearGradient(x0, y0, x1, y1);
+      edge.addColorStop(0, `rgba(2, 6, 12, ${vignetteAlpha})`);
+      edge.addColorStop(1, "rgba(2, 6, 12, 0)");
+      ctx.fillStyle = edge;
+      ctx.fillRect(rx, ry, rw, rh);
+    }
+  }
+
+  const sheen = ctx.createLinearGradient(0, 0, 0, H * 0.18);
+  sheen.addColorStop(0, "rgba(205, 238, 246, 0.12)");
+  sheen.addColorStop(0.5, "rgba(170, 215, 228, 0.04)");
+  sheen.addColorStop(1, "rgba(170, 215, 228, 0)");
+  ctx.fillStyle = sheen;
+  ctx.fillRect(0, 0, W, H * 0.18);
+
+  ctx.restore();
+}
+
 const _SIGN_CACHE = new Map();
 const _OPEN_SEAT_CACHE = new Map();
 const _PENDING_DISPLAYS = new Set();
@@ -84,9 +130,27 @@ export function drawSign(ctx, x, y, width, height, text, {
   ctx.fillStyle = bg;
   ctx.fillRect(x, y, width, height);
 
+  const sheen = ctx.createLinearGradient(x, y, x, y + height);
+  sheen.addColorStop(0, "rgba(255, 255, 255, 0.10)");
+  sheen.addColorStop(0.42, "rgba(255, 255, 255, 0.02)");
+  sheen.addColorStop(0.58, "rgba(0, 0, 0, 0.04)");
+  sheen.addColorStop(1, "rgba(0, 0, 0, 0.16)");
+  ctx.fillStyle = sheen;
+  ctx.fillRect(x, y, width, height);
+
+  ctx.fillStyle = "rgba(255, 255, 255, 0.022)";
+  for (let by = y + 2; by < y + height; by += 5) {
+    ctx.fillRect(x, by, width, 1);
+  }
+
   if (accent) {
+    const aw = Math.max(8, Math.round(width * 0.024));
     ctx.fillStyle = accent;
-    ctx.fillRect(x, y, Math.max(8, Math.round(width * 0.024)), height);
+    ctx.fillRect(x, y, aw, height);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.fillRect(x + aw - 1, y, 1, height);
+    ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+    ctx.fillRect(x + aw, y, 1, height);
   }
 
   ctx.strokeStyle = "rgba(255,255,255,0.16)";
@@ -94,6 +158,40 @@ export function drawSign(ctx, x, y, width, height, text, {
   const half = ctx.lineWidth / 2;
   ctx.strokeRect(x + half, y + half, width - ctx.lineWidth, height - ctx.lineWidth);
 
+  const wearSeed = (String(text || "").length * 31 + width * 3 + height) % 101;
+  ctx.fillStyle = "rgba(255, 255, 255, 0.055)";
+  for (let i = 0; i < 12; i++) {
+    const sx = x + 6 + ((wearSeed * (i + 5) * 29) % Math.max(1, width - 24));
+    const sy = y + (i % 2 === 0 ? 3 : height - 4);
+    ctx.fillRect(sx, sy, 3 + ((wearSeed + i * 13) % 16), 1);
+  }
+  ctx.fillStyle = "rgba(4, 8, 13, 0.10)";
+  for (let i = 0; i < 8; i++) {
+    const sx = x + 10 + ((wearSeed * (i + 2) * 17) % Math.max(1, width - 28));
+    const sy = y + (i % 2 === 0 ? height - 6 : 5);
+    ctx.fillRect(sx, sy, 5 + ((wearSeed + i * 7) % 12), 2);
+  }
+
+  const rivetR = Math.max(2.5, height * 0.035);
+  const rivetInset = Math.max(6, height * 0.07);
+  const accentW = accent ? Math.max(8, Math.round(width * 0.024)) : 0;
+  const rivets = [
+    [x + accentW + rivetInset, y + rivetInset],
+    [x + width - rivetInset - rivetR * 2, y + rivetInset],
+    [x + accentW + rivetInset, y + height - rivetInset - rivetR * 2],
+    [x + width - rivetInset - rivetR * 2, y + height - rivetInset - rivetR * 2],
+  ];
+  for (const [rx, ry] of rivets) {
+    roundRect(ctx, rx, ry, rivetR * 2, rivetR * 2, rivetR);
+    ctx.fillStyle = "rgba(196, 214, 226, 0.34)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(4, 8, 13, 0.6)";
+    ctx.lineWidth = Math.max(1, rivetR * 0.28);
+    ctx.stroke();
+    roundRect(ctx, rx + rivetR * 0.55, ry + rivetR * 0.55, rivetR, rivetR, rivetR * 0.5);
+    ctx.fillStyle = "rgba(6, 12, 20, 0.5)";
+    ctx.fill();
+  }
   ctx.fillStyle = fg;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
@@ -240,13 +338,22 @@ export class WorkerMonitorDisplay extends QueuedDisplay {
     if (member.state === "retired" || member.state === "gone") {
       ctx.fillStyle = "#0b0f17";
       ctx.fillRect(0, 0, W, H);
-      ctx.fillStyle = "#475569";
+      for (let i = 0; i < 32; i++) {
+        const y = (i * 97) % H;
+        ctx.fillStyle = `rgba(148, 197, 210, ${0.03 + (i % 4) * 0.012})`;
+        ctx.fillRect(0, y, W, 2 + (i % 3));
+      }
+      ctx.fillStyle = "#64748b";
       ctx.font = `700 32px "SF Mono", ui-monospace, monospace`;
       ctx.textAlign = "center";
       ctx.fillText(member.state === "retired" ? "DESK RETIRED · SIGNAL ENDED" : "NO SIGNAL · OFFLINE", W / 2, H / 2 - 18);
-      ctx.fillStyle = "#64748b";
+      ctx.fillStyle = "#7c95a1";
       ctx.font = `500 22px "SF Mono", ui-monospace, monospace`;
       ctx.fillText(truncate(member.doing || member.agent, 56), W / 2, H / 2 + 28);
+      ctx.fillStyle = "#4f6f7a";
+      ctx.font = `600 18px "SF Mono", ui-monospace, monospace`;
+      ctx.fillText("SIGNAL LOST // TERMINAL LOCKED", W / 2, H / 2 + 68);
+      applyCrtFinish(ctx, W, H, { scanAlpha: 0.13, vignetteAlpha: 0.4 });
       this.texture.needsUpdate = true;
       return;
     }
@@ -363,6 +470,7 @@ export class WorkerMonitorDisplay extends QueuedDisplay {
     ctx.font = `700 15px "SF Mono", ui-monospace, monospace`;
     ctx.fillText("PRESS E FOR FULL RUNDOWN", W - 36, 608);
 
+    applyCrtFinish(ctx, W, H);
     this.texture.needsUpdate = true;
   }
 }
@@ -495,6 +603,7 @@ export class BayShowcaseDisplay extends QueuedDisplay {
       });
     }
 
+    applyCrtFinish(ctx, W, H);
     this.texture.needsUpdate = true;
   }
 }
@@ -538,6 +647,7 @@ export class HeadroomTvDisplay extends QueuedDisplay {
       ctx.fillStyle = "#64748b";
       ctx.font = `600 24px "SF Mono", ui-monospace, monospace`;
       ctx.fillText("Run `thebees headroom` to populate live seat quotas", W / 2, H / 2);
+      applyCrtFinish(ctx, W, H);
       this.texture.needsUpdate = true;
       return;
     }
@@ -592,6 +702,7 @@ export class HeadroomTvDisplay extends QueuedDisplay {
       drawBar(x + 240, "7D", acct.pct_7d);
     });
 
+    applyCrtFinish(ctx, W, H);
     this.texture.needsUpdate = true;
   }
 }
