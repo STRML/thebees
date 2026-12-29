@@ -884,6 +884,36 @@ class QueensWakeupTests(unittest.TestCase):
         self.assertFalse(queens._message_addresses_queen({"body": "unaddressed room broadcast about #15682"}, qid))
         self.assertFalse(queens._message_addresses_queen({"body": "email nadia@example.com about deploy"}, qid))
 
+    def test_wake_mentions_survives_replace_pages_past_noise_and_ignores_package_names(self) -> None:
+        hub = _MiniHub()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                state_path = Path(td) / "queens.json"
+                env = {"QUEENS_URL": hub.url, "QUEENS_STATE": str(state_path)}
+                qid = "sam:nadia-commercializer"
+                with mock.patch.dict(os.environ, env, clear=False):
+                    def run(*argv: str) -> tuple[int, str]:
+                        out = io.StringIO()
+                        with redirect_stdout(out):
+                            rc = cli.main(["queens", *argv])
+                        return rc, out.getvalue()
+
+                    run("join", "--id", qid, "--repo", "org/app", "--wake", "mentions")
+                    run("join", "--id", qid, "--repo", "org/app", "--replace")
+                    self.assertEqual(json.loads(state_path.read_text())["queens"][qid]["wake"], "mentions")
+
+                    for body in ("noise one", "noise two", "bump @nadia/ui", "@nadia look"):
+                        run("send", "--room", "repo:org/app", "--id", "peer:coord", body)
+
+                    rc, out = run("tail", "--unread", "--json", "--id", qid, "--limit", "2")
+                    self.assertEqual(rc, 0)
+                    self.assertEqual([m["body"] for m in json.loads(out)["messages"]], ["@nadia look"])
+
+                    rc, out = run("tail", "--mentions-only", "--json", "--room", "repo:org/app", "--id", qid)
+                    self.assertEqual([m["body"] for m in json.loads(out)["messages"]], ["@nadia look"])
+        finally:
+            hub.close()
+
     def test_wake_mentions_watch_and_tail_skip_unaddressed_but_advance_cursor(self) -> None:
         hub = _MiniHub()
         try:

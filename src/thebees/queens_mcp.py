@@ -225,7 +225,10 @@ class QueensMCPServer:
                             return False
                         mid = queens._int_id(msg.get("id"))
                         pending_reset = {rm: reset_from.pop(rm)} if rm in reset_from else None
-                        if msg.get("from") == qid:
+                        if msg.get("from") == qid or (
+                            queens._queen_wake_mentions_only(paths, qid, self.args)
+                            and not queens._message_addresses_queen(msg, qid)
+                        ):
                             if mid is not None:
                                 room_cursors[rm] = max(room_cursors.get(rm, 0), mid)
                                 try:
@@ -391,6 +394,7 @@ class QueensMCPServer:
                 to=qid or "",
                 exclude_from=qid or "",
                 fail_partial=True,
+                mentions_only=queens._queen_wake_mentions_only(paths, qid, self.args),
             )
             if not msgs:
                 return {"content": [{"type": "text", "text": "no unread messages"}]}
