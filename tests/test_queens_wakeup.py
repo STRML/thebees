@@ -27,6 +27,7 @@ class _MiniHub:
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
         self.queens: dict[str, dict] = {}
+        self.join_payloads: list[dict] = []
         self.rooms: dict[str, list[dict]] = {}
         self.next_ids: dict[str, int] = {}
         self.closed = False
@@ -58,6 +59,7 @@ class _MiniHub:
                 parsed = urllib.parse.urlparse(self.path)
                 qid = urllib.parse.unquote(parsed.path.removeprefix("/v1/queens/"))
                 with hub.lock:
+                    hub.join_payloads.append(data)
                     rec = {
                         "queen_id": qid,
                         "owner": "alice@example.com",
@@ -869,6 +871,79 @@ class QueensWakeupTests(unittest.TestCase):
             server_release.set()
             t_cli.join(timeout=1.0)
             t_srv.join(timeout=1.0)
+
+    def test_message_addresses_queen_matches_to_cc_and_mentions(self) -> None:
+        qid = "sam:nadia-commercializer"
+        self.assertTrue(queens._message_addresses_queen({"to": [qid], "body": "hi"}, qid))
+        self.assertTrue(queens._message_addresses_queen({"cc": [qid], "body": "hi"}, qid))
+        self.assertTrue(queens._message_addresses_queen({"body": "@sam:nadia-commercializer check PR"}, qid))
+        self.assertTrue(queens._message_addresses_queen({"body": "hey @nadia-commercializer, please check"}, qid))
+        self.assertTrue(queens._message_addresses_queen({"body": "@nadia: can you take this?"}, qid))
+        self.assertTrue(queens._message_addresses_queen({"body": "@all please pull master"}, qid))
+        self.assertFalse(queens._message_addresses_queen({"body": "@sam:aeron-ttdev PR #15682 merged"}, qid))
+        self.assertFalse(queens._message_addresses_queen({"body": "unaddressed room broadcast about #15682"}, qid))
+        self.assertFalse(queens._message_addresses_queen({"body": "email nadia@example.com about deploy"}, qid))
+
+    def test_wake_mentions_watch_and_tail_skip_unaddressed_but_advance_cursor(self) -> None:
+        hub = _MiniHub()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                state_path = Path(td) / "queens.json"
+                env = {"QUEENS_URL": hub.url, "QUEENS_STATE": str(state_path)}
+                with mock.patch.dict(os.environ, env, clear=False):
+                    with redirect_stdout(io.StringIO()):
+                        rc = cli.main([
+                            "queens", "join", "--id", "sam:nadia-commercializer",
+                            "--repo", "org/app", "--wake", "mentions",
+                        ])
+                    self.assertEqual(rc, 0)
+                    # `wake` is local policy; the hub rejects unknown join fields with 422.
+                    self.assertNotIn("wake", hub.join_payloads[-1])
+
+                    def send(body: str) -> None:
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(
+                                cli.main([
+                                    "queens", "send", "--room", "repo:org/app",
+                                    "--id", "peer:coord", body,
+                                ]),
+                                0,
+                            )
+
+                    send("@sam:aeron-ttdev status update")
+                    send("unaddressed fyi")
+
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc_none = cli.main(["queens", "tail", "--unread", "--json", "--id", "sam:nadia-commercializer"])
+                    self.assertEqual(rc_none, store.RC_NONE)
+                    self.assertEqual(out.getvalue(), "")
+                    saved = json.loads(state_path.read_text())
+                    self.assertEqual(saved["queens"]["sam:nadia-commercializer"]["cursors"]["repo:org/app"], 2)
+
+                    send("hey @nadia please take slice 42")
+                    out2 = io.StringIO()
+                    with redirect_stdout(out2):
+                        rc_hit = cli.main(["queens", "tail", "--unread", "--json", "--id", "sam:nadia-commercializer"])
+                    self.assertEqual(rc_hit, 0)
+                    payload = json.loads(out2.getvalue())
+                    self.assertEqual(len(payload["messages"]), 1)
+                    self.assertEqual(payload["messages"][0]["id"], 3)
+
+                    send("broadcast noise")
+                    send("@sam:nadia-commercializer ping")
+                    out3 = io.StringIO()
+                    with redirect_stdout(out3):
+                        rc_watch = cli.main([
+                            "queens", "watch", "--first", "--json", "--id", "sam:nadia-commercializer",
+                        ])
+                    self.assertEqual(rc_watch, 0)
+                    delivered = json.loads(out3.getvalue().strip())
+                    self.assertEqual(delivered["id"], 5)
+                    saved2 = json.loads(state_path.read_text())
+                    self.assertEqual(saved2["queens"]["sam:nadia-commercializer"]["cursors"]["repo:org/app"], 5)
+        finally:
+            hub.close()
 
 
 if __name__ == "__main__":
