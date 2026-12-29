@@ -28,6 +28,7 @@ class TestLenses(unittest.TestCase):
             "architect": (False, "verifier", "plan"),
             "operator": (False, "verifier-lite", "both"),
             "skeptic": (False, "verifier", "plan"),
+            "contrarian": (False, "verifier", "plan"),
             "deslop": (True, "verifier-lite", "diff"),
             "chaos": (True, "verifier", "diff"),
         }

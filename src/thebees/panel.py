@@ -850,7 +850,7 @@ def check_plan(plan_path: str, *, workspace: str = ".") -> dict:
         "security_grep": sec_hit,
         "security_reasons": list(dict.fromkeys(sec_reasons)),
         "required_lenses": required_lenses,
-        "suggested_lenses": [],
+        "suggested_lenses": ["contrarian"],
         "workspace_clean_known": workspace_clean_known,
         "repo_context": repo_context,
     }

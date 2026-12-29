@@ -58,7 +58,7 @@ thebees climb init --id ID --goal "TEXT" --keep PATH [--keep PATH ...] \
   [--context-delta-tokens N] [--plateau-threshold 0..100] \
   [--build-cache disabled|per-slot] [--workspace DIR]
 
-# Run 1..K parallel legs (K >= 3 adds a lane=any, bold wildcard slot)
+# Run 1..K parallel legs (K >= 3 adds a lane=any, bold wildcard slot; bold and post-stall legs inject an anti-anchoring stance)
 thebees climb run --id ID [--workers K] [--harness SEAT] [--no-local] [--json]
 
 # Worker-side submission (exempt from refuse_if_worker; atomic .climb_outbox/.climb_inbox IPC)

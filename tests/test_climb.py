@@ -1263,6 +1263,65 @@ class ClimbRegressionTest(ClimbBaseTest):
         self.assertNotIn("omp-local", worker_cfg["seats"])
         self.assertEqual(worker_cfg["local"]["bonus"], 0)
 
+    def test_worker_prompt_anti_anchoring_stance_and_controller_wiring(self):
+        plan = climb.Plan(
+            climb_id="stance-test",
+            goal="Beat incumbent without triggering {STANCE} cascade",
+            mode="git",
+            base_ref="HEAD",
+            keep=["schedule.py"],
+            eval_argv=[sys.executable, EVAL_TOY],
+            direction="min",
+        )
+        tight = climb_cmd._render_worker_prompt(plan, "any", tier="tight", stalls=0)
+        self.assertNotIn("## Anti-anchoring stance", tight)
+        self.assertIn("Beat incumbent without triggering {STANCE} cascade", tight)
+        self.assertIn("schedule.py\n\n## Rules", tight)
+
+        bold = climb_cmd._render_worker_prompt(plan, "any", tier="bold", stalls=0)
+        self.assertIn("## Anti-anchoring stance", bold)
+        self.assertIn("Beat incumbent without triggering {STANCE} cascade", bold)
+        self.assertIn("schedule.py\n\n## Anti-anchoring stance", bold)
+
+        stalled = climb_cmd._render_worker_prompt(plan, "any", tier="tight", stalls=1)
+        self.assertIn("## Anti-anchoring stance", stalled)
+
+        # End-to-end controller check: 3 workers => slot 0 tight (no stance), slot 2 bold (anti-anchoring stance)
+        repo = os.path.join(self.tmp.name, "repo-stance")
+        _init_git_repo(repo)
+        rc, _, err = _capture_dispatch([
+            "init", "--id", "stance-e2e", "--mode", "git", "--workspace", repo,
+            "--goal", "Minimize score", "--keep", "schedule.py",
+            "--eval-json", json.dumps([sys.executable, EVAL_TOY]),
+            "--min", "--confirm-runs", "1", "--max-legs", "3", "--max-gpu-evals", "2",
+            "--lane", "alpha", "--lane", "beta",
+        ])
+        self.assertEqual(rc, 0, err)
+
+        seen_prompts: list[str] = []
+        seen_lock = threading.Lock()
+
+        def fake_oneshot(prompt, role, workspace, **kwargs):
+            if kwargs.get("zero_tools"):
+                return _oneshot_result('{"target": 4.0, "direction": "below"}')
+            with seen_lock:
+                seen_prompts.append(prompt)
+            return _oneshot_result("done", seat_name="codex", harness="codex")
+
+        ctrl = climb_cmd.ClimbController("stance-e2e", workers=3, cfg=_fake_cfg())
+        with (
+            mock.patch.object(climb_cmd.headroom, "scores", return_value={"claude-main": 90.0, "codex": 80.0}),
+            mock.patch.object(run_cmd, "invoke_oneshot", side_effect=fake_oneshot),
+        ):
+            ctrl.run()
+
+        self.assertEqual(len(seen_prompts), 3)
+        bold_prompts = [p for p in seen_prompts if "## Anti-anchoring stance" in p]
+        plain_prompts = [p for p in seen_prompts if "## Anti-anchoring stance" not in p]
+        self.assertEqual(len(bold_prompts), 1)
+        self.assertEqual(len(plain_prompts), 2)
+        self.assertIn("Lane: any\n", bold_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

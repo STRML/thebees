@@ -71,16 +71,23 @@ thebees --room "$R" goal "<short goal headline>" --subtitle "<one-line summary>"
 thebees --room "$R" join --as coordinator --role coordinator --harness <harness> --model <model> --workspace "$PWD"
 thebees --room "$R" state --as coordinator working --doing "Phase 0: plan debate"
 
-# 3. Spawn 2-4 orthogonal lenses across distinct vendors (outside macOS Seatbelt sandbox).
+# 3. Stage 1 — Blind initial critiques across distinct vendors (outside macOS Seatbelt sandbox).
+#    Pass `--blind` so initial lenses evaluate the plan independently without anchoring on whoever finishes first.
 #    Inline the full plan in the brief whenever a needs_tools:false lens may land on read-only agy.
-thebees spawn --room "$R" --as v-grounder  --lens grounder  --no-snapshot --workspace <repo> --brief briefs/plan-grounder.md
-thebees spawn --room "$R" --as v-architect --lens architect --no-snapshot --workspace <repo> --brief briefs/plan-architect.md
-thebees spawn --room "$R" --as v-skeptic   --lens skeptic   --no-snapshot --workspace <repo> --brief briefs/plan-skeptic.md
-# Add `--as v-pentester --lens pentester` whenever panel-check flags security_grep=true.
+thebees spawn --room "$R" --as v-grounder  --lens grounder  --blind --no-snapshot --workspace <repo> --brief briefs/plan-grounder.md
+thebees spawn --room "$R" --as v-architect --lens architect --blind --no-snapshot --workspace <repo> --brief briefs/plan-architect.md
+thebees spawn --room "$R" --as v-skeptic   --lens skeptic   --blind --no-snapshot --workspace <repo> --brief briefs/plan-skeptic.md
+# Add `--as v-pentester --lens pentester --blind` whenever panel-check flags security_grep=true.
 
-# 4. Arm background wait, let lenses @-debate contradictions (coordinator-mediated for read-only agy),
-#    revise the plan, and re-verify on the updated plan-<hash> until quorum passes:
+# 4. Arm background wait for Stage 1 critiques, then run Stage 2 — Anti-anchoring synthesis:
+#    Once initial verdicts arrive, spawn `v-contrarian` (suggested by `panel-check --plan`) unblinded — or with
+#    the plan + Stage 1 critiques inlined in its brief — to challenge shared premises, resist polite convergence,
+#    and test at least one orthogonal alternative before locking `plan-invariants.md`.
 thebees --room "$R" wait --as coordinator --wake-kinds question,verdict,done,system,blocked --timeout 1800
+thebees spawn --room "$R" --as v-contrarian --lens contrarian --no-snapshot --workspace <repo> --brief briefs/plan-contrarian.md
+
+# 5. Resolve real contradictions via direct `--to <lens>` prompts (delivered even to `--blind` lenses),
+#    revise the plan, and re-verify on the updated plan-<hash> until quorum passes:
 thebees --room "$R" verdicts --sha plan-<hash>   # exit 0 = unanimous PASS, 1 = CHANGES_NEEDED, 10 = PENDING/GONE
 ```
 
@@ -333,7 +340,8 @@ external actions such as force-pushing, merging to a shared remote, or deploying
    first-principles `/rethink` + `/ambition` pass, compute the physics floor / structural ceiling, and write a plan
    that delivers both what the user asked for **and** the highest-leverage structural leap beyond it (10x-100x faster
    or leaner, deleting duplicate/legacy layers, property/mutation-proven invariants). Run the cold cross-vendor Phase 0
-   plan panel (`grounder` + `architect` + `skeptic`, plus `pentester` on security signals) to kill weak bets; lock
+   plan panel (blind Stage 1 `grounder` + `architect` + `skeptic`, plus `pentester` on security signals, followed by
+   a `contrarian` anti-anchoring synthesis pass) to kill weak bets; lock
    `plan-invariants.md` and proceed straight to Phase 1 without pausing.
 3. **Phase 1 Worktree Execution (ambitious inside strict boundaries):** Every writer worker automatically receives
    `prompts/ultra.md` to challenge assumptions, measure baselines before editing, and lock gains with permanent
