@@ -30,8 +30,8 @@ _ANTI_ANCHORING_STANCE = (
     "## Anti-anchoring stance\n\n"
     "Treat the incumbent implementation as a likely local optimum, not a blueprint to polish. "
     "Do not defer to its existing decomposition, data layout, or framing just because it already passes the gate. "
-    "Explicitly challenge the incumbent's core mechanism and try a structurally different approach—keep only what "
-    "the hard gate forces you to preserve."
+    "Explicitly challenge the incumbent's core mechanism and try a structurally different approach; keep the hard "
+    "gate and all safety or validation behavior intact."
 )
 _IGNORED_IPC_DIRS = frozenset({climb.OUTBOX_DIR_NAME, climb.INBOX_DIR_NAME})
 _STOP_SENTINEL = "stop"
@@ -54,12 +54,6 @@ def _load_prompt(name: str) -> str:
     return importlib.resources.files("thebees").joinpath("prompts", name).read_text(encoding="utf-8")
 
 
-def _worker_stance(tier: str, stalls: int) -> str:
-    if tier == "bold" or stalls > 0:
-        return _ANTI_ANCHORING_STANCE
-    return ""
-
-
 def _render_worker_prompt(
     plan: climb.Plan,
     lane: str,
@@ -69,7 +63,7 @@ def _render_worker_prompt(
     stalls: int = 0,
 ) -> str:
     template = _load_prompt("climb_worker.md")
-    stance = _worker_stance(tier, stalls)
+    stance = _ANTI_ANCHORING_STANCE if (tier == "bold" or stalls > 0) else ""
     replacements = {
         "{GOAL}": plan.goal,
         "{DIRECTION}": plan.direction,

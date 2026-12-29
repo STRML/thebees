@@ -79,14 +79,19 @@ thebees spawn --room "$R" --as v-architect --lens architect --blind --no-snapsho
 thebees spawn --room "$R" --as v-skeptic   --lens skeptic   --blind --no-snapshot --workspace <repo> --brief briefs/plan-skeptic.md
 # Add `--as v-pentester --lens pentester --blind` whenever panel-check flags security_grep=true.
 
-# 4. Arm background wait for Stage 1 critiques, then run Stage 2 — Anti-anchoring synthesis:
-#    Once initial verdicts arrive, spawn `v-contrarian` (suggested by `panel-check --plan`) unblinded — or with
-#    the plan + Stage 1 critiques inlined in its brief — to challenge shared premises, resist polite convergence,
-#    and test at least one orthogonal alternative before locking `plan-invariants.md`.
+# 4. Wait until EVERY Stage 1 lens has posted its verdict for `plan-<hash>` (re-arm `thebees wait` after each wake
+#    and check `thebees verdicts --sha plan-<hash>` until none are `PENDING`).
 thebees --room "$R" wait --as coordinator --wake-kinds question,verdict,done,system,blocked --timeout 1800
+
+# 5. Stage 2 — Anti-anchoring synthesis:
+#    Always inline the full plan and every Stage 1 critique in `briefs/plan-contrarian.md` (Stage 1 verdicts are
+#    addressed to coordinator, not to `v-contrarian`, and `contrarian` has `needs_tools: false` so read-only `agy`
+#    seats cannot fetch room history). Then spawn `v-contrarian` (suggested by `panel-check --plan`) to challenge
+#    shared premises, resist polite convergence, and test at least one orthogonal alternative before locking
+#    `plan-invariants.md`.
 thebees spawn --room "$R" --as v-contrarian --lens contrarian --no-snapshot --workspace <repo> --brief briefs/plan-contrarian.md
 
-# 5. Resolve real contradictions via direct `--to <lens>` prompts (delivered even to `--blind` lenses),
+# 6. Resolve real contradictions via direct `--to <lens>` prompts (delivered even to `--blind` lenses),
 #    revise the plan, and re-verify on the updated plan-<hash> until quorum passes:
 thebees --room "$R" verdicts --sha plan-<hash>   # exit 0 = unanimous PASS, 1 = CHANGES_NEEDED, 10 = PENDING/GONE
 ```

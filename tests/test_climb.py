@@ -1286,7 +1286,6 @@ class ClimbRegressionTest(ClimbBaseTest):
         stalled = climb_cmd._render_worker_prompt(plan, "any", tier="tight", stalls=1)
         self.assertIn("## Anti-anchoring stance", stalled)
 
-        # End-to-end controller check: 3 workers => slot 0 tight (no stance), slot 2 bold (anti-anchoring stance)
         repo = os.path.join(self.tmp.name, "repo-stance")
         _init_git_repo(repo)
         rc, _, err = _capture_dispatch([
@@ -1300,12 +1299,14 @@ class ClimbRegressionTest(ClimbBaseTest):
 
         seen_prompts: list[str] = []
         seen_lock = threading.Lock()
+        barrier = threading.Barrier(3, timeout=5.0)
 
         def fake_oneshot(prompt, role, workspace, **kwargs):
             if kwargs.get("zero_tools"):
                 return _oneshot_result('{"target": 4.0, "direction": "below"}')
             with seen_lock:
                 seen_prompts.append(prompt)
+            barrier.wait()
             return _oneshot_result("done", seat_name="codex", harness="codex")
 
         ctrl = climb_cmd.ClimbController("stance-e2e", workers=3, cfg=_fake_cfg())
@@ -1321,6 +1322,36 @@ class ClimbRegressionTest(ClimbBaseTest):
         self.assertEqual(len(bold_prompts), 1)
         self.assertEqual(len(plain_prompts), 2)
         self.assertIn("Lane: any\n", bold_prompts[0])
+
+        # Serial 1-worker, 3-leg stall check: (tight,0,False) -> (bold,1,True) -> (medium,2,True)
+        rc_s, _, err_s = _capture_dispatch([
+            "init", "--id", "stance-stall", "--mode", "git", "--workspace", repo,
+            "--goal", "Minimize score", "--keep", "schedule.py",
+            "--eval-json", json.dumps([sys.executable, EVAL_TOY]),
+            "--min", "--confirm-runs", "1", "--max-legs", "3", "--max-gpu-evals", "2",
+        ])
+        self.assertEqual(rc_s, 0, err_s)
+
+        serial_prompts: list[str] = []
+
+        def fake_serial(prompt, role, workspace, **kwargs):
+            if kwargs.get("zero_tools"):
+                return _oneshot_result('{"target": 4.0, "direction": "below"}')
+            serial_prompts.append(prompt)
+            return _oneshot_result("done", seat_name="codex", harness="codex")
+
+        ctrl_s = climb_cmd.ClimbController("stance-stall", workers=1, cfg=_fake_cfg())
+        with (
+            mock.patch.object(climb_cmd.headroom, "scores", return_value={"claude-main": 90.0, "codex": 80.0}),
+            mock.patch.object(run_cmd, "invoke_oneshot", side_effect=fake_serial),
+        ):
+            ctrl_s.run()
+
+        self.assertEqual(len(serial_prompts), 3)
+        self.assertEqual(
+            ["## Anti-anchoring stance" in p for p in serial_prompts],
+            [False, True, True],
+        )
 
 
 if __name__ == "__main__":
