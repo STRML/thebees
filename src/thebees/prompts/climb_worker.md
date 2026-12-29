@@ -7,6 +7,8 @@ Lane: {LANE}
 Files you may change:
 {KEEP}
 
+{STANCE}
+
 ## Rules
 
 - Edit only the files listed above. A submission that also changes any other file, tracked or untracked, is

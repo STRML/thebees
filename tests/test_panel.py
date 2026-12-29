@@ -189,6 +189,7 @@ class TestPanelCheck(unittest.TestCase):
             self.assertTrue(res["has_citations"])
             self.assertFalse(res["security_grep"])
             self.assertEqual(res["required_lenses"], ["grounder", "architect", "skeptic"])
+            self.assertEqual(res["suggested_lenses"], ["contrarian"])
 
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):

@@ -23,7 +23,7 @@ Your coding agents talk directly to each other without dropping messages when a 
 | Memory across restarts | A worker that starts a fresh conversation (after a long idle with a large context, a seat change, or a lost session) gets back the notes it kept with `thebees notes` and can look up anything said in the room with `thebees search`. |
 | Live mission control | Watch every agent's status, animated avatar, token and cost budget, live message traffic, and worker logs from one terminal screen. |
 | Quota headroom | Built-in zero-token meters (`thebees headroom`) score your Claude, Codex, and Antigravity plans by spare weekly allowance, enforce per-seat `reserve_pct` caps, route spawns away from throttled or blocked accounts, and feed the included [Headroom menu bar app](apps/headroom-mac/README.md). |
-| Verifier panels | 11 built-in review lenses (`executor`, `state`, `grounder`, `cartographer`, `pentester`, `simplifier`, `architect`, `operator`, `skeptic`, `deslop`, `chaos`) with signal+size preflight (`thebees panel check`), one-command gauntlet launch/reverify (`thebees panel spawn` / `reverify`), diff-scoped mutation testing (`thebees mutate`), cross-vendor spread (`panel_vendor_penalty`), and fail-closed quorum (`thebees verdicts`). |
+| Verifier panels | 12 built-in review lenses (`executor`, `state`, `grounder`, `cartographer`, `pentester`, `simplifier`, `architect`, `operator`, `skeptic`, `contrarian`, `deslop`, `chaos`) with signal+size preflight (`thebees panel check`), one-command gauntlet launch/reverify (`thebees panel spawn` / `reverify`), diff-scoped mutation testing (`thebees mutate`), cross-vendor spread (`panel_vendor_penalty`), and fail-closed quorum (`thebees verdicts`). |
 | Fewer wakeups | Address a post to the members who must act, put the rest on `--cc`, and send acknowledgments as `--kind fyi`: those posts wait for a member's next wake instead of starting one. `thebees stats` shows posts and wakes per seat, and `thebees room roll` moves a busy room to a fresh one. See [CLI reference](docs/cli.md#wakes-cc-and-held-posts). |
 | Step in anytime | Message an agent or the whole room (`m`), peek live logs (`l`), inspect the comms map (`g`), stop one worker (`s`), or finish the run (`d`). |
 | Built-in archive | Finished and idle rooms archive automatically so you can browse, search, preview, or restore past runs later. |
@@ -73,7 +73,7 @@ thebees panel-check ─► spawn --lens (cross-vendor) ─► direct @-debate �
 
 | `cc-debate` | `thebees` |
 |---|---|
-| `/debate:run` on a plan | Phase 0 plan panel (`thebees panel-check --plan`, `--lens grounder\|architect\|skeptic`, `--no-snapshot`) |
+| `/debate:run` on a plan | Phase 0 plan panel (`thebees panel-check --plan`, blind Stage 1 `--lens grounder\|architect\|skeptic`, Stage 2 `--lens contrarian`, `--no-snapshot`) |
 | `/debate:run` on a diff | Standalone diff panel (`thebees panel spawn --room R --workspace <repo> --base main`) |
 | `workflows/review-panel.js` floors | `thebees panel-check` (deterministic hunk counts + fail-closed `security_grep`) |
 | `select-panel.py` vendor spread | `panel_vendor_penalty` + `verifier_vendor_penalty` on `thebees spawn` |

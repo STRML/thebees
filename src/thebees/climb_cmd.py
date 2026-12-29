@@ -25,7 +25,14 @@ from typing import Any
 from thebees import climb, headroom, panel, run_cmd, spawn, staging, store, worker
 from thebees import config as thebees_config
 
-_WORKER_TOKEN_RE = re.compile(r"\{(?:GOAL|DIRECTION|UNIT|LANE|STRETCH|KEEP)\}")
+_WORKER_TOKEN_RE = re.compile(r"\{(?:GOAL|DIRECTION|UNIT|LANE|STRETCH|STANCE|KEEP)\}")
+_ANTI_ANCHORING_STANCE = (
+    "## Anti-anchoring stance\n\n"
+    "Treat the incumbent implementation as a likely local optimum, not a blueprint to polish. "
+    "Do not defer to its existing decomposition, data layout, or framing just because it already passes the gate. "
+    "Explicitly challenge the incumbent's core mechanism and try a structurally different approach; keep the hard "
+    "gate and all safety or validation behavior intact."
+)
 _IGNORED_IPC_DIRS = frozenset({climb.OUTBOX_DIR_NAME, climb.INBOX_DIR_NAME})
 _STOP_SENTINEL = "stop"
 _HISTORY_FILE = "history.jsonl"
@@ -51,18 +58,25 @@ def _render_worker_prompt(
     plan: climb.Plan,
     lane: str,
     stretch_line: str = "",
+    *,
+    tier: str = "",
+    stalls: int = 0,
 ) -> str:
     template = _load_prompt("climb_worker.md")
+    stance = _ANTI_ANCHORING_STANCE if (tier == "bold" or stalls > 0) else ""
     replacements = {
         "{GOAL}": plan.goal,
         "{DIRECTION}": plan.direction,
         "{UNIT}": plan.unit or "score",
         "{LANE}": lane,
         "{STRETCH}": stretch_line,
+        "{STANCE}": stance,
         "{KEEP}": "\n".join(plan.keep),
     }
     if not stretch_line:
         template = template.replace("{STRETCH}\n", "", 1)
+    if not stance:
+        template = template.replace("{STANCE}\n\n", "", 1)
     # Single-pass replacement avoids str.format brace hazards and cascading edits from goal text.
     return _WORKER_TOKEN_RE.sub(lambda m: replacements[m.group(0)], template)
 
@@ -1160,7 +1174,13 @@ class ClimbController:
                     base_sha=base_sha,
                 )
                 self._active_legs[leg_id] = leg
-                prompt = _render_worker_prompt(self.plan, lane, stretch_line)
+                prompt = _render_worker_prompt(
+                    self.plan,
+                    lane,
+                    stretch_line,
+                    tier=tier,
+                    stalls=stalls,
+                )
                 no_cache, cargo_dir, cache_env = self._build_cache_env(slot_idx)
                 env_extra = {"THEBEES_CLIMB_WS": leg_ws, **cache_env}
                 with self._state_lock:

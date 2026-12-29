@@ -106,6 +106,13 @@ BUILTIN_LENSES: dict[str, LensMeta] = {
         min_role="verifier",
         phase="plan",
     ),
+    "contrarian": LensMeta(
+        name="contrarian",
+        description="Premise challenger & anti-anchoring synthesizer: reject framing lock-in, propose orthogonal alternatives",
+        needs_tools=False,
+        min_role="verifier",
+        phase="plan",
+    ),
     "deslop": LensMeta(
         name="deslop",
         description="Minimal reviewable diffs: AI tells, dead code, comment/lessons-learned bloat, defensive wrappers",

@@ -1172,9 +1172,9 @@ class PanelSpawnProperties(TempDirCase):
 
 BUILTINS = (
     "executor", "state", "grounder", "cartographer", "pentester", "simplifier", "architect", "operator",
-    "skeptic", "deslop", "chaos",
+    "skeptic", "contrarian", "deslop", "chaos",
 )
-VERIFIER_ONLY = {"chaos", "pentester", "architect", "skeptic"}
+VERIFIER_ONLY = {"chaos", "pentester", "architect", "skeptic", "contrarian"}
 SEAT_KINDS = ("claude", "codex", "agy", "omp", "cmd")
 COORDINATOR_VERBS = {
     "spawn": ["--room", ROOM, "spawn", "--as", "w9"],
@@ -1261,7 +1261,7 @@ class LensProperties(TempDirCase):
     @unittest.skipIf(fakeredis is None, "fakeredis not installed")
     def test_a_lens_never_rides_on_a_writing_role_and_verifier_only_lenses_promote(self):
         """For any role config, role, lens and existing member, spawn options resolve to an error whenever a
-        lens would ride on a role that writes; otherwise chaos, pentester, architect and skeptic turn
+        lens would ride on a role that writes; otherwise chaos, pentester, architect, skeptic and contrarian turn
         `verifier-lite` into `verifier`, and every other pairing keeps the role it was given."""
         r = fakeredis.FakeStrictRedis(server=fakeredis.FakeServer(), decode_responses=True)
         seen = {"refused": 0, "promoted": 0, "kept": 0}
