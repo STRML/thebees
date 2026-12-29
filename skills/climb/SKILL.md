@@ -141,6 +141,25 @@ Notes for `mlx-serve` / `sushi` speed climbs:
 - **Respect host safety rules:** obey your repo's memory ceiling, chunk limits, and borrow rules inside `--eval` /
   `--backend-cmd`.
 
+### Pairing with `insight` (Apple Silicon / Metal / Sushi)
+
+Before launching a Metal / `sushi` / `mlx-serve` climb, pair `thebees climb` with `insight` (`~/.agents/skills/insight/SKILL.md`) so workers never hillclimb the wrong subsystem or chase shader micro-tweaks on a DRAM-saturated or CPU-stalled run:
+
+1. **Pick `--keep` and `--lane` from `insight` first (before `climb init`):**
+   Capture a baseline `SUSHI_TIMELINE_TRACE=/tmp/base.jsonl` (`SUSHI_TIMELINE_DISPATCH=relaxed` for concurrent Metal 4 DAGs, or `=1` for serialized per-kernel timestamps) and run:
+   ```bash
+   insight stream /tmp/base.jsonl --last-burst --model dsv41-exl3 --peak-bw-gbs 800
+   insight kernels /tmp/base.jsonl --last-burst --phase decode --model dsv41-exl3 --sort headroom --top 15
+   insight spec --trace /tmp/base.jsonl --last-burst --model dsv41-exl3 --peak-bw-gbs 800
+   ```
+   - `>=70%` peak DRAM BW → skip shader micro-tweaks; climb algorithmic/spec/batching levers (`insight spec` what-if table) or fusion cuts that drop bytes moved.
+   - GPU Busy `>=90%` & `<70%` peak BW → put the top `--sort headroom` kernels into `--keep`, and inspect them with `insight air --trace /tmp/base.jsonl --manifest <metallib.manifest.json> --top 10` to choose real `--lane` axes (tiling, occupancy, register pressure, bank conflicts, dispatch fusion).
+   - CPU Stalled / GPU Idle `>5%` → run `insight cpu /tmp/base.jsonl --last-burst --binary <bin>` and put the hot Rust/Zig dispatch/collective path in `--keep` instead of `.metal` files.
+2. **Feed compiler-exact AIR & trace diffs into the climb:**
+   - Inside `--eval`, emit `insight stream --format json` / `insight kernels --sort headroom --format json` numbers into `metrics` (`gpu_busy_pct`, `eff_bw_gbs`, `top_headroom_kernel`, `top_headroom_ms`) and compare promoted incumbents with `insight diff /tmp/base.jsonl /tmp/best.jsonl --last-burst --phase decode`.
+   - Workers editing `.metal` kernels can self-gate register/shuffle/bank-conflict regressions offline before submitting via `insight air --compare base.metal cand.metal --kernel <name> --fc ...`, or verify micro-kernels with `insight pick base.metal cand.metal --kernel <name> --counters`.
+   - For thermally-locked single-box A/B verification of promoted winners, wrap the heldout check in `insight bench run-arm` + `insight bench compare --max-drift 25 --require-sha`.
+
 ### 2. Quantization spec calibration (`--mode spec`, e.g. `kld-calib` / `sashimi`)
 
 Use spec mode when tuning standalone data files (like `spec.json`) against an immutable pack/teacher on an APFS clone:
