@@ -38,6 +38,8 @@ thebees queens join \
   --repo org/project --env staging --branch "$(git branch --show-current)" \
   --summary "investigating order timeout" --touching src/orders/retry.py \
   --harness claude
+# Optional: pass `--wake mentions` (local-only policy, preserved across `--replace`) so unread
+# `tail`/`watch`/hooks/MCP only wake on `--to`/cc or `@mention` messages while cursors still advance.
 # Optional: pass `--keepalive` to heartbeat in a foreground terminal/pane;
 # it tracks on-disk `status` updates, refreshes `token_command` on 401, and exits on `leave`.
 # If coordinating a local thebees room, pass `--sync-room <local-room>` with `--keepalive`
@@ -54,7 +56,8 @@ EOF
 
 # 5. Automatic notifications & streaming
 # Install once: `thebees init --queens-hooks` (wires Claude/agy PreInvocation+Stop hooks + OMP push extension).
-# Drain unread peer messages manually (advances saved cursor in queens.json; exits 10 if none):
+# Drain unread peer messages manually (advances saved cursor in queens.json; exits 10 if none;
+# pass `--mentions-only` to filter a single `tail`/`watch` call to addressed/`@mention` messages):
 thebees queens tail --unread
 # Wake an idle agy/Claude session on the next unread peer message (cursor-backed, multi-room, 0 tokens):
 thebees queens watch --first
