@@ -853,6 +853,55 @@ class ThebeesGcTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(ghost_wt), "dead ghost member must not block panel worktree gc")
         self.assertEqual(self.r.exists(store.k_member("room-ghost", "v-ghost")), 0, "dead ghost key must be cleared")
 
+    def test_auto_gc_spawns_once_per_interval_and_respects_guards(self):
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((cmd, kwargs))
+            return mock.MagicMock()
+
+        base_now = 2_000_000_000.0
+        with mock.patch.object(gc.subprocess, "Popen", side_effect=fake_popen):
+            # 1. Missing stamp -> spawns once and creates stamp.
+            ok = gc.maybe_spawn_auto_gc(
+                url="redis://127.0.0.1:6379/0", state_root=self.state, now=base_now, allow_in_test=True,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(spawned), 1)
+            cmd, kwargs = spawned[0]
+            self.assertEqual(cmd[-4:], ["gc", "--panels", "--caches", "--logs"])
+            self.assertEqual(kwargs["env"][gc.AUTO_GC_ENV_GUARD], "1")
+            self.assertTrue(kwargs["start_new_session"])
+
+            # 2. Within 24h -> skipped without spawning.
+            ok2 = gc.maybe_spawn_auto_gc(
+                state_root=self.state, now=base_now + 3600, allow_in_test=True,
+            )
+            self.assertFalse(ok2)
+            self.assertEqual(len(spawned), 1)
+
+            # 3. After 24h -> spawns again.
+            ok3 = gc.maybe_spawn_auto_gc(
+                state_root=self.state, now=base_now + gc.AUTO_GC_INTERVAL_SECS + 1, allow_in_test=True,
+            )
+            self.assertTrue(ok3)
+            self.assertEqual(len(spawned), 2)
+
+            # 4. Env opt-out and recursion guard prevent spawning even when overdue.
+            with mock.patch.dict(os.environ, {"THEBEES_AUTO_GC": "0"}):
+                self.assertFalse(
+                    gc.maybe_spawn_auto_gc(
+                        state_root=self.state, now=base_now + 3 * gc.AUTO_GC_INTERVAL_SECS, allow_in_test=True,
+                    )
+                )
+            with mock.patch.dict(os.environ, {gc.AUTO_GC_ENV_GUARD: "1"}):
+                self.assertFalse(
+                    gc.maybe_spawn_auto_gc(
+                        state_root=self.state, now=base_now + 3 * gc.AUTO_GC_INTERVAL_SECS, allow_in_test=True,
+                    )
+                )
+            self.assertEqual(len(spawned), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

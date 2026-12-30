@@ -1949,6 +1949,8 @@ def main(argv=None):
     if not args.room_given and _uses_room(args):
         args.room = store.env_room()
 
+    _maybe_trigger_auto_gc(args)
+
     if args.cmd == "ratings":
         from thebees import ratings_fetch
         return ratings_fetch.run(_lazy("thebees_config").load())
@@ -2025,6 +2027,38 @@ def main(argv=None):
 
 # Commands that act on the named room itself, so they never follow a roll to its successor.
 ROOM_SCOPED_ADMIN = ("archive", "clear", "prune")
+_AUTO_GC_SKIP_CMDS = frozenset({
+    "gc", "worker", "queens", "headroom", "ratings", "lenses", "init", "selfupdate", "self-update",
+})
+
+
+def _maybe_trigger_auto_gc(args):
+    """Cheap stat-gated trigger (~0.05ms hot path) that spawns background `thebees gc` at most once per 24h."""
+    if args.worker_agent or args.cmd in _AUTO_GC_SKIP_CMDS:
+        return
+    if os.environ.get("THEBEES_IN_AUTO_GC") == "1":
+        return
+    if os.environ.get("THEBEES_AUTO_GC", "").strip().lower() in ("0", "false", "no", "off"):
+        return
+    if "PYTEST_CURRENT_TEST" in os.environ or "unittest" in sys.modules:
+        return
+    raw_interval = os.environ.get("THEBEES_AUTO_GC_INTERVAL", "").strip()
+    interval = 86400.0
+    if raw_interval:
+        try:
+            interval = float(raw_interval)
+        except ValueError:
+            interval = 86400.0
+    if not math.isfinite(interval) or interval <= 0:
+        return
+    try:
+        stamp = os.path.join(store.state_root(), ".last-auto-gc")
+        if (time.time() - os.stat(stamp).st_mtime) < interval:
+            return
+    except OSError:
+        pass
+    from thebees import gc
+    gc.maybe_spawn_auto_gc(url=getattr(args, "url", None))
 
 
 def _follow_move(r, args):

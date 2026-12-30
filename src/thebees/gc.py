@@ -35,6 +35,11 @@ from thebees import build_cache, config as thebees_config, panel, panel_cmd, spa
 
 DEFAULT_MAX_AGE_DAYS = build_cache.DEFAULT_MAX_AGE_DAYS
 PANEL_GRACE_SECONDS = 300.0
+AUTO_GC_INTERVAL_SECS = 86400.0
+AUTO_GC_STAMP_FILE = ".last-auto-gc"
+AUTO_GC_LOCK_FILE = ".auto-gc.lock"
+AUTO_GC_LOG_FILE = ".auto-gc.log"
+AUTO_GC_ENV_GUARD = "THEBEES_IN_AUTO_GC"
 _PANEL_WT_NAME_RE = re.compile(r"^panel-wt-(.+)-([0-9a-f]{12})$")
 # Non-room subdirectories that share `store.state_root()` under the default prefix (blocks, headroom cache).
 _RESERVED_STATE_DIRS = frozenset({"blocked", ".headroom"})
@@ -1211,6 +1216,8 @@ def run_gc(args):
         for zroom in sorted(snap.zombie_rooms):
             with contextlib.suppress(Exception):
                 store.clear_room(snap.r, zroom, force=False)
+    if not args.dry_run and do_panels:
+        _touch_auto_gc_stamp(state_root)
 
     total_bytes = sum(item.get("bytes", 0) for item in removed)
     result = {
@@ -1240,3 +1247,110 @@ def run_gc(args):
                 file=sys.stderr,
             )
     return 0
+
+
+def _auto_gc_interval(override=None):
+    if override is not None:
+        return float(override)
+    if os.environ.get("THEBEES_AUTO_GC", "").strip().lower() in ("0", "false", "no", "off"):
+        return 0.0
+    raw = os.environ.get("THEBEES_AUTO_GC_INTERVAL", "").strip()
+    if not raw:
+        return AUTO_GC_INTERVAL_SECS
+    try:
+        val = float(raw)
+    except ValueError:
+        return AUTO_GC_INTERVAL_SECS
+    return val if math.isfinite(val) and val >= 0 else AUTO_GC_INTERVAL_SECS
+
+
+def _touch_auto_gc_stamp(state_root, now=None):
+    stamp_path = os.path.join(state_root, AUTO_GC_STAMP_FILE)
+    try:
+        os.makedirs(state_root, exist_ok=True)
+        with open(stamp_path, "ab"):
+            pass
+        if now is not None:
+            os.utime(stamp_path, (now, now))
+        else:
+            os.utime(stamp_path, None)
+    except OSError:
+        pass
+
+
+def maybe_spawn_auto_gc(*, url=None, state_root=None, now=None, interval=None, allow_in_test=False):
+    """Spawn a detached background `thebees gc` if at least `interval` seconds (default 24h) elapsed.
+
+    Returns True if a background GC process was spawned, else False. Fails open silently on any error.
+    """
+    if os.environ.get(AUTO_GC_ENV_GUARD) == "1":
+        return False
+    if store.worker_agent_env():
+        return False
+    if not allow_in_test and ("PYTEST_CURRENT_TEST" in os.environ or "unittest" in sys.modules):
+        return False
+    eff_interval = _auto_gc_interval(interval)
+    if eff_interval <= 0:
+        return False
+
+    sroot = state_root or os.path.realpath(store.state_root())
+    current = time.time() if now is None else float(now)
+    stamp_path = os.path.join(sroot, AUTO_GC_STAMP_FILE)
+    try:
+        st = os.stat(stamp_path)
+        if (current - st.st_mtime) < eff_interval:
+            return False
+    except OSError:
+        pass
+
+    lock_path = os.path.join(sroot, AUTO_GC_LOCK_FILE)
+    try:
+        os.makedirs(sroot, exist_ok=True)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return False
+
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        try:
+            st = os.stat(stamp_path)
+            if (current - st.st_mtime) < eff_interval:
+                return False
+        except OSError:
+            pass
+
+        _touch_auto_gc_stamp(sroot, now=current)
+        cmd = [sys.executable, "-m", "thebees.cli"]
+        if url:
+            cmd.extend(["--url", url])
+        cmd.extend(["gc", "--panels", "--caches", "--logs"])
+        env = os.environ.copy()
+        env[AUTO_GC_ENV_GUARD] = "1"
+        log_path = os.path.join(sroot, AUTO_GC_LOG_FILE)
+        log_fh = None
+        try:
+            log_fh = open(log_path, "wb")
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+                env=env,
+            )
+            return True
+        except OSError:
+            return False
+        finally:
+            if log_fh is not None:
+                with contextlib.suppress(OSError):
+                    log_fh.close()
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
