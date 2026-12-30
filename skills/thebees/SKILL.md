@@ -1,16 +1,11 @@
 ---
 name: thebees
 description: >-
-  Run a multi-harness agent team with the `thebees` CLI on a shared Redis Streams room: one coordinator (you),
-  headless workers across Claude Code, Codex, OMP, Gemini, or custom commands, and cold cross-vendor verifier
-  panels, watched live on `thebees board`. Triggers on `/thebees`, "thebees", "the bees", "bee swarm",
-  "ULTRA COOK + MEGA SWARM" (or "ultra cook" / "mega swarm"), or "swarm" (in Antigravity or another harness
-  with a native swarm tool, use judgment: always use `thebees` for explicit "thebees"/"the bees"/"bee swarm",
-  "ULTRA COOK + MEGA SWARM", or multi-harness, worktree, and cross-vendor panel work, and prefer the native
-  swarm when the user invokes `/swarm` or regularly uses native swarms). Drives features and fixes
-  end-to-end automatically - plan (+ plan debate) -> parallel worktree workers -> cold diff verification panel ->
-  fix rounds until quorum passes -> deliver & retire - without stopping between phases. Also replaces `/debate`
-  (`cc-debate`) for standalone plan debates and diff/PR audits (`thebees panel-check`, `--lens`, `thebees verdicts`).
+  Multi-harness agent swarm CLI (`thebees`) on Redis Streams: one coordinator,
+  parallel worktree workers (Claude/Codex/OMP/Gemini), cold cross-vendor verifier
+  panels (`v-deslop`, `v-chaos`, `v-executor`), and `thebees board`. Triggers on
+  `/thebees`, "thebees", "bee swarm", "ULTRA COOK + MEGA SWARM", parallel tracks,
+  or plan/diff debates (`panel-check`, `--lens`, `verdicts`; replaces `/debate`).
 ---
 
 # Running `thebees`
