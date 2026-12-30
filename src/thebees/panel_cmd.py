@@ -328,6 +328,31 @@ def _purge_expired_quarantine(quarantine_root, now=None):
     return changed
 
 
+def _purge_sibling_expired_quarantine(state_root, *, skip_room=None, now=None):
+    """Best-effort sweep of expired `.pruning-quarantine/` entries across sibling rooms."""
+    if not state_root or os.path.islink(state_root) or not os.path.isdir(state_root):
+        return False
+    changed = False
+    try:
+        with os.scandir(state_root) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith(".") or name == skip_room:
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                qroot = os.path.join(entry.path, QUARANTINE_DIRNAME)
+                if os.path.isdir(qroot) and not os.path.islink(qroot):
+                    if _purge_expired_quarantine(qroot, now=now):
+                        changed = True
+    except OSError:
+        pass
+    return changed
+
+
 def _quarantine_backup_dir(backup_dir, parent_dir, nonce):
     """Move `backup_dir` into a delayed quarantine folder instead of unlinking inodes immediately.
 
@@ -346,10 +371,15 @@ def _quarantine_backup_dir(backup_dir, parent_dir, nonce):
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
             _purge_private_dir(backup_dir)
             return None
-        _purge_expired_quarantine(qroot)
+        now = time.time()
+        _purge_expired_quarantine(qroot, now=now)
         os.makedirs(qroot, mode=0o700, exist_ok=True)
-        dest = os.path.join(qroot, f"{int(time.time())}-{nonce}")
+        dest = os.path.join(qroot, f"{int(now)}-{nonce}")
         os.rename(backup_dir, dest)
+        with contextlib.suppress(OSError):
+            _purge_sibling_expired_quarantine(
+                os.path.dirname(parent_dir), skip_room=os.path.basename(parent_dir), now=now,
+            )
         return dest
     except OSError:
         _purge_private_dir(backup_dir)

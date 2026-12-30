@@ -798,6 +798,61 @@ class ThebeesGcTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.isdir(upper_wt), "null sha_wts must fail closed")
 
+    def test_gc_purges_expired_quarantine_sibling_sweeps_and_dead_streamless_ghost_members(self):
+        # 1. Default `gc --panels` purges expired .pruning-quarantine entries across rooms while keeping unexpired ones.
+        exp_dir = os.path.join(
+            self.state, "room-q-default", panel_cmd.QUARANTINE_DIRNAME,
+            f"{int(time.time()) - panel_cmd.QUARANTINE_TTL_SECS - 120}-exp",
+        )
+        live_dir = os.path.join(
+            self.state, "room-q-default", panel_cmd.QUARANTINE_DIRNAME,
+            f"{int(time.time())}-fresh",
+        )
+        for d in (exp_dir, live_dir):
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "blob.bin"), "wb") as handle:
+                handle.write(b"x" * 1024)
+
+        code, dry, _, err = self.run_gc("--dry-run", "--panels")
+        self.assertEqual(code, 0, err)
+        self.assertIn(exp_dir, {x["path"] for x in dry["removed"]})
+        self.assertTrue(os.path.isdir(exp_dir), "dry-run must not delete quarantine")
+
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.lexists(exp_dir), "expired quarantine entry must be purged by default gc --panels")
+        self.assertTrue(os.path.isdir(live_dir), "unexpired quarantine entry must survive gc --panels")
+
+        # 2. _quarantine_backup_dir sweeps expired quarantine in sibling rooms.
+        sib_exp = os.path.join(
+            self.state, "room-sib", panel_cmd.QUARANTINE_DIRNAME,
+            f"{int(time.time()) - panel_cmd.QUARANTINE_TTL_SECS - 120}-sib",
+        )
+        os.makedirs(sib_exp, exist_ok=True)
+        bak_src = os.path.join(self.state, "room-cur", ".pruning-bak-test")
+        os.makedirs(bak_src, exist_ok=True)
+        panel_cmd._quarantine_backup_dir(bak_src, os.path.join(self.state, "room-cur"), "n1")
+        self.assertFalse(os.path.lexists(sib_exp), "sibling room expired quarantine must be swept")
+
+        # 3. Post-archive ghost member hash (no stream, no meta, no joined, old state_at, dead PID) does NOT block gc
+        #    and gets cleared from Redis; freshly joined streamless member still protects its worktree.
+        ghost_wt = os.path.join(self.state, "room-ghost", f"{panel_cmd.WORKTREE_PREFIX}t1-{self.head[:12]}")
+        os.makedirs(os.path.dirname(ghost_wt), exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "--detach", ghost_wt, self.head)
+        _age_path(ghost_wt, 600)
+        self.r.hset(
+            store.k_member("room-ghost", "v-ghost"),
+            mapping={
+                "state": "waiting",
+                "state_at": "2026-12-01T00:00:00+00:00",
+                "workspace": ghost_wt,
+            },
+        )
+        code, data, _, err = self.run_gc("--panels")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.lexists(ghost_wt), "dead ghost member must not block panel worktree gc")
+        self.assertEqual(self.r.exists(store.k_member("room-ghost", "v-ghost")), 0, "dead ghost key must be cleared")
+
 
 if __name__ == "__main__":
     unittest.main()

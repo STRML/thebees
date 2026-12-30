@@ -1,6 +1,7 @@
 """Unified `thebees` CLI: durable agent rooms, multi-harness orchestration, and live TUI board."""
 import argparse
 import codecs
+import contextlib
 import importlib
 import json
 import math
@@ -959,6 +960,13 @@ def cmd_archive(r, args):
             )
             return 2
         swept = store.sweep_idle(r, args.idle_hours, store.archive_retain_seconds())
+        if swept and not store.worker_agent_env():
+            from thebees import panel_cmd
+            for item in swept:
+                room_name = item.get("room") if isinstance(item, dict) else None
+                if room_name:
+                    with contextlib.suppress(Exception):
+                        panel_cmd.cleanup_room_panel_worktrees(r, room_name, allow_present=True, all_repos=True)
         report_swept(swept)
         print(json.dumps(swept) if args.json else f"archived {len(swept)} idle room(s)")
         return 0
@@ -971,6 +979,10 @@ def cmd_archive(r, args):
     if result["status"] != "ok":
         sys.stderr.write(f"thebees archive: no room {store.terminal_line(args.room)}\n")
         return 1
+    if not store.worker_agent_env():
+        from thebees import panel_cmd
+        with contextlib.suppress(Exception):
+            panel_cmd.cleanup_room_panel_worktrees(r, args.room, allow_present=True, all_repos=True)
     if args.json:
         print(json.dumps(result))
     else:

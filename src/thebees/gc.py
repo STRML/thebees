@@ -17,6 +17,7 @@ Safe by design:
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import json
 import math
@@ -100,6 +101,40 @@ class _ActiveState(NamedTuple):
     incomplete: bool
     room_to_canonical: dict
     room_family: dict
+    zombie_rooms: set = frozenset()
+
+
+_GHOST_MEMBER_GRACE_SECONDS = 3600.0
+
+
+def _parse_iso_ts(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _is_dead_streamless_member(member, *, now, max_age_days):
+    """True when a member in a streamless, metaless room is clearly a dead zombie key."""
+    if member.get("present"):
+        return False
+    if member.get("state") == "retired":
+        return True
+    joined_ts = _parse_iso_ts(member.get("joined"))
+    state_ts = _parse_iso_ts(member.get("state_at"))
+    # Ghost member hash re-created after archive by a trailing set_state (no `joined` field).
+    if joined_ts is None:
+        if state_ts is None:
+            return True
+        return (now - state_ts) >= max(PANEL_GRACE_SECONDS, _GHOST_MEMBER_GRACE_SECONDS)
+    latest_ts = max(joined_ts, state_ts) if state_ts is not None else joined_ts
+    stale_secs = max(float(max_age_days), 1.0) * 86400.0
+    return (now - latest_ts) >= stale_secs
 
 
 def _room_family_has_live_pid(state_root, room_names):
@@ -190,20 +225,22 @@ def _record_raw_corrupt_panel_paths(r, room, track, cfg, active_workspaces, acti
             _record_active_workspace(cfg, path, active_workspaces, active_repo_ids, active_cache_paths)
 
 
-def _active_state(url, cfg=None, *, r=None, state_root=None):
+def _active_state(url, cfg=None, *, r=None, state_root=None, max_age_days=DEFAULT_MAX_AGE_DAYS):
     """Snapshot live rooms, ancestors, workspaces, caches, and scan completeness from Redis."""
     if r is None:
         try:
             r = store.connect(url)
         except Exception:  # noqa: BLE001
-            return _ActiveState(None, set(), set(), set(), set(), set(), True, {}, {})
+            return _ActiveState(None, set(), set(), set(), set(), set(), True, {}, {}, set())
 
     sroot = state_root or os.path.realpath(store.state_root())
+    now = time.time()
     active_workspaces = set()
     active_rooms = set()
     active_repo_ids = set()
     active_cache_paths = set()
     protected_rooms = set()
+    zombie_rooms = set()
     room_to_canonical = {}
     room_family = {}
     incomplete = False
@@ -211,14 +248,14 @@ def _active_state(url, cfg=None, *, r=None, state_root=None):
         discovered_rooms = _discover_all_rooms(r)
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write(f"thebees gc: warning: Redis room scan failed ({store.terminal_line(str(exc))}); treating as offline\n")
-        return _ActiveState(None, active_workspaces, active_rooms, active_repo_ids, active_cache_paths, protected_rooms, True, room_to_canonical, room_family)
+        return _ActiveState(None, active_workspaces, active_rooms, active_repo_ids, active_cache_paths, protected_rooms, True, room_to_canonical, room_family, zombie_rooms)
 
     for room in discovered_rooms:
-        active_rooms.add(room)
         ancestors = set()
         try:
             ancestors = set(store.room_ancestors(r, room))
         except Exception as exc:  # noqa: BLE001
+            active_rooms.add(room)
             protected_rooms.add(room)
             incomplete = True
             sys.stderr.write(
@@ -226,7 +263,6 @@ def _active_state(url, cfg=None, *, r=None, state_root=None):
                 f"({store.terminal_line(str(exc))}); protecting rooms and caches\n"
             )
         family = {room} | ancestors
-        active_rooms.update(family)
         for name in family:
             room_to_canonical[name] = room
             room_family.setdefault(name, set()).update(family)
@@ -234,6 +270,7 @@ def _active_state(url, cfg=None, *, r=None, state_root=None):
         try:
             roster = store.list_roster(r, room)
         except Exception as exc:  # noqa: BLE001
+            active_rooms.update(family)
             protected_rooms.update(family)
             incomplete = True
             sys.stderr.write(
@@ -242,6 +279,28 @@ def _active_state(url, cfg=None, *, r=None, state_root=None):
             )
             roster = None
 
+        has_stream_or_meta = True
+        if roster is not None and not ancestors:
+            try:
+                has_stream_or_meta = bool(r.exists(store.k_stream(room), store.k_meta(room)))
+            except Exception:  # noqa: BLE001
+                has_stream_or_meta = True
+
+        if (
+            not has_stream_or_meta
+            and not ancestors
+            and roster is not None
+            and not _room_family_has_live_pid(sroot, family)
+            and all(
+                _is_dead_streamless_member(m, now=now, max_age_days=max_age_days)
+                and not _member_has_live_pid_in_rooms(sroot, family, m.get("agent"))
+                for m in roster
+            )
+        ):
+            zombie_rooms.add(room)
+            continue
+
+        active_rooms.update(family)
         if roster is not None:
             for member in roster:
                 if member.get("state") == "retired":
@@ -289,7 +348,7 @@ def _active_state(url, cfg=None, *, r=None, state_root=None):
                         incomplete = True
     return _ActiveState(
         r, active_workspaces, active_rooms, active_repo_ids, active_cache_paths,
-        protected_rooms, incomplete, room_to_canonical, room_family,
+        protected_rooms, incomplete, room_to_canonical, room_family, zombie_rooms,
     )
 
 
@@ -1035,7 +1094,7 @@ def _gc_logs(snap, state_root, cfg, url, *, max_age_days, dry_run, force):
         except OSError:
             continue
         if snap.r is not None and not force:
-            fresh = _active_state(url, cfg, r=snap.r, state_root=state_root)
+            fresh = _active_state(url, cfg, r=snap.r, state_root=state_root, max_age_days=max_age_days)
             if (
                 fresh.incomplete
                 or room_name in fresh.rooms
@@ -1062,6 +1121,50 @@ def _gc_logs(snap, state_root, cfg, url, *, max_age_days, dry_run, force):
     return removed, skipped
 
 
+def _gc_quarantine(state_root, *, dry_run, now=None):
+    """Purge expired `.pruning-quarantine/` backup directories across all rooms regardless of room age."""
+    removed, skipped = [], []
+    if not os.path.isdir(state_root) or os.path.islink(state_root):
+        return removed, skipped
+    current = time.time() if now is None else now
+    for room_name in sorted(os.listdir(state_root)):
+        if _is_reserved_state_dir(room_name):
+            continue
+        room_dir = os.path.join(state_root, room_name)
+        if os.path.islink(room_dir) or not os.path.isdir(room_dir):
+            continue
+        qroot = os.path.join(room_dir, panel_cmd.QUARANTINE_DIRNAME)
+        if os.path.islink(qroot) or not os.path.isdir(qroot):
+            continue
+        try:
+            entries = sorted(os.listdir(qroot))
+        except OSError:
+            continue
+        for name in entries:
+            stamp_str, sep, _ = name.partition("-")
+            if not sep or not stamp_str.isdigit():
+                continue
+            entry_path = os.path.join(qroot, name)
+            age_s = current - int(stamp_str)
+            if age_s < panel_cmd.QUARANTINE_TTL_SECS:
+                skipped.append({
+                    "kind": "quarantine", "room": room_name, "path": entry_path, "bytes": 0,
+                    "reason": f"unexpired quarantine ({int(max(0.0, age_s))}s < {int(panel_cmd.QUARANTINE_TTL_SECS)}s TTL)",
+                })
+                continue
+            size = _dir_bytes(entry_path)
+            item = {"kind": "quarantine", "room": room_name, "path": entry_path, "bytes": size}
+            if dry_run:
+                removed.append(item)
+                continue
+            panel_cmd._purge_private_dir(entry_path)
+            removed.append(item)
+        if not dry_run:
+            with contextlib.suppress(OSError):
+                os.rmdir(qroot)
+    return removed, skipped
+
+
 def run_gc(args):
     if (refused := spawn.refuse_if_worker("gc")) is not None:
         return refused
@@ -1080,10 +1183,13 @@ def run_gc(args):
 
     state_root = os.path.realpath(store.state_root())
     cache_dir = build_cache.cache_root(cfg)
-    snap = _active_state(args.url, cfg, state_root=state_root)
+    snap = _active_state(args.url, cfg, state_root=state_root, max_age_days=max_age)
 
     removed, skipped = [], []
     if do_panels:
+        rem, sk = _gc_quarantine(state_root, dry_run=args.dry_run)
+        removed.extend(rem)
+        skipped.extend(sk)
         rem, sk = _gc_panels(snap, state_root, cfg, args.url, dry_run=args.dry_run, force=args.force)
         removed.extend(rem)
         skipped.extend(sk)
@@ -1101,6 +1207,10 @@ def run_gc(args):
         )
         removed.extend(rem)
         skipped.extend(sk)
+    if not args.dry_run and snap.r is not None and (do_panels or do_logs) and snap.zombie_rooms:
+        for zroom in sorted(snap.zombie_rooms):
+            with contextlib.suppress(Exception):
+                store.clear_room(snap.r, zroom, force=False)
 
     total_bytes = sum(item.get("bytes", 0) for item in removed)
     result = {
