@@ -36,6 +36,7 @@ TOOLS = [
                 "branch": {"type": "string", "description": "Current git branch"},
                 "summary": {"type": "string", "description": "One-line summary of current work"},
                 "id": {"type": "string", "description": "Optional queen id (<owner>:<name>)"},
+                "wake": {"type": "string", "enum": list(queens.WAKE_MODES), "description": "Unread wake policy: 'all' (default) or 'mentions' (only when addressed via to/cc or @mention)"},
                 "replace": {"type": "boolean", "description": "Refresh an already-joined queen id in this directory"},
             },
         },
@@ -67,6 +68,7 @@ TOOLS = [
                 "rooms": {"type": "array", "items": {"type": "string"}},
                 "id": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1},
+                "mentions_only": {"type": "boolean", "description": "Only return messages explicitly targeting this queen (still advances unread cursors)"},
             },
         },
     },
@@ -215,18 +217,28 @@ class QueensMCPServer:
                     self._active_key = desired
                     room_cursors: dict[str, int] = {}
                     reset_from: dict[str, int] = {}
+                    last_mentions_only = (
+                        bool(getattr(self.args, "mentions_only", False))
+                        or str(rec.get("wake") or "all").strip().lower() == "mentions"
+                    )
 
                     def on_reset(rm: str, old_cursor: int) -> None:
                         room_cursors[rm] = 0
                         reset_from[rm] = old_cursor
 
                     def on_msg(rm: str, msg: dict[str, Any]) -> bool:
+                        nonlocal last_mentions_only
                         if stop_ev.is_set() or self._stop.is_set():
                             return False
                         mid = queens._int_id(msg.get("id"))
                         pending_reset = {rm: reset_from.pop(rm)} if rm in reset_from else None
+                        try:
+                            mentions_only = queens._queen_wake_mentions_only(paths, qid, self.args)
+                            last_mentions_only = mentions_only
+                        except queens.QueensError:
+                            mentions_only = last_mentions_only
                         if msg.get("from") == qid or (
-                            queens._queen_wake_mentions_only(paths, qid, self.args)
+                            mentions_only
                             and not queens._message_addresses_queen(msg, qid)
                         ):
                             if mid is not None:
@@ -330,6 +342,12 @@ class QueensMCPServer:
             replace = arguments.get("replace", True)
             if not isinstance(replace, bool):
                 raise ValueError("replace must be a boolean")
+            raw_wake = arguments.get("wake")
+            wake: str | None = None
+            if raw_wake is not None:
+                if not isinstance(raw_wake, str) or raw_wake not in queens.WAKE_MODES:
+                    raise ValueError(f"wake must be one of {', '.join(queens.WAKE_MODES)}")
+                wake = raw_wake
             ns = argparse.Namespace(
                 id=_opt_str(arguments, "id") or getattr(self.args, "id", None),
                 repo=_opt_str_list(arguments, "repos"),
@@ -341,6 +359,7 @@ class QueensMCPServer:
                 status="working",
                 harness=_opt_str(arguments, "harness", "mcp"),
                 model=_opt_str(arguments, "model"),
+                wake=wake,
                 keepalive=False,
                 replace=replace,
                 json=False,
@@ -384,6 +403,9 @@ class QueensMCPServer:
                 return {"content": [{"type": "text", "text": "no unread messages (not joined to any room)"}]}
             cursors = queens._normalize_cursors(rec.get("cursors")) if rec else {}
             limit = _opt_pos_int(arguments, "limit", 50)
+            raw_mentions_only = arguments.get("mentions_only", False)
+            if not isinstance(raw_mentions_only, bool):
+                raise ValueError("mentions_only must be a boolean")
             msgs = queens._drain_unread_rooms(
                 client,
                 paths,
@@ -394,7 +416,7 @@ class QueensMCPServer:
                 to=qid or "",
                 exclude_from=qid or "",
                 fail_partial=True,
-                mentions_only=queens._queen_wake_mentions_only(paths, qid, self.args),
+                mentions_only=raw_mentions_only or queens._queen_wake_mentions_only(paths, qid, self.args),
             )
             if not msgs:
                 return {"content": [{"type": "text", "text": "no unread messages"}]}

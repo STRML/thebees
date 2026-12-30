@@ -47,8 +47,8 @@ KINDS = ("fyi", "question", "handoff", "lock", "verdict")
 HOOK_MODES = ("agy", "agy-stop", "claude-context", "claude-stop")
 WAKE_MODES = ("all", "mentions")
 WRITE_ACTIONS = frozenset({"join", "status", "send", "leave", "serve"})
-# A token followed by "/" is a package or path (`@swarm/ui`), not a mention.
-_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.:-])@([A-Za-z0-9_.:-]+)(?![A-Za-z0-9_.:/-])")
+# A token preceded or followed by "/" is a path/URL or scoped package (`node_modules/@nadia`, `@swarm/ui`), not a mention.
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.:/+-])@([A-Za-z0-9_.:-]+)(?![A-Za-z0-9_.:/-])")
 MAX_MENTION_PAGES = 20
 DEFAULT_HOOK_TIMEOUT = 0.6
 NOTICE = (
@@ -1079,11 +1079,14 @@ def _drain_unread_rooms(
     exclude_from: str = "",
     fail_partial: bool = True,
     mentions_only: bool = False,
+    mention_target: str | None = None,
+    deadline: float | None = None,
 ) -> list[dict]:
     """Fetch unread messages across `rooms`, resetting stale post-restart cursors and claiming atomically.
 
-    With `mentions_only`, returns only messages addressing `queen_id`, paging past unaddressed
-    ones so a mention behind a full page is not reported as no unread messages."""
+    With `mentions_only`, returns only messages addressing `mention_target` (or `queen_id`), paging
+    past unaddressed ones so a mention behind a full page is not reported as no unread messages."""
+    effective_target = (mention_target or queen_id) if mentions_only else None
     reset_from: dict[str, int] = {}
     effective_after: dict[str, int] = {}
     if explicit_after is None and any(cursors.get(r, 0) > 0 for r in rooms):
@@ -1110,19 +1113,16 @@ def _drain_unread_rooms(
     for room in rooms:
         after = effective_after[room]
         try:
-            msgs, max_id = _fetch_room_messages(
-                client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
+            msgs, max_id = _fetch_room_messages_filtered(
+                client,
+                room,
+                after=after,
+                limit=limit,
+                to=to,
+                exclude_from=exclude_from,
+                mention_target=effective_target,
+                deadline=deadline,
             )
-            if mentions_only and queen_id:
-                pages = 1
-                msgs = [m for m in msgs if _message_addresses_queen(m, queen_id)]
-                while not msgs and max_id > after and pages < MAX_MENTION_PAGES:
-                    after = max_id
-                    pages += 1
-                    page, max_id = _fetch_room_messages(
-                        client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
-                    )
-                    msgs = [m for m in page if _message_addresses_queen(m, queen_id)]
         except QueensError as exc:
             if first_err is None:
                 first_err = exc
@@ -1199,7 +1199,7 @@ def _format_framed_block(messages: list[dict]) -> str:
     return "\n".join([NOTICE, *(frame(m) for m in messages)])
 
 
-def _fetch_room_messages(
+def _fetch_room_page(
     client: Client,
     room: str,
     *,
@@ -1207,7 +1207,7 @@ def _fetch_room_messages(
     limit: int,
     to: str,
     exclude_from: str = "",
-) -> tuple[list[dict], int]:
+) -> tuple[list[dict], int, int]:
     params: dict[str, object] = {"after": after, "limit": limit}
     if to:
         params["to"] = to
@@ -1223,7 +1223,52 @@ def _fetch_room_messages(
         if exclude_from and msg.get("from") == exclude_from:
             continue
         peer_msgs.append(msg)
+    return peer_msgs, max_id, len(messages)
+
+
+def _fetch_room_messages(
+    client: Client,
+    room: str,
+    *,
+    after: int,
+    limit: int,
+    to: str,
+    exclude_from: str = "",
+) -> tuple[list[dict], int]:
+    peer_msgs, max_id, _ = _fetch_room_page(
+        client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
+    )
     return peer_msgs, max_id
+
+
+def _fetch_room_messages_filtered(
+    client: Client,
+    room: str,
+    *,
+    after: int,
+    limit: int,
+    to: str,
+    exclude_from: str = "",
+    mention_target: str | None = None,
+    deadline: float | None = None,
+) -> tuple[list[dict], int]:
+    msgs, max_id, raw_count = _fetch_room_page(
+        client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
+    )
+    if not mention_target:
+        return msgs, max_id
+    pages = 1
+    msgs = [m for m in msgs if _message_addresses_queen(m, mention_target)]
+    while not msgs and raw_count >= limit and max_id > after and pages < MAX_MENTION_PAGES:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        after = max_id
+        pages += 1
+        page, max_id, raw_count = _fetch_room_page(
+            client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
+        )
+        msgs = [m for m in page if _message_addresses_queen(m, mention_target)]
+    return msgs, max_id
 
 
 def _put_queen(client: Client, state: dict) -> dict:
@@ -1538,10 +1583,30 @@ def _message_addresses_queen(message: dict, queen_id: str) -> bool:
                 if len(prefix) >= 3:
                     aliases.add(prefix)
     for match in _MENTION_RE.finditer(body):
-        token = match.group(1).rstrip(".,:;!?)").lower()
+        token = match.group(1).rstrip(".:").lower()
         if token in aliases:
             return True
     return False
+
+
+def _resolve_mention_target(
+    explicit_to: str,
+    qid: str | None,
+    args: argparse.Namespace,
+    qcfg: dict,
+) -> str | None:
+    """Resolve the queen id matched when `mentions_only` filtering is active."""
+    if explicit_to:
+        return explicit_to
+    if qid:
+        return qid
+    explicit_id = getattr(args, "id", None)
+    if isinstance(explicit_id, str) and explicit_id.strip():
+        return explicit_id.strip()
+    configured = os.environ.get("QUEENS_ID") or qcfg.get("id")
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    return None
 
 
 def _queen_wake_mentions_only(paths: list[Path], qid: str | None, args: argparse.Namespace) -> bool:
@@ -1607,6 +1672,12 @@ def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
     to = explicit_to or (qid if unread and qid else "")
     exclude_from = qid if (unread and qid) else ""
     mentions_only = _queen_wake_mentions_only(paths, qid, args) if unread else bool(getattr(args, "mentions_only", False))
+    mention_target = _resolve_mention_target(explicit_to, qid, args, qcfg) if mentions_only else None
+    if mentions_only and not mention_target:
+        if hook_mode:
+            return 0
+        raise QueensError(2, "--mentions-only requires a joined queen, --id, or --to")
+    hook_deadline = (time.monotonic() + max(client.timeout, 0.1)) if hook_mode else None
 
     if unread:
         all_messages = _drain_unread_rooms(
@@ -1621,19 +1692,20 @@ def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
             exclude_from=exclude_from,
             fail_partial=True,
             mentions_only=mentions_only,
+            mention_target=mention_target,
+            deadline=hook_deadline,
         )
     else:
         all_messages = []
         for room in rooms:
-            msgs, _ = _fetch_room_messages(
+            msgs, _ = _fetch_room_messages_filtered(
                 client,
                 room,
                 after=explicit_after if explicit_after is not None else 0,
                 limit=limit,
                 to=to,
+                mention_target=mention_target,
             )
-            if mentions_only and qid:
-                msgs = [m for m in msgs if _message_addresses_queen(m, qid)]
             all_messages.extend(msgs)
 
     if hook_mode:
@@ -1788,6 +1860,10 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
 
     to = explicit_to or (qid if (track_cursor or not getattr(args, "room", None)) and qid else "")
     exclude_from = qid if (track_cursor and qid) else ""
+    explicit_mentions = bool(getattr(args, "mentions_only", False))
+    mention_target = _resolve_mention_target(explicit_to, qid, args, qcfg)
+    if explicit_mentions and not mention_target:
+        raise QueensError(2, "--mentions-only requires a joined queen, --id, or --to")
     if not as_json:
         print(NOTICE, flush=True)
 
@@ -1828,10 +1904,10 @@ def _cmd_watch(client: Client, args: argparse.Namespace, qcfg: dict, paths: list
             mentions_only = (
                 _queen_wake_mentions_only(paths, qid, args)
                 if track_cursor
-                else bool(getattr(args, "mentions_only", False))
+                else explicit_mentions
             )
-            if mentions_only and qid and not _message_addresses_queen(message, qid):
-                if track_cursor and mid is not None:
+            if mentions_only and mention_target and not _message_addresses_queen(message, mention_target):
+                if track_cursor and qid and mid is not None:
                     _advance_cursors(paths, qid, {room: mid}, reset_from=pending_reset)
                 return True
             try:
