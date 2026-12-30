@@ -115,13 +115,17 @@ class PeakContextAndConfigTest(unittest.TestCase):
         self.assertEqual(cfg["cold_minutes"], 60.0)
         self.assertEqual(cfg["cold_context_tokens"], 150000.0)
         self.assertEqual(cfg["coalesce_seconds"], 3.0)
+        self.assertEqual(cfg["worker_idle_hours"], 8.0)
 
         with open(cfg_path, "w", encoding="utf-8") as f:
-            f.write("cold_minutes: 0\ncold_context_tokens: 0\ncoalesce_seconds: 0\n")
+            f.write("cold_minutes: 0\ncold_context_tokens: 0\ncoalesce_seconds: 0\nworker_idle_hours: 0\n")
         zero = thebees_config.load(cfg_path)
-        self.assertEqual((zero["cold_minutes"], zero["cold_context_tokens"], zero["coalesce_seconds"]), (0.0, 0.0, 0.0))
+        self.assertEqual(
+            (zero["cold_minutes"], zero["cold_context_tokens"], zero["coalesce_seconds"], zero["worker_idle_hours"]),
+            (0.0, 0.0, 0.0, 0.0),
+        )
 
-        for key in ("cold_minutes", "cold_context_tokens", "coalesce_seconds"):
+        for key in ("cold_minutes", "cold_context_tokens", "coalesce_seconds", "worker_idle_hours"):
             for bad in ("-1", "fast", "true", ".nan", ".inf"):
                 with self.subTest(key=key, bad=bad):
                     with open(cfg_path, "w", encoding="utf-8") as f:

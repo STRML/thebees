@@ -86,6 +86,7 @@ COLD_POST_CHAR_LIMIT = 4000
 BRIEF_MAX_CHARS = 20_000
 FAILOVER_COOLDOWN_SECS = 3600
 HANDOFF_TIMEOUT = 10.0
+DEFAULT_WORKER_IDLE_HOURS = thebees_config.DEFAULT_WORKER_IDLE_HOURS
 CODEX_WORKSPACE_DEPLETED = "workspace_owner_credits_depleted"
 
 
@@ -257,6 +258,33 @@ def _is_readonly_agy(w):
     return seat.get("kind") == "agy" and not thebees_config.writes(seat)
 
 
+def _format_duration(seconds):
+    seconds = float(seconds)
+    if seconds >= 3600 and seconds % 3600 == 0:
+        return f"{int(seconds // 3600)}h"
+    if seconds >= 3600:
+        return f"{seconds / 3600:g}h"
+    if seconds >= 60 and seconds % 60 == 0:
+        return f"{int(seconds // 60)}m"
+    if seconds >= 60:
+        return f"{seconds / 60:g}m"
+    return f"{seconds:g}s"
+
+
+def _initial_activity_at(now=None):
+    """Restore preserved activity timestamp across an `os.execv` reload, else start at `now`."""
+    current = time.time() if now is None else now
+    raw = os.environ.pop("THEBEES_IDLE_SINCE", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            return current
+        if math.isfinite(value) and 0 < value <= current:
+            return value
+    return current
+
+
 class Worker:
     # True while an idle `/compact` runs: a stop then is not a cut-off turn.
     compacting = False
@@ -303,6 +331,11 @@ class Worker:
         self.idle_compact_seconds = int(cfg.get("idle_compact_seconds", 0))
         self.coalesce_seconds = env_seconds("THEBEES_COALESCE_SECS", cfg.get("coalesce_seconds", 3))
         self.coalesce_max_secs = max(0.05, env_seconds("THEBEES_COALESCE_MAX_SECS", COALESCE_MAX_SECS))
+        self.idle_expire_secs = env_seconds(
+            "THEBEES_WORKER_IDLE_SECS",
+            float(cfg.get("worker_idle_hours", DEFAULT_WORKER_IDLE_HOURS)) * 3600.0,
+        )
+        self.last_activity_at = _initial_activity_at()
         self.resumed_session = ""
         self.cold_rotating = False
         self.wake_omitted = None
@@ -490,6 +523,34 @@ class Worker:
     def should_stop(self):
         return any(os.path.exists(os.path.join(self.state_dir, n)) for n in ("stop-all", f"stop-{self.agent}"))
 
+    def touch_activity(self, now=None):
+        self.last_activity_at = time.time() if now is None else now
+
+    def idle_remaining(self, now=None):
+        """Seconds remaining before inactivity expiry, or None when expiry is disabled (`<= 0`)."""
+        limit = getattr(self, "idle_expire_secs", 0.0)
+        if not limit or limit <= 0:
+            return None
+        since = getattr(self, "last_activity_at", None)
+        if since is None:
+            return limit
+        elapsed = max(0.0, (time.time() if now is None else now) - since)
+        return max(0.0, limit - elapsed)
+
+    def idle_expired(self, now=None):
+        rem = self.idle_remaining(now=now)
+        return rem is not None and rem <= 0.0
+
+    def retire_idle(self):
+        label = _format_duration(self.idle_expire_secs)
+        print(f"thebees worker: {self.agent}: idle for {label}, retiring", file=sys.stderr, flush=True)
+        self.cleanup_agy_session()
+        with contextlib.suppress(*store.redis_errors("RedisError")):
+            self.flush_compactions()
+            self.set_state("retired", doing=f"idle timeout ({label})")
+            self.r.delete(store.k_presence(self.room, self.agent))
+        return 0
+
     # ---- store ---------------------------------------------------------------
 
     def set_state(self, state, doing=None):
@@ -573,14 +634,24 @@ class Worker:
         ack) are held: the cursor stays before them and they ride along with the next post that does. Once a post
         wakes it, drain to the stream head (capped at 100 posts / 200 KB) and coalesce rapid follow-up mail.
         """
-        deadline = time.monotonic() + self.wait_secs
+        wait_limit = self.wait_secs
+        rem_idle = self.idle_remaining()
+        if rem_idle is not None:
+            if rem_idle <= 0:
+                return [], None
+            wait_limit = min(wait_limit, rem_idle)
+        deadline = time.monotonic() + wait_limit
         scan = self.r.get(store.k_cursor(self.room, self.agent)) or "0-0"
         held = []
-        while time.monotonic() < deadline:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             if self.follow_move():
                 return [], None
             store.touch_presence(self.r, self.room, self.agent)
-            delivered, last_seen, _ = self.read_deliverable(cursor=scan, block_ms=store.BLOCK_CHUNK_MS)
+            chunk_ms = min(store.BLOCK_CHUNK_MS, max(1, int(math.ceil(remaining * 1000))))
+            delivered, last_seen, _ = self.read_deliverable(cursor=scan, block_ms=chunk_ms)
             if not last_seen:
                 continue
             scan = last_seen
@@ -1712,6 +1783,8 @@ class Worker:
     def loop(self):
         waiting_blocked = False
         while not self.should_stop():
+            if self.idle_expired():
+                return self.retire_idle()
             if self.reload_due():
                 return RELOAD
             marks = self.current_blocks()
@@ -1738,7 +1811,12 @@ class Worker:
                     stopped = None
                 if stopped:
                     return self.retire(stopped)
-                time.sleep(min(1, self.wait_secs))
+                sleep_for = min(1, self.wait_secs)
+                rem_idle = self.idle_remaining()
+                if rem_idle is not None:
+                    sleep_for = min(sleep_for, rem_idle)
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
                 continue
             try:
                 blocked_reason = self.ready_state()
@@ -2243,6 +2321,8 @@ class Worker:
             handled = True
         if handled:
             self.riders = []
+            if not retry or self.turn_started_at is not None:
+                self.touch_activity()
         return handled
 
     def report_wake_error(self, exc, *, keep_block=False):
@@ -3101,6 +3181,7 @@ def run_worker(args):
     if code is not RELOAD:
         return code
     print(f"thebees worker: {args.agent}: thebees changed on disk, reloading", flush=True)
+    os.environ["THEBEES_IDLE_SINCE"] = repr(w.last_activity_at)
     if "THEBEES_ROOM" in os.environ:
         os.environ["THEBEES_ROOM"] = w.room
     argv = _reload_argv(sys.orig_argv, w.room)

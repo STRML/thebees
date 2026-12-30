@@ -139,6 +139,7 @@ vendor_penalty: 5
 # cold_minutes: 60             # start a fresh session after this many idle minutes when context exceeded cold_context_tokens
 # cold_context_tokens: 150000  # largest single model call of the last turn (Claude / omp); local seats, retries and cut-off turns keep theirs
 # coalesce_seconds: 3          # quiet window (capped at 10s total) to batch rapid mail into one wake; never delays stop/done/local-only
+# worker_idle_hours: 8         # auto-retire idle or persistently blocked workers after this many hours of inactivity (0 disables)
 
 # Optional failover for blocked role-spawned workers (off by default; see docs/seats.md#recover-a-blocked-seat):
 # failover: true               # move a blocked role worker to another seat in the same band (at most once per hour; pinned seats stay blocked)

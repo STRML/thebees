@@ -636,5 +636,175 @@ class WorkerLoopE2E(unittest.TestCase):
         self.assertEqual(len(self.calls(a_calls)), 1, f"agy calls: {self.calls(a_calls)}")
 
 
+class WorkerIdleExpiryUnitTest(unittest.TestCase):
+    """Unit tests for worker inactivity tracking, formatting, and reload timestamp handoff."""
+
+    def test_format_duration(self):
+        self.assertEqual(worker._format_duration(28800), "8h")
+        self.assertEqual(worker._format_duration(5400), "1.5h")
+        self.assertEqual(worker._format_duration(300), "5m")
+        self.assertEqual(worker._format_duration(0.5), "0.5s")
+
+    def test_initial_activity_at_restores_valid_and_pops_env(self):
+        with mock.patch.dict(os.environ, {"THEBEES_IDLE_SINCE": "1000.5"}):
+            self.assertEqual(worker._initial_activity_at(now=2000.0), 1000.5)
+            self.assertNotIn("THEBEES_IDLE_SINCE", os.environ)
+        for bad in ("", "not-a-float", "-5", "0", "nan", "inf", "3000.0"):
+            with self.subTest(bad=bad), mock.patch.dict(os.environ, {"THEBEES_IDLE_SINCE": bad}):
+                self.assertEqual(worker._initial_activity_at(now=2000.0), 2000.0)
+                self.assertNotIn("THEBEES_IDLE_SINCE", os.environ)
+
+    def test_idle_remaining_and_expired(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.idle_expire_secs = 28800.0
+        w.last_activity_at = 1000.0
+        self.assertAlmostEqual(w.idle_remaining(now=1000.0), 28800.0)
+        self.assertFalse(w.idle_expired(now=29799.0))
+        self.assertTrue(w.idle_expired(now=29800.0))
+        w.touch_activity(now=29800.0)
+        self.assertFalse(w.idle_expired(now=29800.0))
+        self.assertAlmostEqual(w.idle_remaining(now=29800.0), 28800.0)
+
+        w.idle_expire_secs = 0.0
+        self.assertIsNone(w.idle_remaining(now=999999.0))
+        self.assertFalse(w.idle_expired(now=999999.0))
+
+    def test_wake_safely_resets_activity_only_on_non_blocked_turns(self):
+        w = worker.Worker.__new__(worker.Worker)
+        w.last_activity_at = 100.0
+        w.turn_started_at = None
+        w.drop_stale_reviews = lambda msgs: msgs
+
+        # Blocked turn (wake returns False): clock must NOT reset.
+        w.wake = lambda msgs, retry, blocked_reason: False
+        self.assertFalse(w.wake_safely([{"id": "1-0", "from": "coord", "to": "w1", "body": "hi"}]))
+        self.assertEqual(w.last_activity_at, 100.0)
+
+        # Handled turn (wake returns True): clock resets.
+        w.wake = lambda msgs, retry, blocked_reason: True
+        self.assertTrue(w.wake_safely([{"id": "2-0", "from": "coord", "to": "w1", "body": "hi"}]))
+        self.assertGreater(w.last_activity_at, 100.0)
+
+        # Stale review dropped with no remaining wakes: clock must NOT reset.
+        w.last_activity_at = 200.0
+        w.drop_stale_reviews = lambda msgs: []
+        w.any_wakes = lambda msgs: False
+        self.assertTrue(w.wake_safely([{"id": "3-0", "from": "coord", "to": "w1", "body": "old"}]))
+        self.assertEqual(w.last_activity_at, 200.0)
+
+
+@unittest.skipUnless(redis_up(), "local Redis not reachable")
+class WorkerIdleExpiryE2E(unittest.TestCase):
+    """End-to-end tests against Redis for automatic worker retirement after inactivity."""
+
+    def setUp(self):
+        try:
+            from tests.test_worker_e2e import ThebeesE2E
+        except ModuleNotFoundError:
+            from test_worker_e2e import ThebeesE2E
+        self._e2e = ThebeesE2E()
+        self._e2e.setUp()
+        self.addCleanup(self._e2e.tearDown)
+
+    def start_worker_with_env(self, agent="w1", harness="cmd", **extra_env):
+        e = self._e2e
+        e.join_coordinator()
+        e.thebees("join", "--as", agent, "--replay", "--role", "worker", "--harness", harness)
+        log_path = os.path.join(e.tmp, f"{agent}.out")
+        out = open(log_path, "w")
+        self.addCleanup(out.close)
+        env = dict(e.env)
+        env.pop("THEBEES_WAIT_SECS", None)
+        env.update(extra_env)
+        p = subprocess.Popen(
+            [sys.executable, "-m", "thebees", "--url", e.env["THEBEES_REDIS_URL"], "--room", e.room, "worker", agent, harness],
+            env=env, stdout=out, stderr=subprocess.STDOUT,
+        )
+        e.procs.append(p)
+        return p, log_path
+
+    def test_idle_worker_auto_retires_unlinks_pid_clears_presence_and_does_not_post(self):
+        e = self._e2e
+        # Deliberately keep default 60s THEBEES_WAIT_SECS to prove wait() bounds its block to idle_expire_secs.
+        p, log_path = self.start_worker_with_env(THEBEES_WORKER_IDLE_SECS="0.5")
+        e.wait_for(lambda: e.member().get("state") == "waiting", timeout=10)
+        before_posts = len(e.posts())
+        e.wait_for(lambda: p.poll() is not None, timeout=10)
+        self.assertEqual(p.returncode, 0, read_text(log_path))
+        self.assertEqual(e.member().get("state"), "retired")
+        self.assertIn("idle timeout", e.member().get("doing", ""))
+        self.assertFalse(e.r.exists(store.k_presence(e.room, "w1")))
+        pid_file = os.path.join(e.env["THEBEES_STATE_DIR"], e.room, "w1.pid")
+        self.assertFalse(os.path.exists(pid_file))
+        self.assertEqual(len(e.posts()), before_posts)
+
+    def test_active_wake_resets_idle_expiry_clock(self):
+        e = self._e2e
+        p, log_path = self.start_worker_with_env(THEBEES_WORKER_IDLE_SECS="1.2", THEBEES_COALESCE_SECS="0")
+        e.wait_for(lambda: e.member().get("state") == "waiting", timeout=10)
+        started = time.monotonic()
+        time.sleep(0.6)
+        self.assertIsNone(p.poll(), read_text(log_path))
+        e.thebees("send", "--from", "coordinator", "--to", "w1", "stay alive")
+        e.wait_for(lambda: e.member().get("turns") == "1", timeout=10)
+        turn_done = time.monotonic()
+        # Still alive past the initial 1.2s from start because the wake reset the clock.
+        time.sleep(0.4)
+        self.assertIsNone(p.poll(), read_text(log_path))
+        # Retires ~1.2s after the turn completed.
+        e.wait_for(lambda: p.poll() is not None, timeout=10)
+        self.assertEqual(p.returncode, 0, read_text(log_path))
+        self.assertGreaterEqual(time.monotonic() - started, 1.5)
+        self.assertGreaterEqual(time.monotonic() - turn_done, 0.9)
+        self.assertEqual(e.member().get("state"), "retired")
+
+    def test_zero_disables_worker_idle_expiry(self):
+        e = self._e2e
+        with open(e.env["THEBEES_CONFIG"], "w", encoding="utf-8") as f:
+            f.write("worker_idle_hours: 0\n")
+        p, log_path = self.start_worker_with_env(THEBEES_WAIT_SECS="0.2")
+        e.wait_for(lambda: e.member().get("state") == "waiting", timeout=10)
+        time.sleep(0.6)
+        self.assertIsNone(p.poll(), read_text(log_path))
+
+    def test_reload_preserves_idle_expiry_clock(self):
+        e = self._e2e
+        p, log_path = self.start_worker_with_env(
+            THEBEES_WAIT_SECS="0.2",
+            THEBEES_WORKER_IDLE_SECS="3.0",
+            THEBEES_RELOAD_CHECK_SECS="0.15",
+        )
+        e.wait_for(lambda: e.member().get("state") == "waiting", timeout=10)
+        started = time.monotonic()
+        time.sleep(0.8)
+        with open(e.env["THEBEES_CONFIG"], "w", encoding="utf-8") as f:
+            f.write("coalesce_seconds: 0\n")
+        e.wait_for(lambda: "reloading" in read_text(log_path), timeout=10)
+        reloaded_at = time.monotonic()
+        e.wait_for(lambda: p.poll() is not None, timeout=10)
+        elapsed_after_reload = time.monotonic() - reloaded_at
+        self.assertEqual(p.returncode, 0, read_text(log_path))
+        self.assertEqual(e.member().get("state"), "retired")
+        # If reload had reset the 3.0s clock, elapsed_after_reload would be >= 3.0s.
+        self.assertLess(elapsed_after_reload, 2.5, f"started+{time.monotonic() - started:.2f}s, log={read_text(log_path)}")
+
+    def test_blocked_worker_expires_after_inactivity(self):
+        from thebees import blocks
+        e = self._e2e
+        with open(e.env["THEBEES_CONFIG"], "w", encoding="utf-8") as f:
+            f.write("seats:\n  c: {kind: claude, launcher: ['/bin/false']}\n")
+        cfg = thebees_config.load(e.env["THEBEES_CONFIG"])
+        bkeys = thebees_config.block_keys(cfg, "c", "")
+        with mock.patch.dict(os.environ, {"THEBEES_STATE_DIR": e.env["THEBEES_STATE_DIR"]}):
+            blocks.record(bkeys[0], blocks.Mark.new(blocks.Fatal("auth", "bad token"), default=3600, cap=3600))
+        p, log_path = self.start_worker_with_env(harness="c", THEBEES_WORKER_IDLE_SECS="0.6")
+        e.wait_for(lambda: e.member().get("state") == "blocked", timeout=10)
+        e.wait_for(lambda: p.poll() is not None, timeout=10)
+        self.assertEqual(p.returncode, 0, read_text(log_path))
+        self.assertEqual(e.member().get("state"), "retired")
+        self.assertIn("idle timeout", e.member().get("doing", ""))
+        self.assertFalse(e.r.exists(store.k_presence(e.room, "w1")))
+
+
 if __name__ == "__main__":
     unittest.main()

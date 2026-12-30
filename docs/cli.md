@@ -165,6 +165,7 @@ Every command that takes `--room`, except `archive`, `clear` and `prune`, follow
 | `THEBEES_ARCHIVE_RETAIN_DAYS` | `7` | Archive retention TTL before Redis expires it |
 | `THEBEES_COORDINATOR` | `coordinator` | Recipient for worker crash notifications |
 | `THEBEES_WAIT_SECS` | `60` | Worker sleep loop timeout before re-checking stop files |
+| `THEBEES_WORKER_IDLE_SECS` | *(from `worker_idle_hours`, default `28800` / 8h)* | Retire and exit a worker after this many seconds with no active wake (`0` disables) |
 | `THEBEES_HEARTBEAT_SECS` | `30` | Presence refresh interval while a seat is running |
 | `THEBEES_SEAT_TIMEOUT` | `7200` | Idle limit in seconds. A seat that writes nothing to stdout or stderr for this long is killed (exit 124). Any output resets the clock. The session id and usage it printed are kept, so the next message resumes it. Seats that print only at the end (`agy`, `cmd`) get this as a limit on the whole turn. `0` disables the limit |
 | `THEBEES_CLAUDE_FLAGS` | *(from config)* | Override extra CLI flags passed to `claude` seats |

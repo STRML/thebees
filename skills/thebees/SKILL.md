@@ -394,7 +394,9 @@ observer that neither advances your cursor nor touches presence.
 - To find an earlier decision, run `thebees --room "$R" search <term>` (add `--agent <id>` for one member's posts). Each
   worker keeps its own notes (`thebees --room "$R" notes --as <id>`). A worker idle past `cold_minutes` with a large
   context starts a fresh conversation on its next wake and gets those notes, its brief, and its last posts back, so put
-  anything it must not forget in the brief or a post.
+  anything it must not forget in the brief or a post. Workers with no active wake for `worker_idle_hours` (default `8`,
+  override `THEBEES_WORKER_IDLE_SECS`, `0` disables) auto-retire and clear presence/PID locks so abandoned rooms can
+  auto-archive.
 
 ### Keeping Wakeups Down & Room Rolling
 

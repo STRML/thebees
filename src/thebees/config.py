@@ -16,6 +16,7 @@ import yaml
 from thebees import blocks, build_cache, isolate, lenses, rates, ratings, store
 
 MAX_PROBE_TIMEOUT = 30.0
+DEFAULT_WORKER_IDLE_HOURS = 8
 
 DEFAULT_CLAUDE_FLAGS = (
     "--permission-mode acceptEdits --allowedTools Edit Write Read Glob Grep "
@@ -604,6 +605,7 @@ def load(path=None):
         "idle_compact_tokens": setting(raw, "idle_compact_tokens", 120_000, minimum=0),
         "idle_compact_seconds": setting(raw, "idle_compact_seconds", 3600, minimum=0),
         "coalesce_seconds": setting(raw, "coalesce_seconds", 3, minimum=0),
+        "worker_idle_hours": setting(raw, "worker_idle_hours", DEFAULT_WORKER_IDLE_HOURS, minimum=0),
         "failover": bool_setting(raw, "failover", False),
         "claude_flags": migrate_legacy_claude_flags(
             check_claude_flags(shlex.split(raw.get("claude_flags") or DEFAULT_CLAUDE_FLAGS), has_local_claude(seats))
