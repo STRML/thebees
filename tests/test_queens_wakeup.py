@@ -912,10 +912,16 @@ class QueensWakeupTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual([m["body"] for m in json.loads(out)["messages"]], ["@nadia look"])
 
-        # Non-unread tail --mentions-only also pages past unaddressed messages.
+        # Non-unread tail --mentions-only also pages past unaddressed messages AND keeps collecting up to --limit.
         rc, out, _ = self._run_cli(["queens", "tail", "--mentions-only", "--json", "--room", "repo:org/app", "--id", qid, "--limit", "2"])
         self.assertEqual(rc, 0)
         self.assertEqual([m["body"] for m in json.loads(out)["messages"]], ["@nadia look"])
+
+        self.hub.add_message("repo:org/app", sender="peer:coord", body="more noise")
+        self.hub.add_message("repo:org/app", sender="peer:coord", body="@nadia second")
+        rc, out, _ = self._run_cli(["queens", "tail", "--mentions-only", "--json", "--room", "repo:org/app", "--id", qid, "--limit", "2"])
+        self.assertEqual(rc, 0)
+        self.assertEqual([m["body"] for m in json.loads(out)["messages"]], ["@nadia look", "@nadia second"])
 
         # Explicit --to takes precedence over joined qid when combined with --mentions-only.
         self.hub.add_message("repo:org/app", sender="peer:coord", to=["sam:bob"], body="direct to bob")
@@ -951,6 +957,40 @@ class QueensWakeupTests(unittest.TestCase):
         try:
             # Validation of invalid wake / mentions_only arguments in MCP tools.
             srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+
+            # Unjoined MCP queens_tail with mentions_only must fail closed when no id, and filter by id when provided.
+            self.hub.add_message("repo:org/app", sender="peer:coord", body="pre-join unaddressed noise")
+            self.hub.add_message("repo:org/app", sender="peer:coord", body="@other pre-join mention")
+            unjoined_no_id_srv = queens_mcp.QueensMCPServer(
+                argparse.Namespace(hub=self.hub.url, id=None, push=False),
+                stdin=io.StringIO(""),
+                stdout=io.StringIO(),
+                poll_interval=0.05,
+            )
+            try:
+                unjoined_err = unjoined_no_id_srv.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 90,
+                    "method": "tools/call",
+                    "params": {"name": "queens_tail", "arguments": {"rooms": ["repo:org/app"], "mentions_only": True}},
+                })
+                assert unjoined_err is not None
+                self.assertTrue(unjoined_err["result"].get("isError"))
+
+                unjoined_filtered = unjoined_no_id_srv.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "tools/call",
+                    "params": {"name": "queens_tail", "arguments": {"rooms": ["repo:org/app"], "id": "sam:other", "mentions_only": True}},
+                })
+                assert unjoined_filtered is not None
+                self.assertFalse(unjoined_filtered["result"].get("isError", False))
+                txt = unjoined_filtered["result"]["content"][0]["text"]
+                self.assertIn("@other pre-join mention", txt)
+                self.assertNotIn("pre-join unaddressed noise", txt)
+            finally:
+                unjoined_no_id_srv.close()
+
             bad_wake = srv.handle_request({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -990,13 +1030,13 @@ class QueensWakeupTests(unittest.TestCase):
             })
             assert tail_empty is not None
             self.assertIn("no unread messages", tail_empty["result"]["content"][0]["text"])
-            self.assertEqual(json.loads(self.state_path.read_text())["queens"][qid]["cursors"]["repo:org/app"], 1)
+            self.assertEqual(json.loads(self.state_path.read_text())["queens"][qid]["cursors"]["repo:org/app"], 3)
 
             # Hook mode with wake="mentions" skips unaddressed and injects framed JSON on @mention.
             self.hub.add_message("repo:org/app", sender="peer:coord", body="hook noise")
             rc, out, _ = self._run_cli(["queens", "tail", "--hook", "agy"])
             self.assertEqual((rc, out), (0, ""))
-            self.assertEqual(json.loads(self.state_path.read_text())["queens"][qid]["cursors"]["repo:org/app"], 2)
+            self.assertEqual(json.loads(self.state_path.read_text())["queens"][qid]["cursors"]["repo:org/app"], 4)
 
             self.hub.add_message("repo:org/app", sender="peer:coord", body="@nadia hook ping")
             rc, out, _ = self._run_cli(["queens", "tail", "--hook", "agy"])
@@ -1033,7 +1073,7 @@ class QueensWakeupTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(len(pushed), 1)
             self.assertIn("@nadia sse mention", pushed[0]["params"]["content"])
-            self.assertEqual(json.loads(self.state_path.read_text())["queens"][qid]["cursors"]["repo:org/app"], 5)
+            self.assertEqual(json.loads(self.state_path.read_text())["queens"][qid]["cursors"]["repo:org/app"], 7)
 
             # Transient QueensError in policy lookup keeps last known wake="mentions" without dropping the stream.
             with mock.patch.object(queens, "_queen_wake_mentions_only", side_effect=queens.QueensError(1, "lock busy")):

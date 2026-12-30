@@ -406,6 +406,14 @@ class QueensMCPServer:
             raw_mentions_only = arguments.get("mentions_only", False)
             if not isinstance(raw_mentions_only, bool):
                 raise ValueError("mentions_only must be a boolean")
+            mentions_only = raw_mentions_only or queens._queen_wake_mentions_only(paths, qid, self.args)
+            mention_target = (
+                queens._resolve_mention_target("", qid, argparse.Namespace(id=explicit_id), qcfg)
+                if mentions_only
+                else None
+            )
+            if mentions_only and not mention_target:
+                return {"isError": True, "content": [{"type": "text", "text": "mentions_only requires a joined queen or id"}]}
             msgs = queens._drain_unread_rooms(
                 client,
                 paths,
@@ -416,7 +424,8 @@ class QueensMCPServer:
                 to=qid or "",
                 exclude_from=qid or "",
                 fail_partial=True,
-                mentions_only=raw_mentions_only or queens._queen_wake_mentions_only(paths, qid, self.args),
+                mentions_only=mentions_only,
+                mention_target=mention_target,
             )
             if not msgs:
                 return {"content": [{"type": "text", "text": "no unread messages"}]}

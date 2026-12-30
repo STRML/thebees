@@ -1087,6 +1087,8 @@ def _drain_unread_rooms(
     With `mentions_only`, returns only messages addressing `mention_target` (or `queen_id`), paging
     past unaddressed ones so a mention behind a full page is not reported as no unread messages."""
     effective_target = (mention_target or queen_id) if mentions_only else None
+    if mentions_only and not effective_target:
+        raise QueensError(2, "--mentions-only requires a joined queen, --id, or --to")
     reset_from: dict[str, int] = {}
     effective_after: dict[str, int] = {}
     if explicit_after is None and any(cursors.get(r, 0) > 0 for r in rooms):
@@ -1250,6 +1252,7 @@ def _fetch_room_messages_filtered(
     to: str,
     exclude_from: str = "",
     mention_target: str | None = None,
+    fill_to_limit: bool = False,
     deadline: float | None = None,
 ) -> tuple[list[dict], int]:
     msgs, max_id, raw_count = _fetch_room_page(
@@ -1258,8 +1261,13 @@ def _fetch_room_messages_filtered(
     if not mention_target:
         return msgs, max_id
     pages = 1
-    msgs = [m for m in msgs if _message_addresses_queen(m, mention_target)]
-    while not msgs and raw_count >= limit and max_id > after and pages < MAX_MENTION_PAGES:
+    matched = [m for m in msgs if _message_addresses_queen(m, mention_target)]
+    while (
+        (len(matched) < limit if fill_to_limit else not matched)
+        and raw_count >= limit
+        and max_id > after
+        and pages < MAX_MENTION_PAGES
+    ):
         if deadline is not None and time.monotonic() >= deadline:
             break
         after = max_id
@@ -1267,8 +1275,20 @@ def _fetch_room_messages_filtered(
         page, max_id, raw_count = _fetch_room_page(
             client, room, after=after, limit=limit, to=to, exclude_from=exclude_from,
         )
-        msgs = [m for m in page if _message_addresses_queen(m, mention_target)]
-    return msgs, max_id
+        page_matches = [m for m in page if _message_addresses_queen(m, mention_target)]
+        if fill_to_limit:
+            remaining = limit - len(matched)
+            if len(page_matches) > remaining:
+                kept = page_matches[:remaining]
+                matched.extend(kept)
+                last_kept = _int_id(kept[-1].get("id")) if kept else None
+                if last_kept is not None:
+                    max_id = last_kept
+                break
+            matched.extend(page_matches)
+        else:
+            matched = page_matches
+    return matched, max_id
 
 
 def _put_queen(client: Client, state: dict) -> dict:
@@ -1705,6 +1725,7 @@ def _cmd_tail(client: Client, args: argparse.Namespace, qcfg: dict, paths: list[
                 limit=limit,
                 to=to,
                 mention_target=mention_target,
+                fill_to_limit=True,
             )
             all_messages.extend(msgs)
 
