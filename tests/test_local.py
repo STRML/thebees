@@ -1236,6 +1236,64 @@ class RouterStatsTest(unittest.TestCase):
         self.assertIsNone(res["slow"][2])
         self.assertIn("timed out", res["slow"][3])
 
+    def test_stuck_key_helper_never_starves_other_auth_seats_and_shared_key_fetches_run_concurrently(self):
+        held_payload = self._stats_payload(holding=True)
+
+        class MultiAuthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.headers.get("Authorization") != "Bearer tok":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path.startswith("/slow-"):
+                    time.sleep(0.18)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(held_payload)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MultiAuthHandler)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        # 1. A stuck key helper on one seat must NOT consume the deadline of another authenticated seat
+        cfg_isolated = load(
+            "seats:\n"
+            f"  healthy: {{kind: cmd, local: true, probe: '{base_url}/stats.json', probe_timeout: 0.35, "
+            "stats_key_command: ['python3', '-c', 'print(\"tok\")']}\n"
+            f"  stuck: {{kind: cmd, local: true, probe: '{base_url}/router.json', probe_timeout: 0.55, "
+            "stats_key_command: ['python3', '-c', 'import time; time.sleep(2); print(\"tok\")']}\n"
+            "models: []\n"
+            "roles: {}\n"
+        )
+        res = local.probe_stats_all(cfg_isolated)
+        self.assertTrue(res["healthy"][0])
+        self.assertTrue(res["healthy"][2]["holding"])
+        self.assertFalse(res["stuck"][0])
+        self.assertEqual(local.probe_all(cfg_isolated)["healthy"], (True, ""))
+
+        # 2. Four distinct stats URLs sharing one key helper run concurrently, not serialized
+        cfg_parallel = load(
+            "seats:\n"
+            + "".join(
+                f"  s{i}: {{kind: cmd, local: true, stats_url: '{base_url}/slow-{i}/stats.json', probe_timeout: 0.45, "
+                "stats_key_command: ['python3', '-c', 'print(\"tok\")']}\n"
+                for i in range(4)
+            )
+            + "models: []\nroles: {}\n"
+        )
+        t0 = time.monotonic()
+        res_par = local.probe_stats_all(cfg_parallel)
+        elapsed = time.monotonic() - t0
+        for i in range(4):
+            self.assertTrue(res_par[f"s{i}"][0])
+            self.assertIsNotNone(res_par[f"s{i}"][2])
+        self.assertLess(elapsed, 0.55, "4 stats URLs sharing a key helper must run concurrently")
+
 
 if __name__ == "__main__":
     unittest.main()

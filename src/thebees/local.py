@@ -407,11 +407,11 @@ def probe(url, timeout=PROBE_TIMEOUT):
 
 
 def probe_stats_all(cfg, *, include_stats_url=True):
-    """`{seat: (up, reason, stats, stats_note)}`, running independent probes concurrently and sharing per-seat deadlines."""
+    """`{seat: (up, reason, stats, stats_note)}`, running key helpers and probes concurrently under per-seat deadlines."""
     t0 = time.monotonic()
-    seat_meta = {}
+    seat_specs = {}
     key_specs = {}
-    unauth_specs = set()
+    fetch_specs = set()
     for name in seat_names(cfg):
         entry = cfg["seats"][name]
         timeout = probe_timeout(cfg, name)
@@ -422,79 +422,55 @@ def probe_stats_all(cfg, *, include_stats_url=True):
         cmd = entry.get("stats_key_command")
         needs_key = bool(cmd) and (bool(stats_url) or probe_expects_stats)
         cmd_key = tuple(cmd) if needs_key else None
-        seat_meta[name] = (timeout, probe_url, stats_url, probe_expects_stats, cmd_key)
         if cmd_key is not None:
             key_specs[cmd_key] = max(key_specs.get(cmd_key, 0.0), timeout)
-        if probe_url and not (probe_expects_stats and cmd_key is not None):
-            unauth_specs.add((probe_url, timeout, probe_expects_stats, None))
-        if stats_url and cmd_key is None:
-            unauth_specs.add((stats_url, timeout, True, None))
+        p_spec = (probe_url, timeout, probe_expects_stats, cmd_key if probe_expects_stats else None, False) if probe_url else None
+        s_spec = (stats_url, timeout, True, cmd_key, True) if stats_url else None
+        if s_spec is not None and p_spec is not None and s_spec[:4] == p_spec[:4]:
+            s_spec = None
+        seat_specs[name] = (p_spec, s_spec, cmd_key)
+        if p_spec is not None:
+            fetch_specs.add(p_spec)
+        if s_spec is not None:
+            fetch_specs.add(s_spec)
 
     answers = {}
     key_results = {}
-    max_workers = max(1, len(key_specs) + len(unauth_specs))
+    max_workers = max(1, len(key_specs) + len(fetch_specs))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        # Start independent probes and key commands together so slow helpers never delay unrelated probes.
-        unauth_futs = {
-            spec: executor.submit(fetch_probe, spec[0], timeout=spec[1], expect_stats=spec[2], auth_token=None)
-            for spec in sorted(unauth_specs, key=lambda s: (s[0], s[1], s[2]))
-        }
         key_futs = {
             cmd_key: executor.submit(run_stats_key_command, list(cmd_key), timeout=k_timeout)
             for cmd_key, k_timeout in sorted(key_specs.items())
         }
+
+        def run_fetch(spec):
+            url, timeout, expect_stats, cmd_key, skip_on_key_err = spec
+            auth_token = None
+            if cmd_key is not None:
+                auth_token, key_err = key_futs[cmd_key].result()
+                if key_err and skip_on_key_err:
+                    return False, key_err, None, ""
+                remaining = timeout - (time.monotonic() - t0)
+                if remaining <= 0.0:
+                    return False, f"timed out after {timeout:g}s", None, ""
+                return fetch_probe(url, timeout=remaining, expect_stats=expect_stats, auth_token=auth_token)
+            return fetch_probe(url, timeout=timeout, expect_stats=expect_stats, auth_token=None)
+
+        fetch_futs = {
+            spec: executor.submit(run_fetch, spec)
+            for spec in sorted(fetch_specs, key=lambda s: (s[0], s[1], s[2], s[3] or (), s[4]))
+        }
         for cmd_key, fut in key_futs.items():
             key_results[cmd_key] = fut.result()
-
-        # Submit authenticated fetches using each seat's remaining probe_timeout budget.
-        elapsed = time.monotonic() - t0
-        seat_specs = {}
-        auth_specs = {}
-        for name, (timeout, probe_url, stats_url, probe_expects_stats, cmd_key) in seat_meta.items():
-            auth_token, key_err = key_results[cmd_key] if cmd_key is not None else (None, "")
-            remaining = max(0.0, timeout - elapsed) if cmd_key is not None else timeout
-            if probe_url:
-                if probe_expects_stats and cmd_key is not None:
-                    p_spec = (probe_url, timeout, True, auth_token, remaining)
-                else:
-                    p_spec = (probe_url, timeout, probe_expects_stats, None, timeout)
-            else:
-                p_spec = None
-            if stats_url and not key_err:
-                s_spec = (stats_url, timeout, True, auth_token, remaining)
-            else:
-                s_spec = None
-            if s_spec is not None and p_spec is not None and s_spec[:4] == p_spec[:4]:
-                s_spec = None
-            seat_specs[name] = (p_spec, s_spec, key_err)
-            for spec in (p_spec, s_spec):
-                if spec is None or spec[:4] in unauth_futs:
-                    continue
-                base = spec[:4]
-                prev_rem = auth_specs.get(base)
-                if prev_rem is None or spec[4] > prev_rem:
-                    auth_specs[base] = spec[4]
-
-        auth_futs = {}
-        for base, rem in sorted(auth_specs.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3] or "")):
-            if rem <= 0.0:
-                answers[base] = (False, f"timed out after {base[1]:g}s", None, "")
-            else:
-                auth_futs[base] = executor.submit(
-                    fetch_probe, base[0], timeout=rem, expect_stats=base[2], auth_token=base[3]
-                )
-        for spec, fut in unauth_futs.items():
+        for spec, fut in fetch_futs.items():
             answers[spec] = fut.result()
-        for base, fut in auth_futs.items():
-            answers[base] = fut.result()
 
     out = {}
-    for name, (p_spec, s_spec, key_err) in seat_specs.items():
-        p_key = p_spec[:4] if p_spec is not None else None
-        s_key = s_spec[:4] if s_spec is not None else None
-        if p_key and s_key:
-            up, why, p_stats, p_note = answers[p_key]
-            s_up, s_why, s_stats, s_note = answers[s_key]
+    for name, (p_spec, s_spec, cmd_key) in seat_specs.items():
+        key_err = key_results[cmd_key][1] if cmd_key is not None else ""
+        if p_spec and s_spec:
+            up, why, p_stats, p_note = answers[p_spec]
+            s_up, s_why, s_stats, s_note = answers[s_spec]
             if not up:
                 out[name] = (False, why, None, "")
             elif s_stats is not None:
@@ -504,25 +480,23 @@ def probe_stats_all(cfg, *, include_stats_url=True):
             else:
                 note = s_note or (f"stats unavailable: {s_why}" if not s_up else "")
                 out[name] = (True, "", None, note)
-        elif p_key and key_err:
-            up, why, p_stats, p_note = answers[p_key]
+        elif p_spec and key_err:
+            up, why, p_stats, p_note = answers[p_spec]
             if not up:
-                reason = f"{why}; {key_err}" if why else key_err
+                reason = why if key_err in why else (f"{why}; {key_err}" if why else key_err)
                 out[name] = (False, reason, None, "")
             elif p_stats is not None:
                 out[name] = (True, "", p_stats, p_note)
             else:
                 out[name] = (True, "", None, p_note or f"stats unavailable: {key_err}")
-        elif s_key:
-            s_up, s_why, s_stats, s_note = answers[s_key]
+        elif s_spec:
+            s_up, s_why, s_stats, s_note = answers[s_spec]
             if not s_up:
                 out[name] = (True, "", None, f"stats unavailable: {s_why}")
             else:
                 out[name] = (True, "", s_stats, s_note)
-        elif key_err:
-            out[name] = (True, "", None, f"stats unavailable: {key_err}")
-        elif p_key:
-            out[name] = answers[p_key]
+        elif p_spec:
+            out[name] = answers[p_spec]
         else:
             out[name] = (True, "", None, "")
     return out
