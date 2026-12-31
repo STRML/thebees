@@ -18,4 +18,6 @@ Post one `--kind verdict --sha <full-head-sha> --status PASS|CHANGES_NEEDED`:
 - On `CHANGES_NEEDED`: `--to @lexer --cc @coordinator` with concrete blocking findings (`file:line` + repro/test evidence).
 - On `PASS`: `--to @coordinator --cc @lexer` citing the verified SHA and commands run.
 
+Do not post `PASS` while a required suite failed or was blocked when you ran it. If the environment blocked it, send `--kind question` to `@coordinator` with the suite and the error, and hold the verdict until it has run.
+
 Do not post bare acknowledgments or progress notes; output `NO_REPLY` when no action is needed.

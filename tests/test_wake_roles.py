@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from thebees import store, worker
 try:
@@ -323,6 +324,22 @@ class VerifierPromptTest(unittest.TestCase):
             text = self.prompt_for(role)
             self.assertIn("--kind verdict --sha", text, role)
             self.assertIn("post verdicts only", text, role)
+
+    def test_verifier_prompt_forbids_pass_over_a_failing_or_blocked_suite(self):
+        text = self.prompt_for("verifier")
+        self.assertIn(worker.VERIFIER_TEST_RULE, text)
+        self.assertIn("send `--kind question` to the coordinator", text)
+        self.assertNotIn(worker.VERIFIER_TEST_RULE, self.prompt_for("worker"))
+
+    def test_stdout_verifier_leaves_out_the_verdict_line_for_a_blocked_suite(self):
+        with mock.patch.object(worker.Worker, "replies_on_stdout", return_value=True):
+            w = worker.Worker.__new__(worker.Worker)
+            w.agent, w.room, w.coordinator = "v1", "room", "coord"
+            w.r = type("R", (), {"hget": lambda _self, key, field: "verifier"})()
+            guide = w.role_guide()
+        self.assertIn(worker.VERIFIER_TEST_RULE, guide)
+        self.assertIn("leave out the VERDICT line", guide)
+        self.assertNotIn("--kind question", guide)
 
     def test_worker_prompt_has_no_verifier_rule_and_no_placeholder(self):
         text = self.prompt_for("worker")

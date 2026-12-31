@@ -1504,7 +1504,8 @@ class Worker:
             return (
                 "\n- You are a verifier: put your full critique in your final reply and end with exact final line "
                 "`VERDICT: PASS <sha-or-plan-id>` or `VERDICT: CHANGES_NEEDED <sha-or-plan-id>`. "
-                "If no action is needed, output only `NO_REPLY`."
+                "If no action is needed, output only `NO_REPLY`. "
+                f"{VERIFIER_TEST_RULE} say so in your reply and leave out the VERDICT line, so the commit stays unverified."
             )
         return (
             "\n- You are a verifier: post verdicts only (plus targeted `--kind question` or `@<peer-lens>` "
@@ -1514,6 +1515,8 @@ class Worker:
             "On CHANGES_NEEDED that is --to the branch owner; on PASS, --to whoever merges. "
             "A later verdict from you on the same SHA replaces the earlier one. "
             "Do not post bare acknowledgments or progress notes; output NO_REPLY instead. "
+            f"{VERIFIER_TEST_RULE} send `--kind question` to the coordinator with the suite and the error, and hold your "
+            "verdict until that suite has run on that commit. "
             "If `thebees send` fails due to sandbox restrictions, put your full critique in your final reply and end "
             "with exact final line `VERDICT: PASS <sha-or-plan-id>` or `VERDICT: CHANGES_NEEDED <sha-or-plan-id>`."
         )
@@ -2387,6 +2390,13 @@ def read_codex_usage(proc):
     if type(allowed) is bool and (reached is None or isinstance(reached, str)):
         return reached, allowed
     return None
+
+
+VERIFIER_TEST_RULE = (
+    "Do not PASS while a test suite that your brief requires, or that covers the changed code, failed or was blocked "
+    "when you ran it. If the diff broke it, that is CHANGES_NEEDED. If the environment blocked it (a sandbox, a missing "
+    "dependency),"
+)
 
 
 _VERDICT_RE = re.compile(r"^VERDICT:\s+(PASS|CHANGES_NEEDED)\s+([A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$")
