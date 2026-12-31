@@ -43,6 +43,7 @@ seats:
   #   capacity: 16         # live workers the pool allows across all rooms
   #   probe: "http://gpu-box.local:8080/health"
   #   stats_url: "http://gpu-box.local:11234/stats.json"  # optional mlx-router live stats URL
+  #   stats_key_command: [security, find-generic-password, -s, mlx-router, -w]  # optional Bearer token command for stats_url
   #   probe_timeout: 5     # optional probe deadline in seconds (default 2)
   # claude-local:
   #   kind: claude

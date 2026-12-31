@@ -113,7 +113,7 @@ def check_seat(name, entry):
             raise SystemExit(f"thebees config: seats.{name}.command must be a non-empty list of strings")
         isolate.refuse_terminator(command, f"thebees config: seats.{name}.command")
     if not is_local(entry):
-        for key in ("probe_timeout", "stats_url"):
+        for key in ("probe_timeout", "stats_url", "stats_key_command"):
             if key in entry:
                 raise SystemExit(f"thebees config: seats.{name}.{key} is only for a local seat (local: true)")
         return
@@ -123,6 +123,13 @@ def check_seat(name, entry):
         raise SystemExit(f"thebees config: seats.{name} is a {entry['kind']} seat; local seats are one of {LOCAL_KINDS}")
     check_seat_url(name, entry, "probe")
     check_seat_url(name, entry, "stats_url")
+    stats_key_cmd = entry.get("stats_key_command")
+    if stats_key_cmd is not None:
+        if not (isinstance(stats_key_cmd, list) and stats_key_cmd and all(isinstance(w, str) for w in stats_key_cmd)):
+            raise SystemExit(
+                f"thebees config: seats.{name}.stats_key_command must be a non-empty list of strings"
+            )
+        isolate.refuse_terminator(stats_key_cmd, f"thebees config: seats.{name}.stats_key_command")
     probe_timeout = entry.get("probe_timeout")
     if "probe_timeout" in entry and (
         probe_timeout is None or not is_finite(probe_timeout) or not 0 < probe_timeout <= MAX_PROBE_TIMEOUT

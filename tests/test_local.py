@@ -1010,6 +1010,127 @@ class RouterStatsTest(unittest.TestCase):
         self.assertTrue(up)
         self.assertEqual(stats["inflight"], 1)
 
+    def test_load_5m_scales_local_bonus_and_score_and_spills_to_cloud(self):
+        base = json.loads(self._stats_payload(inflight=0, waiters=0))
+        base["load_5m"] = {
+            "window_s": 300,
+            "os_load_5m": 8.0,
+            "os_load_5m_per_core": 0.25,
+            "gpu_5m_pct": 50.0,
+            "cpu_5m_pct": 20.0,
+            "load_ratio": 0.5,
+        }
+        stats, note = local.parse_router_stats(json.dumps(base).encode())
+        self.assertEqual(note, "")
+        self.assertEqual(stats["load_5m_ratio"], 0.5)
+        self.assertEqual(stats["os_load_5m"], 8.0)
+        self.assertEqual(stats["gpu_5m_pct"], 50.0)
+        self.assertEqual(stats["cpu_5m_pct"], 20.0)
+
+        cfg = self._cfg(extra_local="local: {roles: [worker], bonus: 20}")
+        # At 50% 5m load and idle slots: (20 + 100) * 0.5 = 60.0 -> cloud at 65.0 wins
+        row = local.seat_row(cfg, "omp-studio", 0, (True, ""), stats=stats)
+        self.assertAlmostEqual(row["score"], 60.0)
+        self.assertIn("5m load 50%", row["reason"])
+        self.assertEqual(
+            thebees_config.choose(cfg, "worker", {"cloud": 65.0}, None, local_scores={"omp-studio": row["score"]})["harness"],
+            "cloud",
+        )
+
+        # At >=100% 5m load: score drops to 0.0 (still usable if cloud is negative, never ahead of positive cloud)
+        pinned = dict(stats, load_5m_ratio=1.25)
+        row_pinned = local.seat_row(cfg, "omp-studio", 0, (True, ""), stats=pinned)
+        self.assertEqual(row_pinned["score"], 0.0)
+        self.assertIn("5m load 125%", row_pinned["reason"])
+
+        # Fallback derivation when load_ratio is omitted (max(os_load_5m_per_core, gpu_5m_pct/100))
+        derived_body = json.loads(self._stats_payload(inflight=0, waiters=0))
+        derived_body["load_5m"] = {"os_load_5m_per_core": 0.3, "gpu_5m_pct": 60.0}
+        derived, note = local.parse_router_stats(json.dumps(derived_body).encode())
+        self.assertEqual(note, "")
+        self.assertAlmostEqual(derived["load_5m_ratio"], 0.6)
+
+        # CPU fallback when neither os_load_5m_per_core nor gpu_5m_pct is present
+        cpu_body = json.loads(self._stats_payload(inflight=0, waiters=0))
+        cpu_body["load_5m"] = {"cpu_5m_pct": 40.0}
+        cpu_only, note = local.parse_router_stats(json.dumps(cpu_body).encode())
+        self.assertEqual(note, "")
+        self.assertAlmostEqual(cpu_only["load_5m_ratio"], 0.4)
+
+        # Malformed load_5m fails soft
+        for bad_load in ("bad", {"load_ratio": -0.1}, {"gpu_5m_pct": True}):
+            bad_body = json.loads(self._stats_payload(inflight=0, waiters=0))
+            bad_body["load_5m"] = bad_load
+            self.assertEqual(local.parse_router_stats(json.dumps(bad_body).encode()), (None, "malformed stats"))
+
+    def test_stats_key_command_validation_and_bearer_auth(self):
+        for bad, key in (
+            ("seats:\n  cloud: {kind: claude, stats_key_command: [echo, secret]}\n", "stats_key_command"),
+            ("seats:\n  gpu: {kind: cmd, local: true, stats_key_command: 'echo secret'}\n", "stats_key_command"),
+            ("seats:\n  gpu: {kind: cmd, local: true, stats_key_command: []}\n", "stats_key_command"),
+            ("seats:\n  gpu: {kind: cmd, local: true, stats_key_command: [echo, '--', secret]}\n", "stats_key_command"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as caught:
+                load(bad)
+            self.assertIn(key, str(caught.exception))
+
+        seen_auth = []
+        payload = json.loads(self._stats_payload(inflight=1, waiters=0))
+        payload["load_5m"] = {"load_ratio": 0.25}
+        payload_bytes = json.dumps(payload).encode()
+
+        class AuthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                auth = self.headers.get("Authorization")
+                seen_auth.append(auth)
+                if auth != "Bearer top-secret-token":
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"unauthorized"}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(payload_bytes)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AuthHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+
+        health_server = ProbeServer(body=b'{"status":"ok"}')
+        self.addCleanup(health_server.stop)
+        stats_url = f"http://127.0.0.1:{srv.server_address[1]}/stats.json"
+
+        cfg = self._cfg(
+            extra_seat=(
+                f", probe: '{health_server.url}', stats_url: '{stats_url}'"
+                f", stats_key_command: ['python3', '-c', 'print(\"top-secret-token\")']"
+            ),
+        )
+        up, why, stats, note = local.probe_stats_all(cfg)["omp-studio"]
+        self.assertTrue(up)
+        self.assertEqual((why, note), ("", ""))
+        self.assertEqual(stats["inflight"], 1)
+        self.assertEqual(stats["load_5m_ratio"], 0.25)
+        self.assertEqual(seen_auth, ["Bearer top-secret-token"])
+
+        # Key command returning bad token (e.g. header injection newline) fails soft without leaking token
+        bad_cfg = self._cfg(
+            extra_seat=(
+                f", probe: '{health_server.url}', stats_url: '{stats_url}'"
+                f", stats_key_command: ['python3', '-c', 'print(\"tok\\nX-Evil: 1\")']"
+            ),
+        )
+        up, why, stats, note = local.probe_stats_all(bad_cfg)["omp-studio"]
+        self.assertTrue(up)
+        self.assertIsNone(stats)
+        self.assertIn("stats_key_command", note)
+        self.assertNotIn("X-Evil", note)
+
 
 if __name__ == "__main__":
     unittest.main()
