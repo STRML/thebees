@@ -26,7 +26,7 @@ PROBE_TIMEOUT = 2
 STATS_MAX_BYTES = 1_000_000
 MAX_COUNTER = 1_000_000_000
 ROUTER_STATS_PATHS = ("/stats.json", "/router.json")
-TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z:/=]+$")
+TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z:/=]+")
 MODES = ("prefer", "only")
 EXIT_REFUSED = 5
 
@@ -145,11 +145,10 @@ def _parse_nonneg_float(obj, key):
 def _parse_load_5m(data):
     raw = data.get("load_5m")
     if raw is None:
-        return None, None, None, None
+        return None
     if not isinstance(raw, dict):
         raise ValueError("load_5m")
     load_ratio = _parse_nonneg_float(raw, "load_ratio")
-    os_load_5m = _parse_nonneg_float(raw, "os_load_5m")
     os_load_5m_per_core = _parse_nonneg_float(raw, "os_load_5m_per_core")
     gpu_5m_pct = _parse_nonneg_float(raw, "gpu_5m_pct")
     cpu_5m_pct = _parse_nonneg_float(raw, "cpu_5m_pct")
@@ -163,7 +162,7 @@ def _parse_load_5m(data):
             load_ratio = max(parts)
         elif cpu_5m_pct is not None:
             load_ratio = cpu_5m_pct / 100.0
-    return load_ratio, os_load_5m, gpu_5m_pct, cpu_5m_pct
+    return load_ratio
 
 
 def _clamp_sum(values):
@@ -312,7 +311,7 @@ def parse_router_stats(raw):
         else:
             inflight = 0
 
-        load_5m_ratio, os_load_5m, gpu_5m_pct, cpu_5m_pct = _parse_load_5m(data)
+        load_5m_ratio = _parse_load_5m(data)
 
         return {
             "inflight": inflight,
@@ -324,9 +323,6 @@ def parse_router_stats(raw):
             "healthy_boxes": healthy_boxes,
             "total_boxes": total_boxes,
             "load_5m_ratio": load_5m_ratio,
-            "os_load_5m": os_load_5m,
-            "gpu_5m_pct": gpu_5m_pct,
-            "cpu_5m_pct": cpu_5m_pct,
         }, ""
     except (ValueError, UnicodeDecodeError, RecursionError):
         return None, "malformed stats"
@@ -339,11 +335,12 @@ def run_stats_key_command(command, timeout=PROBE_TIMEOUT):
             command,
             capture_output=True,
             text=True,
+            errors="replace",
             check=True,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return None, f"stats_key_command failed: {type(exc).__name__}"
     token = out.stdout.strip()
     if not token:
@@ -403,41 +400,38 @@ def probe(url, timeout=PROBE_TIMEOUT):
 
 
 def probe_stats_all(cfg, *, include_stats_url=True):
-    """`{seat: (up, reason, stats, stats_note)}`, asking each distinct `(URL, timeout, expect_stats)` once, together."""
-    key_cmds = {}
-    if include_stats_url:
-        for name in seat_names(cfg):
-            entry = cfg["seats"][name]
-            cmd = entry.get("stats_key_command")
-            if cmd:
-                key_spec = (tuple(cmd), probe_timeout(cfg, name))
-                key_cmds.setdefault(key_spec, None)
-    if key_cmds:
-        ordered_keys = sorted(key_cmds)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ordered_keys))) as executor:
-            key_results = dict(zip(
-                ordered_keys,
-                executor.map(lambda spec: run_stats_key_command(list(spec[0]), timeout=spec[1]), ordered_keys),
-            ))
-    else:
-        key_results = {}
-
-    seat_specs = {}
-    distinct = set()
+    """`{seat: (up, reason, stats, stats_note)}`, deduping by `(URL, timeout, expect_stats, auth_token)`."""
+    seat_meta = {}
+    key_cmds = set()
     for name in seat_names(cfg):
         entry = cfg["seats"][name]
         timeout = probe_timeout(cfg, name)
         probe_url = entry.get("probe")
         stats_url = entry.get("stats_url") if include_stats_url else None
-        cmd = entry.get("stats_key_command") if include_stats_url else None
-        auth_token, key_err = key_results[(tuple(cmd), timeout)] if cmd else (None, "")
         probe_expects_stats = bool(probe_url) and (is_router_stats_url(probe_url) or probe_url == stats_url)
+        cmd = entry.get("stats_key_command")
+        needs_key = bool(cmd) and (bool(stats_url) or probe_expects_stats)
+        seat_meta[name] = (timeout, probe_url, stats_url, probe_expects_stats, cmd if needs_key else None)
+        if needs_key:
+            key_cmds.add((tuple(cmd), timeout))
+
+    ordered_keys = sorted(key_cmds)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ordered_keys))) as executor:
+        key_results = dict(zip(
+            ordered_keys,
+            executor.map(lambda spec: run_stats_key_command(list(spec[0]), timeout=spec[1]), ordered_keys),
+        ))
+
+    seat_specs = {}
+    distinct = set()
+    for name, (timeout, probe_url, stats_url, probe_expects_stats, cmd) in seat_meta.items():
+        auth_token, key_err = key_results[(tuple(cmd), timeout)] if cmd else (None, "")
         p_token = auth_token if probe_expects_stats else None
         p_spec = (probe_url, timeout, probe_expects_stats, p_token) if probe_url else None
         s_spec = (stats_url, timeout, True, auth_token) if (stats_url and not key_err) else None
         if s_spec == p_spec:
             s_spec = None
-        seat_specs[name] = (p_spec, s_spec, key_err if stats_url else "")
+        seat_specs[name] = (p_spec, s_spec, key_err)
         if p_spec:
             distinct.add(p_spec)
         if s_spec:
@@ -468,9 +462,12 @@ def probe_stats_all(cfg, *, include_stats_url=True):
         elif p_spec and key_err:
             up, why, p_stats, p_note = answers[p_spec]
             if not up:
-                out[name] = (False, why, None, "")
+                reason = f"{why}; {key_err}" if why else key_err
+                out[name] = (False, reason, None, "")
+            elif p_stats is not None:
+                out[name] = (True, "", p_stats, p_note)
             else:
-                out[name] = (True, "", p_stats, p_note or f"stats unavailable: {key_err}")
+                out[name] = (True, "", None, p_note or f"stats unavailable: {key_err}")
         elif s_spec:
             s_up, s_why, s_stats, s_note = answers[s_spec]
             if not s_up:
@@ -541,7 +538,7 @@ def seat_row(cfg, name, taken, answer, stats=None, stats_note=""):
     cluster_load = inflight + queued
     effective_free = max(0, size - max(taken, cluster_load))
     load_5m_ratio = stats.get("load_5m_ratio") if stats is not None else None
-    load_scale = max(0.0, 1.0 - min(load_5m_ratio, 1.0)) if load_5m_ratio is not None else 1.0
+    load_scale = (1.0 - min(load_5m_ratio, 1.0)) if load_5m_ratio is not None else 1.0
     if blocked:
         score = None
     elif up and effective_free:
@@ -554,7 +551,7 @@ def seat_row(cfg, name, taken, answer, stats=None, stats_note=""):
         load_parts = [f"inflight {inflight}"] if inflight else []
         if queued:
             load_parts.append(f"queued {queued}")
-        if load_5m_ratio is not None and load_5m_ratio > 0:
+        if load_5m_ratio:
             load_parts.append(f"5m load {load_5m_ratio:.0%}")
         if load_parts:
             reasons.append(", ".join(load_parts))

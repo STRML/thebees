@@ -1023,9 +1023,6 @@ class RouterStatsTest(unittest.TestCase):
         stats, note = local.parse_router_stats(json.dumps(base).encode())
         self.assertEqual(note, "")
         self.assertEqual(stats["load_5m_ratio"], 0.5)
-        self.assertEqual(stats["os_load_5m"], 8.0)
-        self.assertEqual(stats["gpu_5m_pct"], 50.0)
-        self.assertEqual(stats["cpu_5m_pct"], 20.0)
 
         cfg = self._cfg(extra_local="local: {roles: [worker], bonus: 20}")
         # At 50% 5m load and idle slots: (20 + 100) * 0.5 = 60.0 -> cloud at 65.0 wins
@@ -1097,7 +1094,7 @@ class RouterStatsTest(unittest.TestCase):
                 pass
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AuthHandler)
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
 
@@ -1130,6 +1127,32 @@ class RouterStatsTest(unittest.TestCase):
         self.assertIsNone(stats)
         self.assertIn("stats_key_command", note)
         self.assertNotIn("X-Evil", note)
+
+        # probe_all (used by `thebees doctor`) still authenticates a stats-path probe URL
+        probe_only_cfg = self._cfg(
+            extra_seat=(
+                f", probe: '{stats_url}'"
+                f", stats_key_command: ['python3', '-c', 'print(\"top-secret-token\")']"
+            ),
+        )
+        self.assertEqual(local.probe_all(probe_only_cfg)["omp-studio"], (True, ""))
+
+        # Probe-only stats seat surfaces key_err when key command fails and probe returns 401
+        probe_bad_key_cfg = self._cfg(
+            extra_seat=f", probe: '{stats_url}', stats_key_command: ['python3', '-c', 'import sys; sys.exit(1)']",
+        )
+        up, why, stats, note = local.probe_stats_all(probe_bad_key_cfg)["omp-studio"]
+        self.assertFalse(up)
+        self.assertIn("HTTP 401", why)
+        self.assertIn("stats_key_command", why)
+
+        # Non-UTF8 output or embedded NUL in argv fails soft instead of raising
+        token, err = local.run_stats_key_command(["python3", "-c", "import sys; sys.stdout.buffer.write(b'\\xff\\xfe')"])
+        self.assertIsNone(token)
+        self.assertIn("stats_key_command", err)
+        token_nul, err_nul = local.run_stats_key_command(["echo", "bad\x00arg"])
+        self.assertIsNone(token_nul)
+        self.assertIn("ValueError", err_nul)
 
 
 if __name__ == "__main__":
