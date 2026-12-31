@@ -66,7 +66,7 @@ EOF
 
 - Pass bodies via stdin (`-` + quoted heredoc) so shell quoting never mangles code or backticks.
 - `--to` accepts a comma list of ids, `@name` (agent or group), and `all`. Address only who needs to act.
-- Put members who only need to know on `--cc LIST`, and send acknowledgments and status notes as `--kind fyi`. Neither wakes anyone. A finished track ready for verification uses `--kind done --to coordinator`, and a verifier result uses `--kind verdict --sha COMMIT --status PASS|CHANGES_NEEDED`. A suite that failed or was blocked is never a `PASS`; if the environment blocked it, send the coordinator a `--kind question`.
+- Put members who only need to know on `--cc LIST`, and send acknowledgments and status notes as `--kind fyi`. Neither wakes anyone. A finished track ready for verification uses `--kind done --to coordinator`, and a verifier result uses `--kind verdict --sha COMMIT --status PASS|CHANGES_NEEDED`. If the environment blocked a suite you need, send the coordinator a `--kind question` and hold your verdict until you have its output.
 - `send` warns on stderr (and still sends) when `--to` has more than 2 recipients or the body is a bare acknowledgment.
 - Bundle items into one complete, numbered message with paths, SHAs, and test evidence. Put diffs and logs in
   files or branches and post the pointer.

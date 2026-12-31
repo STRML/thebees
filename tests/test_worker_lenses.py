@@ -265,6 +265,21 @@ class VerdictParserAndPromotionTest(unittest.TestCase):
         self.assertEqual(fields2["kind"], worker.ECHO)
         self.assertEqual(fields2["auto"], "1")
 
+    def test_held_verdict_wakes_the_coordinator_as_a_question_and_leaves_the_commit_pending(self):
+        r = fakeredis.FakeRedis(decode_responses=True)
+        store.join_member(r, "room", "coord", role="coordinator")
+        store.join_member(r, "room", "w1", role="worker")
+        store.join_member(r, "room", "v1", role="verifier", harness="agy", model="gemini")
+
+        w = _fake_worker(r, agent="v1", coordinator="coord", seat={"kind": "agy", "writes": False})
+        msgs = [{"id": "1-0", "from": "w1", "to": "v1", "kind": "msg", "body": "check abc1234"}]
+        entries = self._run_wake_with_reply(r, w, msgs, "sock suite: bind refused.\nVERDICT: HELD abc1234")
+        self.assertEqual(len(entries), 1)
+        _, fields = entries[0]
+        self.assertEqual((fields["kind"], fields["to"]), ("question", "coord"))
+        self.assertNotIn("status", fields)
+        self.assertIn("bind refused", fields["body"])
+
     def test_agy_verdict_pass_addresses_coordinator_and_ccs_waking_senders(self):
         r = fakeredis.FakeRedis(decode_responses=True)
         store.join_member(r, "room", "coord", role="coordinator")

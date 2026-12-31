@@ -1325,7 +1325,9 @@ class Worker:
                     if reply_kind == AUTO and thebees_config.is_readonly_role(getattr(self, "cfg", None), role)
                     else None
                 )
-                if verdict is not None:
+                if verdict is not None and verdict[0] == "HELD":
+                    self.post(self.coordinator, body, kind="question", auto_generated=True)
+                elif verdict is not None:
                     status, target = verdict
                     waking_senders = list(dict.fromkeys(m["from"] for m in waking_msgs if m.get("from")))
                     if status == "PASS":
@@ -1505,7 +1507,8 @@ class Worker:
                 "\n- You are a verifier: put your full critique in your final reply and end with exact final line "
                 "`VERDICT: PASS <sha-or-plan-id>` or `VERDICT: CHANGES_NEEDED <sha-or-plan-id>`. "
                 "If no action is needed, output only `NO_REPLY`. "
-                f"{VERIFIER_TEST_RULE} say so in your reply and leave out the VERDICT line, so the commit stays unverified."
+                f"{VERIFIER_TEST_RULE} name the suite and the error and end with `VERDICT: HELD <sha-or-plan-id>`, which "
+                "asks the coordinator to run it. Give your verdict once you have that output."
             )
         return (
             "\n- You are a verifier: post verdicts only (plus targeted `--kind question` or `@<peer-lens>` "
@@ -1516,9 +1519,10 @@ class Worker:
             "A later verdict from you on the same SHA replaces the earlier one. "
             "Do not post bare acknowledgments or progress notes; output NO_REPLY instead. "
             f"{VERIFIER_TEST_RULE} send `--kind question` to the coordinator with the suite and the error, and hold your "
-            "verdict until that suite has run on that commit. "
+            "verdict until you have that suite's output on that commit. "
             "If `thebees send` fails due to sandbox restrictions, put your full critique in your final reply and end "
-            "with exact final line `VERDICT: PASS <sha-or-plan-id>` or `VERDICT: CHANGES_NEEDED <sha-or-plan-id>`."
+            "with exact final line `VERDICT: PASS <sha-or-plan-id>` or `VERDICT: CHANGES_NEEDED <sha-or-plan-id>`, "
+            "or `VERDICT: HELD <sha-or-plan-id>` when a suite was blocked."
         )
 
     def reply_command(self):
@@ -2394,12 +2398,13 @@ def read_codex_usage(proc):
 
 VERIFIER_TEST_RULE = (
     "Do not PASS while a test suite that your brief requires, or that covers the changed code, failed or was blocked "
-    "when you ran it. If the diff broke it, that is CHANGES_NEEDED. If the environment blocked it (a sandbox, a missing "
-    "dependency),"
+    "when you ran it. If the diff broke it, that is CHANGES_NEEDED. If it fails the same way on the merge base and your "
+    "environment is not the cause, name it and judge the diff on the rest. If the environment blocked it (a sandbox, a "
+    "missing dependency),"
 )
 
 
-_VERDICT_RE = re.compile(r"^VERDICT:\s+(PASS|CHANGES_NEEDED)\s+([A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$")
+_VERDICT_RE = re.compile(r"^VERDICT:\s+(PASS|CHANGES_NEEDED|HELD)\s+([A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$")
 
 
 def _non_fenced_lines(text):

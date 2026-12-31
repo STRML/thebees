@@ -212,9 +212,10 @@ thebees --room "$R" wait --as coordinator --wake-kinds question,verdict,done,sys
 
 A verifier never posts `PASS` while a suite that its brief requires, or that covers the changed code, failed or was
 blocked when it ran. When the environment blocked the suite (a sandbox that refuses a Unix socket, a missing dependency),
-the verifier sends you a `--kind question` and holds its verdict. Run that suite yourself on the exact SHA, somewhere it
-can run, and post the output so the verifier can finish. Treat a `PASS` whose own text lists failing or blocked suites as
-`PENDING`.
+the verifier holds its verdict and you get a `--kind question` (a seat that only replies on stdout ends with
+`VERDICT: HELD <sha>`, which is posted as one). Run that suite yourself on the exact SHA, somewhere it can run, and send the
+output `--to <verifier>`, because blind verifiers do not see broadcasts. `thebees verdicts` cannot tell when a `PASS` lists
+blocked suites in its own text: ask that verifier for a replacement verdict before you run it.
 
 ---
 
