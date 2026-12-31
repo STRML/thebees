@@ -1047,6 +1047,19 @@ class RouterStatsTest(unittest.TestCase):
         self.assertEqual(note, "")
         self.assertAlmostEqual(derived["load_5m_ratio"], 0.6)
 
+        # OS load winning over lower GPU% routes to cloud instead of local
+        os_wins_body = json.loads(self._stats_payload(inflight=0, waiters=0))
+        os_wins_body["load_5m"] = {"os_load_5m_per_core": 0.9, "gpu_5m_pct": 10.0}
+        os_wins, note = local.parse_router_stats(json.dumps(os_wins_body).encode())
+        self.assertEqual(note, "")
+        self.assertAlmostEqual(os_wins["load_5m_ratio"], 0.9)
+        row_os_wins = local.seat_row(self._cfg(), "omp-studio", 0, (True, ""), stats=os_wins)
+        self.assertAlmostEqual(row_os_wins["score"], 10.0)
+        self.assertEqual(
+            thebees_config.choose(self._cfg(), "worker", {"cloud": 65.0}, None, local_scores={"omp-studio": row_os_wins["score"]})["harness"],
+            "cloud",
+        )
+
         # CPU fallback when neither os_load_5m_per_core nor gpu_5m_pct is present
         cpu_body = json.loads(self._stats_payload(inflight=0, waiters=0))
         cpu_body["load_5m"] = {"cpu_5m_pct": 40.0}
@@ -1054,11 +1067,19 @@ class RouterStatsTest(unittest.TestCase):
         self.assertEqual(note, "")
         self.assertAlmostEqual(cpu_only["load_5m_ratio"], 0.4)
 
-        # Malformed load_5m fails soft
-        for bad_load in ("bad", {"load_ratio": -0.1}, {"gpu_5m_pct": True}):
-            bad_body = json.loads(self._stats_payload(inflight=0, waiters=0))
+        # Malformed optional load_5m keeps validated admission/holding state and returns a note
+        for bad_load in ("bad", {"load_ratio": -0.1}, {"gpu_5m_pct": True}, {"gpu_5m_pct": -1}):
+            bad_body = json.loads(self._stats_payload(inflight=0, waiters=0, holding=True))
             bad_body["load_5m"] = bad_load
-            self.assertEqual(local.parse_router_stats(json.dumps(bad_body).encode()), (None, "malformed stats"))
+            parsed, note = local.parse_router_stats(json.dumps(bad_body).encode())
+            self.assertEqual(note, "malformed load_5m")
+            self.assertIsNotNone(parsed)
+            self.assertTrue(parsed["holding"])
+            self.assertIsNone(parsed["load_5m_ratio"])
+            row_held = local.seat_row(self._cfg(), "omp-studio", 0, (True, ""), stats=parsed, stats_note=note)
+            self.assertIsNone(row_held["score"])
+            self.assertIn("cluster holding", row_held["reason"])
+            self.assertIn("malformed load_5m", row_held["reason"])
 
     def test_stats_key_command_validation_and_bearer_auth(self):
         for bad, key in (
@@ -1129,13 +1150,14 @@ class RouterStatsTest(unittest.TestCase):
         self.assertNotIn("X-Evil", note)
 
         # probe_all (used by `thebees doctor`) still authenticates a stats-path probe URL
-        probe_only_cfg = self._cfg(
-            extra_seat=(
-                f", probe: '{stats_url}'"
-                f", stats_key_command: ['python3', '-c', 'print(\"top-secret-token\")']"
-            ),
-        )
-        self.assertEqual(local.probe_all(probe_only_cfg)["omp-studio"], (True, ""))
+        # AND preserves probe==stats_url equality for custom alias paths like /metrics
+        alias_url = f"http://127.0.0.1:{srv.server_address[1]}/metrics"
+        for probe_extra in (
+            f", probe: '{stats_url}', stats_key_command: ['python3', '-c', 'print(\"top-secret-token\")']",
+            f", probe: '{alias_url}', stats_url: '{alias_url}', stats_key_command: ['python3', '-c', 'print(\"top-secret-token\")']",
+        ):
+            probe_only_cfg = self._cfg(extra_seat=probe_extra)
+            self.assertEqual(local.probe_all(probe_only_cfg)["omp-studio"], (True, ""))
 
         # Probe-only stats seat surfaces key_err when key command fails and probe returns 401
         probe_bad_key_cfg = self._cfg(
@@ -1153,6 +1175,66 @@ class RouterStatsTest(unittest.TestCase):
         token_nul, err_nul = local.run_stats_key_command(["echo", "bad\x00arg"])
         self.assertIsNone(token_nul)
         self.assertIn("ValueError", err_nul)
+
+        # Key command timeout kills grandchild processes cleanly (process-group isolation)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = os.path.join(tmpdir, "grandchild.ran")
+            spawn_script = (
+                "import subprocess, sys, time; "
+                "subprocess.Popen([sys.executable, '-c', "
+                "'import sys, time; time.sleep(0.35); open(sys.argv[1], \"w\").write(\"x\")', sys.argv[1]]); "
+                "time.sleep(2)"
+            )
+            tok, err_to = local.run_stats_key_command(["python3", "-c", spawn_script, marker], timeout=0.15)
+            self.assertIsNone(tok)
+            self.assertIn("TimeoutExpired", err_to)
+            time.sleep(0.45)
+            self.assertFalse(os.path.exists(marker), "timed-out key command grandchild must be killed")
+
+    def test_probe_stats_all_shares_deadline_and_does_not_block_unrelated_probes(self):
+        hit_times = {}
+        payload_bytes = self._stats_payload(inflight=0, waiters=0)
+
+        class TimedHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                hit_times[self.path] = time.monotonic()
+                if self.path == "/stats.json":
+                    time.sleep(0.28)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(payload_bytes)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TimedHandler)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        cfg = load(
+            "seats:\n"
+            f"  fast: {{kind: cmd, local: true, probe: '{base_url}/health', probe_timeout: 0.4}}\n"
+            f"  slow: {{kind: cmd, local: true, probe: '{base_url}/health', stats_url: '{base_url}/stats.json', "
+            "probe_timeout: 0.4, stats_key_command: ['python3', '-c', 'import time; time.sleep(0.28); print(\"tok\")']}\n"
+            "models: []\n"
+            "roles: {}\n"
+        )
+        t0 = time.monotonic()
+        res = local.probe_stats_all(cfg)
+        self.assertTrue(res["fast"][0])
+        self.assertIn("/health", hit_times)
+        # Independent /health probe must reach the server immediately, not wait 0.28s for slow's key helper.
+        self.assertLess(hit_times["/health"] - t0, 0.20)
+        # slow's 0.28s key helper + 0.28s HTTP stats exceeds its shared 0.4s probe_timeout -> fails soft on timeout.
+        self.assertTrue(res["slow"][0])
+        self.assertIsNone(res["slow"][2])
+        self.assertIn("timed out", res["slow"][3])
 
 
 if __name__ == "__main__":
