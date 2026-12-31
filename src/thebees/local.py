@@ -412,6 +412,7 @@ def probe_stats_all(cfg, *, include_stats_url=True):
     seat_specs = {}
     key_specs = {}
     fetch_specs = set()
+    probe_fetch_specs = set()
     for name in seat_names(cfg):
         entry = cfg["seats"][name]
         timeout = probe_timeout(cfg, name)
@@ -424,13 +425,14 @@ def probe_stats_all(cfg, *, include_stats_url=True):
         cmd_key = tuple(cmd) if needs_key else None
         if cmd_key is not None:
             key_specs[cmd_key] = max(key_specs.get(cmd_key, 0.0), timeout)
-        p_spec = (probe_url, timeout, probe_expects_stats, cmd_key if probe_expects_stats else None, False) if probe_url else None
-        s_spec = (stats_url, timeout, True, cmd_key, True) if stats_url else None
-        if s_spec is not None and p_spec is not None and s_spec[:4] == p_spec[:4]:
+        p_spec = (probe_url, timeout, probe_expects_stats, cmd_key if probe_expects_stats else None) if probe_url else None
+        s_spec = (stats_url, timeout, True, cmd_key) if stats_url else None
+        if s_spec == p_spec:
             s_spec = None
         seat_specs[name] = (p_spec, s_spec, cmd_key)
         if p_spec is not None:
             fetch_specs.add(p_spec)
+            probe_fetch_specs.add(p_spec)
         if s_spec is not None:
             fetch_specs.add(s_spec)
 
@@ -444,11 +446,11 @@ def probe_stats_all(cfg, *, include_stats_url=True):
         }
 
         def run_fetch(spec):
-            url, timeout, expect_stats, cmd_key, skip_on_key_err = spec
+            url, timeout, expect_stats, cmd_key = spec
             auth_token = None
             if cmd_key is not None:
                 auth_token, key_err = key_futs[cmd_key].result()
-                if key_err and skip_on_key_err:
+                if key_err and spec not in probe_fetch_specs:
                     return False, key_err, None, ""
                 remaining = timeout - (time.monotonic() - t0)
                 if remaining <= 0.0:
@@ -458,7 +460,7 @@ def probe_stats_all(cfg, *, include_stats_url=True):
 
         fetch_futs = {
             spec: executor.submit(run_fetch, spec)
-            for spec in sorted(fetch_specs, key=lambda s: (s[0], s[1], s[2], s[3] or (), s[4]))
+            for spec in sorted(fetch_specs, key=lambda s: (s[0], s[1], s[2], s[3] or ()))
         }
         for cmd_key, fut in key_futs.items():
             key_results[cmd_key] = fut.result()
@@ -478,7 +480,7 @@ def probe_stats_all(cfg, *, include_stats_url=True):
             elif p_stats is not None:
                 out[name] = (True, "", p_stats, p_note or s_note)
             else:
-                note = s_note or (f"stats unavailable: {s_why}" if not s_up else "")
+                note = s_note or (f"stats unavailable: {key_err}" if key_err else (f"stats unavailable: {s_why}" if not s_up else ""))
                 out[name] = (True, "", None, note)
         elif p_spec and key_err:
             up, why, p_stats, p_note = answers[p_spec]
@@ -492,7 +494,7 @@ def probe_stats_all(cfg, *, include_stats_url=True):
         elif s_spec:
             s_up, s_why, s_stats, s_note = answers[s_spec]
             if not s_up:
-                out[name] = (True, "", None, f"stats unavailable: {s_why}")
+                out[name] = (True, "", None, f"stats unavailable: {key_err or s_why}")
             else:
                 out[name] = (True, "", s_stats, s_note)
         elif p_spec:

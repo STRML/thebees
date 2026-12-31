@@ -1294,6 +1294,23 @@ class RouterStatsTest(unittest.TestCase):
             self.assertIsNotNone(res_par[f"s{i}"][2])
         self.assertLess(elapsed, 0.55, "4 stats URLs sharing a key helper must run concurrently")
 
+        # 3. Two seats sharing one stats URL (one via probe, one via stats_url) issue ONE GET and both honor holding
+        self.server.hits = 0
+        self.server.body = held_payload
+        shared_url = self._stats_url(self.server)
+        cfg_mixed = load(
+            "seats:\n"
+            f"  gpu0: {{kind: cmd, local: true, pool: studio, capacity: 4, probe: '{shared_url}'}}\n"
+            f"  gpu1: {{kind: cmd, local: true, pool: studio, capacity: 4, stats_url: '{shared_url}'}}\n"
+            "models: []\nroles: {}\n"
+        )
+        res_mixed = local.probe_stats_all(cfg_mixed)
+        self.assertEqual(self.server.hits, 1)
+        for sname in ("gpu0", "gpu1"):
+            up, why, stats, note = res_mixed[sname]
+            self.assertTrue(stats["holding"])
+            self.assertIsNone(local.seat_row(cfg_mixed, sname, 0, (up, why), stats=stats, stats_note=note)["score"])
+
 
 if __name__ == "__main__":
     unittest.main()
