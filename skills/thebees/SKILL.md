@@ -210,6 +210,15 @@ thebees --room "$R" state --as coordinator waiting --doing "Phase 2: waiting on 
 thebees --room "$R" wait --as coordinator --wake-kinds question,verdict,done,system,blocked --timeout 1800
 ```
 
+A verifier never posts `PASS` while a suite that its brief requires, or that covers the changed code, failed or was
+blocked when it ran. A suite that fails the same way on the merge base, with the environment ruled out, is named in the
+verdict and does not block it. When the environment blocked the suite (a sandbox that refuses a Unix socket, a missing dependency),
+the verifier holds its verdict and you get a `--kind question` (a seat that only replies on stdout ends with
+`VERDICT: HELD <sha>`, which is posted as one). Run that suite yourself on the exact SHA, somewhere it can run, and send the
+output `--to <verifier>`, because blind verifiers do not see broadcasts. An `agy` verifier starts fresh on every wake, so
+send its brief and its held reply again with the output. `thebees verdicts` cannot tell when a `PASS` lists
+blocked suites in its own text: ask that verifier for a replacement verdict before you run it.
+
 ---
 
 ## Phase 3: Triage, Fix Rounds & Quorum

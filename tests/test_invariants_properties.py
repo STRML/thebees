@@ -634,6 +634,7 @@ BRIEF_LINE = re.compile("|".join((
     rf"  {PLAIN}:\d+ \[(?:{'|'.join(RULES)})\](?: removed line)?",
     rf"  {PLAIN}:\d+ {OPERATOR} (?:SURVIVED|TIMEOUT|UNVERIFIED)",
     r"End your reply with one line: VERDICT: PASS [0-9a-f]{40} or VERDICT: CHANGES_NEEDED [0-9a-f]{40}",
+    r"If your environment blocked a test suite you tried to run and need for the verdict, that line is VERDICT: HELD [0-9a-f]{40} instead\.",
 )))
 C_ESCAPES = {7: "\\a", 8: "\\b", 9: "\\t", 10: "\\n", 11: "\\v", 12: "\\f", 13: "\\r", 34: '\\"', 92: "\\\\"}
 NAME_CHARS = 'abz09 ._-"\\\n\t\r\x07\x7fé漢\U0001f600'

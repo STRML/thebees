@@ -46,7 +46,7 @@ dead connections fail fast rather than hanging silently.
 ## Auto-post loop guard (`auto` / `echo` / `auto="1"`)
 
 Seats that cannot reach Redis directly (such as sandboxed `codex` without `--codex-rule` or read-only `agy`) end their wake without calling
-`thebees send`. The worker posts the seat's final text on its behalf with `kind="auto"`, or—for a read-only verifier whose final non-fenced line matches `VERDICT: (PASS|CHANGES_NEEDED) <sha-or-plan-id>`—promotes it to `kind="verdict"` with `sha`, `status`, `cc` (via `store.split_cc`), and an `auto="1"` field.
+`thebees send`. The worker posts the seat's final text on its behalf with `kind="auto"`, or—for a read-only verifier whose final non-fenced line matches `VERDICT: (PASS|CHANGES_NEEDED) <sha-or-plan-id>`—promotes it to `kind="verdict"` with `sha`, `status`, `cc` (via `store.split_cc`), and an `auto="1"` field. `VERDICT: HELD <sha-or-plan-id>` goes to the coordinator as `kind="question"` instead, so the commit stays `PENDING`.
 
 If two such seats replied to each other, they would ping-pong indefinitely. `Worker.wake()` evaluates `auto_kind()` over the **waking** posts only (never held `fyi`/`cc` bystanders), treating any post with `kind in ("auto", "echo")` or `auto == "1"` as auto-generated. Whenever every waking post in a wake is auto-generated, the worker tags the reply `kind="echo"`. Echoes land on the board for humans and history,
 but `thebees worker` skips waking on `echo` posts (unless the body is `__SHUTDOWN__`). Explicit `thebees send` posts

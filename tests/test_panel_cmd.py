@@ -569,6 +569,7 @@ class PanelBriefTests(PanelCase):
                 "  <sanitized-path>:1 [excuse_comment]",
                 "  src/app.py:1 [concurrency_lock]",
                 f"End your reply with one line: VERDICT: PASS {head} or VERDICT: CHANGES_NEEDED {head}",
+                f"If your environment blocked a test suite you tried to run and need for the verdict, that line is VERDICT: HELD {head} instead.",
             ],
         )
 
