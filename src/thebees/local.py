@@ -11,19 +11,24 @@ import datetime
 import http.client
 import json
 import os
+import re
+import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from thebees import config as thebees_config
-from thebees import store
+from thebees import store, usage_live
 
 PROBE_TIMEOUT = 2
 STATS_MAX_BYTES = 1_000_000
+KEY_MAX_BYTES = 4096
 MAX_COUNTER = 1_000_000_000
 ROUTER_STATS_PATHS = ("/stats.json", "/router.json")
+TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z:/=]+")
 MODES = ("prefer", "only")
 EXIT_REFUSED = 5
 
@@ -128,6 +133,38 @@ def _parse_nonneg(obj, key):
     if isinstance(value, float) and thebees_config.is_finite(value) and value.is_integer() and value >= 0:
         return min(int(value), MAX_COUNTER)
     raise ValueError(key)
+
+
+def _parse_nonneg_float(obj, key):
+    value = obj.get(key)
+    if value is None:
+        return None
+    if not thebees_config.is_finite(value) or value < 0:
+        raise ValueError(key)
+    return float(value)
+
+
+def _parse_load_5m(data):
+    raw = data.get("load_5m")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("load_5m")
+    load_ratio = _parse_nonneg_float(raw, "load_ratio")
+    os_load_5m_per_core = _parse_nonneg_float(raw, "os_load_5m_per_core")
+    gpu_5m_pct = _parse_nonneg_float(raw, "gpu_5m_pct")
+    cpu_5m_pct = _parse_nonneg_float(raw, "cpu_5m_pct")
+    if load_ratio is None:
+        parts = []
+        if os_load_5m_per_core is not None:
+            parts.append(os_load_5m_per_core)
+        if gpu_5m_pct is not None:
+            parts.append(gpu_5m_pct / 100.0)
+        if parts:
+            load_ratio = max(parts)
+        elif cpu_5m_pct is not None:
+            load_ratio = cpu_5m_pct / 100.0
+    return load_ratio
 
 
 def _clamp_sum(values):
@@ -276,6 +313,13 @@ def parse_router_stats(raw):
         else:
             inflight = 0
 
+        try:
+            load_5m_ratio = _parse_load_5m(data)
+            stats_note = ""
+        except ValueError:
+            load_5m_ratio = None
+            stats_note = "malformed load_5m"
+
         return {
             "inflight": inflight,
             "queued": queued,
@@ -285,16 +329,44 @@ def parse_router_stats(raw):
             "down_draining": down_draining,
             "healthy_boxes": healthy_boxes,
             "total_boxes": total_boxes,
-        }, ""
+            "load_5m_ratio": load_5m_ratio,
+        }, stats_note
     except (ValueError, UnicodeDecodeError, RecursionError):
         return None, "malformed stats"
 
 
-def fetch_probe_once(url, timeout=PROBE_TIMEOUT, *, expect_stats=False):
+def run_stats_key_command(command, timeout=PROBE_TIMEOUT):
+    """Run `stats_key_command`, returning `(token | None, error_note)` without leaking command output."""
+    try:
+        rc, stdout_text, overflow = usage_live.run_bounded_stdout(
+            command,
+            timeout=timeout,
+            max_bytes=KEY_MAX_BYTES,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, f"stats_key_command failed: {type(exc).__name__}"
+    if overflow:
+        return None, "stats_key_command output too large"
+    if rc != 0:
+        return None, f"stats_key_command exited {rc}"
+    token = stdout_text.strip()
+    if not token:
+        return None, "stats_key_command returned empty token"
+    if not TOKEN_RE.fullmatch(token):
+        return None, "stats_key_command returned invalid bearer token"
+    return token, ""
+
+
+def fetch_probe_once(url, timeout=PROBE_TIMEOUT, *, expect_stats=False, auth_token=None):
     """Fetch `url` once without proxies or redirects, returning `(up, reason, stats, stats_note)`."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    target = (
+        urllib.request.Request(url, headers={"Authorization": f"Bearer {auth_token}"})
+        if auth_token
+        else url
+    )
     try:
-        with opener.open(url, timeout=timeout) as response:
+        with opener.open(target, timeout=timeout) as response:
             if not expect_stats:
                 return True, "", None, ""
             body = response.read(STATS_MAX_BYTES + 1)
@@ -308,13 +380,15 @@ def fetch_probe_once(url, timeout=PROBE_TIMEOUT, *, expect_stats=False):
     return True, "", stats, stats_note
 
 
-def fetch_probe(url, timeout=PROBE_TIMEOUT, *, expect_stats=False):
+def fetch_probe(url, timeout=PROBE_TIMEOUT, *, expect_stats=False, auth_token=None):
     """`(up, why not, stats, stats_note)` bounded by `timeout` seconds, name lookup included."""
     answer = []
 
     def run():
         try:
-            answer.append(fetch_probe_once(url, timeout=timeout, expect_stats=expect_stats))
+            answer.append(
+                fetch_probe_once(url, timeout=timeout, expect_stats=expect_stats, auth_token=auth_token)
+            )
         except Exception as exc:  # noqa: BLE001
             answer.append((False, failure_reason(exc, timeout=timeout), None, ""))
 
@@ -333,31 +407,69 @@ def probe(url, timeout=PROBE_TIMEOUT):
 
 
 def probe_stats_all(cfg, *, include_stats_url=True):
-    """`{seat: (up, reason, stats, stats_note)}`, asking each distinct `(URL, timeout, expect_stats)` once, together."""
+    """`{seat: (up, reason, stats, stats_note)}`, running key helpers and probes concurrently under per-seat deadlines."""
+    t0 = time.monotonic()
     seat_specs = {}
-    distinct = set()
+    key_specs = {}
+    fetch_specs = set()
+    probe_fetch_specs = set()
     for name in seat_names(cfg):
         entry = cfg["seats"][name]
         timeout = probe_timeout(cfg, name)
         probe_url = entry.get("probe")
-        stats_url = entry.get("stats_url") if include_stats_url else None
-        p_spec = (probe_url, timeout, is_router_stats_url(probe_url) or probe_url == stats_url) if probe_url else None
-        s_spec = (stats_url, timeout, True) if stats_url else None
+        raw_stats_url = entry.get("stats_url")
+        stats_url = raw_stats_url if include_stats_url else None
+        probe_expects_stats = bool(probe_url) and (is_router_stats_url(probe_url) or probe_url == raw_stats_url)
+        cmd = entry.get("stats_key_command")
+        needs_key = bool(cmd) and (bool(stats_url) or probe_expects_stats)
+        cmd_key = tuple(cmd) if needs_key else None
+        if cmd_key is not None:
+            key_specs[cmd_key] = max(key_specs.get(cmd_key, 0.0), timeout)
+        p_spec = (probe_url, timeout, probe_expects_stats, cmd_key if probe_expects_stats else None) if probe_url else None
+        s_spec = (stats_url, timeout, True, cmd_key) if stats_url else None
         if s_spec == p_spec:
             s_spec = None
-        seat_specs[name] = (p_spec, s_spec)
-        if p_spec:
-            distinct.add(p_spec)
-        if s_spec:
-            distinct.add(s_spec)
-    ordered = sorted(distinct)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ordered))) as executor:
-        answers = dict(zip(
-            ordered,
-            executor.map(lambda spec: fetch_probe(spec[0], timeout=spec[1], expect_stats=spec[2]), ordered),
-        ))
+        seat_specs[name] = (p_spec, s_spec, cmd_key)
+        if p_spec is not None:
+            fetch_specs.add(p_spec)
+            probe_fetch_specs.add(p_spec)
+        if s_spec is not None:
+            fetch_specs.add(s_spec)
+
+    answers = {}
+    key_results = {}
+    max_workers = max(1, len(key_specs) + len(fetch_specs))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        key_futs = {
+            cmd_key: executor.submit(run_stats_key_command, list(cmd_key), timeout=k_timeout)
+            for cmd_key, k_timeout in sorted(key_specs.items())
+        }
+
+        def run_fetch(spec):
+            url, timeout, expect_stats, cmd_key = spec
+            auth_token = None
+            if cmd_key is not None:
+                auth_token, key_err = key_futs[cmd_key].result()
+                if key_err and spec not in probe_fetch_specs:
+                    return False, key_err, None, ""
+                remaining = timeout - (time.monotonic() - t0)
+                if remaining <= 0.0:
+                    return False, f"timed out after {timeout:g}s", None, ""
+                return fetch_probe(url, timeout=remaining, expect_stats=expect_stats, auth_token=auth_token)
+            return fetch_probe(url, timeout=timeout, expect_stats=expect_stats, auth_token=None)
+
+        fetch_futs = {
+            spec: executor.submit(run_fetch, spec)
+            for spec in sorted(fetch_specs, key=lambda s: (s[0], s[1], s[2], s[3] or ()))
+        }
+        for cmd_key, fut in key_futs.items():
+            key_results[cmd_key] = fut.result()
+        for spec, fut in fetch_futs.items():
+            answers[spec] = fut.result()
+
     out = {}
-    for name, (p_spec, s_spec) in seat_specs.items():
+    for name, (p_spec, s_spec, cmd_key) in seat_specs.items():
+        key_err = key_results[cmd_key][1] if cmd_key is not None else ""
         if p_spec and s_spec:
             up, why, p_stats, p_note = answers[p_spec]
             s_up, s_why, s_stats, s_note = answers[s_spec]
@@ -368,12 +480,21 @@ def probe_stats_all(cfg, *, include_stats_url=True):
             elif p_stats is not None:
                 out[name] = (True, "", p_stats, p_note or s_note)
             else:
-                note = s_note or (f"stats unavailable: {s_why}" if not s_up else "")
+                note = s_note or (f"stats unavailable: {key_err}" if key_err else (f"stats unavailable: {s_why}" if not s_up else ""))
                 out[name] = (True, "", None, note)
+        elif p_spec and key_err:
+            up, why, p_stats, p_note = answers[p_spec]
+            if not up:
+                reason = why if key_err in why else (f"{why}; {key_err}" if why else key_err)
+                out[name] = (False, reason, None, "")
+            elif p_stats is not None:
+                out[name] = (True, "", p_stats, p_note)
+            else:
+                out[name] = (True, "", None, p_note or f"stats unavailable: {key_err}")
         elif s_spec:
             s_up, s_why, s_stats, s_note = answers[s_spec]
             if not s_up:
-                out[name] = (True, "", None, f"stats unavailable: {s_why}")
+                out[name] = (True, "", None, f"stats unavailable: {key_err or s_why}")
             else:
                 out[name] = (True, "", s_stats, s_note)
         elif p_spec:
@@ -437,6 +558,8 @@ def seat_row(cfg, name, taken, answer, stats=None, stats_note=""):
                     reasons.append(f"{serving_groups}/{total_groups} groups serving")
     cluster_load = inflight + queued
     effective_free = max(0, size - max(taken, cluster_load))
+    load_5m_ratio = stats.get("load_5m_ratio") if stats is not None else None
+    load_scale = (1.0 - min(load_5m_ratio, 1.0)) if load_5m_ratio is not None else 1.0
     if blocked:
         score = None
     elif up and effective_free:
@@ -445,10 +568,12 @@ def seat_row(cfg, name, taken, answer, stats=None, stats_note=""):
             if size.bit_length() > 1000
             else 100.0 * effective_free / size
         )
-        score = ((bonus if not queued else 0.0) + free_pct) * health / (1.0 + queued)
+        score = ((bonus if not queued else 0.0) + free_pct) * load_scale * health / (1.0 + queued)
         load_parts = [f"inflight {inflight}"] if inflight else []
         if queued:
             load_parts.append(f"queued {queued}")
+        if load_5m_ratio:
+            load_parts.append(f"5m load {load_5m_ratio:.0%}")
         if load_parts:
             reasons.append(", ".join(load_parts))
     else:
