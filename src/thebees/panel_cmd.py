@@ -798,7 +798,7 @@ def review_brief(*, lens, head, base, range_from, check, invariants=None, mutant
         *_listed("Mutants the tests did not kill, as path:line operator status:", list(mutants)),
         *([f"Coordinator note: {note}"] if note else []),
         f"End your reply with one line: VERDICT: PASS {head} or VERDICT: CHANGES_NEEDED {head}",
-        f"If your environment blocked a test suite, that line is VERDICT: HELD {head} instead.",
+        f"If your environment blocked a test suite you tried to run and need for the verdict, that line is VERDICT: HELD {head} instead.",
     ]
     return "\n".join(lines)
 

@@ -265,7 +265,7 @@ class VerdictParserAndPromotionTest(unittest.TestCase):
         self.assertEqual(fields2["kind"], worker.ECHO)
         self.assertEqual(fields2["auto"], "1")
 
-    def test_held_verdict_wakes_the_coordinator_as_a_question_and_leaves_the_commit_pending(self):
+    def test_held_verdict_wakes_the_coordinator_as_a_question(self):
         r = fakeredis.FakeRedis(decode_responses=True)
         store.join_member(r, "room", "coord", role="coordinator")
         store.join_member(r, "room", "w1", role="worker")
