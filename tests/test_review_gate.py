@@ -1,4 +1,5 @@
 """Unit tests for `thebees review_gate` and `cmd_verdicts` merge-gate marker integration."""
+import json
 import os
 import tempfile
 import types
@@ -144,6 +145,51 @@ class ReviewGateTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(marker))
         with open(marker, encoding="utf-8") as handle:
             self.assertIn("room=gate-room", handle.read())
+
+    def test_cmd_verdicts_writes_marker_for_declared_multi_repo_track(self):
+        r = fakeredis.FakeRedis(decode_responses=True)
+        room = "multi-repo-room"
+        store.join_member(
+            r, room, "v-repo-a-deslop",
+            role="verifier", model="claude-opus-5-6", harness="claude-sigint", track="repo-a",
+        )
+        r.hset(store.k_member(room, "v-repo-a-deslop"), "lens", "deslop")
+        store.join_member(
+            r, room, "v-repo-b-deslop",
+            role="verifier", model="claude-opus-5-6", harness="claude-sigint", track="repo-b",
+        )
+        r.hset(store.k_member(room, "v-repo-b-deslop"), "lens", "deslop")
+        r.hset(store.k_meta(room), store.PANEL_STATE_PREFIX + "repo-a", json.dumps({
+            "track": "repo-a", "head_sha": SHA_A, "expected_lenses": ["deslop"],
+        }))
+        r.hset(store.k_meta(room), store.PANEL_STATE_PREFIX + "repo-b", json.dumps({
+            "track": "repo-b", "head_sha": SHA_B, "expected_lenses": ["deslop"],
+        }))
+        store.append_post(
+            r, room,
+            store.make_fields("v-repo-a-deslop", "coordinator", "Clean.", kind=store.VERDICT, sha=SHA_A, status="PASS"),
+        )
+        fake_cfg = {"roles": {"verifier": {"writes": False}}}
+
+        track_args = types.SimpleNamespace(room=room, sha=SHA_A, track="repo-a", archive=None, json=True)
+        with mock.patch("thebees.cli.thebees_config.load", return_value=fake_cfg), mock.patch("builtins.print"):
+            rc = cli.cmd_verdicts(r, track_args)
+        self.assertEqual(rc, 0)
+        marker = os.path.join(self.tmp.name, SHA_A)
+        self.assertTrue(os.path.isfile(marker))
+        self.assertTrue(review_gate.verify_marker(SHA_A))
+        with open(marker, encoding="utf-8") as handle:
+            self.assertIn("track=repo-a", handle.read())
+
+        # Fail-closed: if another declared track targets the same SHA, --track refuses to stamp.
+        os.unlink(marker)
+        r.hset(store.k_meta(room), store.PANEL_STATE_PREFIX + "repo-b", json.dumps({
+            "track": "repo-b", "head_sha": SHA_A, "expected_lenses": ["deslop"],
+        }))
+        with mock.patch("thebees.cli.thebees_config.load", return_value=fake_cfg), mock.patch("builtins.print"):
+            rc = cli.cmd_verdicts(r, track_args)
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(marker))
 
 
 if __name__ == "__main__":

@@ -307,6 +307,26 @@ def _child_env(
     return out
 
 
+def _cfg_for_kinds(cfg: dict, allowed_kinds: Sequence[str]) -> dict:
+    """Return a shallow copy of `cfg` restricted to seats whose kind is in `allowed_kinds`."""
+    seats = cfg.get("seats") or {}
+    allowed = {
+        name: spec for name, spec in seats.items()
+        if isinstance(spec, dict) and spec.get("kind") in allowed_kinds
+    }
+    if len(allowed) == len(seats):
+        return cfg
+    out = dict(cfg)
+    out["seats"] = allowed
+    if isinstance(cfg.get("models"), list):
+        out["models"] = [
+            {**entry, "seats": [s for s in entry.get("seats", ()) if s in allowed]}
+            if isinstance(entry, dict) else entry
+            for entry in cfg["models"]
+        ]
+    return out
+
+
 def _resolve_seat(
     cfg,
     *,
@@ -321,6 +341,8 @@ def _resolve_seat(
     room_given: bool = False,
     track: str | None = None,
     url: str | None = None,
+    readonly: bool = False,
+    zero_tools: bool = False,
 ):
     if harness:
         thebees_config.seat(cfg, harness)
@@ -330,6 +352,12 @@ def _resolve_seat(
         if resolved_model:
             resolved_model = thebees_config.resolve_model(cfg, harness, resolved_model)
         return {"harness": harness, "model": resolved_model, "effort": resolved_effort}
+
+    pick_cfg = cfg
+    if zero_tools:
+        pick_cfg = _cfg_for_kinds(cfg, ("claude",))
+    elif readonly:
+        pick_cfg = _cfg_for_kinds(cfg, READONLY_KINDS)
 
     r = None
     picked_room = None
@@ -341,9 +369,9 @@ def _resolve_seat(
             picked_room = store.moved_to(r, picked_room)
         else:
             ns = type("_Args", (), {"url": url or store.default_url()})()
-            r = headroom.connect_if_local(ns, cfg)
+            r = headroom.connect_if_local(ns, pick_cfg)
     chosen = headroom.pick(
-        cfg, role, r,
+        pick_cfg, role, r,
         room=picked_room,
         track=track,
         needs_tools=needs_tools,
@@ -358,7 +386,7 @@ def _resolve_seat(
     return chosen
 
 
-def _pick_seat(cfg, args, role: str, *, needs_tools: bool, lens_label: str | None):
+def _pick_seat(cfg, args, role: str, *, needs_tools: bool, lens_label: str | None, readonly: bool = False):
     return _resolve_seat(
         cfg,
         role=role,
@@ -372,6 +400,7 @@ def _pick_seat(cfg, args, role: str, *, needs_tools: bool, lens_label: str | Non
         room_given=bool(getattr(args, "room_given", False)),
         track=getattr(args, "track", None),
         url=getattr(args, "url", None),
+        readonly=readonly,
     )
 
 
@@ -784,6 +813,8 @@ def invoke_oneshot(
         harness=harness,
         model=model,
         effort=effort,
+        readonly=readonly,
+        zero_tools=zero_tools,
     )
     seat_name = chosen["harness"]
     seat = thebees_config.seat(active_cfg, seat_name)
@@ -956,7 +987,7 @@ def cmd_run(args) -> int:
         return 2
 
     try:
-        chosen = _pick_seat(cfg, args, role, needs_tools=needs_tools, lens_label=lens_label)
+        chosen = _pick_seat(cfg, args, role, needs_tools=needs_tools, lens_label=lens_label, readonly=readonly)
     except (ValueError, KeyError, OSError, *store.redis_errors("RedisError"), local.Refused, SystemExit) as exc:
         sys.stderr.write(f"thebees run: cannot pick seat: {exc}\n")
         return 2

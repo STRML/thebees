@@ -159,13 +159,14 @@ def verify_marker(sha: str) -> bool:
     return hmac.compare_digest(_sign(payload, key), tag)
 
 
-def mark_from_verdicts(result: dict) -> str | None:
+def mark_from_verdicts(result: dict, *, allow_track: bool = False) -> str | None:
     """Write a PR review-gate marker if `collect_verdicts` returned a non-vacuous PASS on a 40-hex SHA."""
     if store.worker_agent_env():
         return None
     if not isinstance(result, dict) or result.get("exit_code") != 0:
         return None
-    if result.get("track"):
+    track = result.get("track")
+    if track and not allow_track:
         return None
     target = result.get("target") or ""
     if not FULL_SHA_RE.fullmatch(target):
@@ -181,6 +182,8 @@ def mark_from_verdicts(result: dict) -> str | None:
     lenses = ",".join(dict.fromkeys(_clean_token(r.get("lens") or "") for r in passing if r.get("lens")))
     models = ",".join(dict.fromkeys(_clean_token(r.get("model") or r.get("harness") or "") for r in passing if r.get("model") or r.get("harness")))
     parts = [f"panel room={room} sha={target}"]
+    if track:
+        parts.append(f"track={_clean_token(track)}")
     if verifiers:
         parts.append(f"verifiers={verifiers}")
     if lenses:

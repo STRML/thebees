@@ -719,6 +719,38 @@ class RunCmdTests(unittest.TestCase):
         self.assertIn("hard timed out", res_hard.stderr)
         self.assertLess(res_hard.duration_s, 3.0)
 
+    def test_readonly_auto_pick_skips_non_readonly_seats(self):
+        cfg = {
+            "seats": {
+                "omp-studio": {"kind": "omp", "local": True},
+                "cmd": {"kind": "cmd"},
+                "claude-sigint": {"kind": "claude"},
+            },
+            "models": [
+                {"model": "studio/local", "index": 80, "seats": ["omp-studio"]},
+                {"model": "claude-opus-5-6", "index": 90, "seats": ["claude-sigint", "omp-studio"]},
+            ],
+            "roles": {"verifier": {"min": 70, "max": 100, "writes": False}},
+        }
+        seen_cfg = {}
+
+        def fake_pick(passed_cfg, role, r, **kwargs):
+            seen_cfg["seats"] = set(passed_cfg["seats"])
+            seen_cfg["model_seats"] = [m["seats"] for m in passed_cfg["models"]]
+            return {"harness": "claude-sigint", "model": "claude-opus-5-6", "effort": "high"}
+
+        with mock.patch("thebees.run_cmd.headroom.pick", side_effect=fake_pick), \
+             mock.patch("thebees.run_cmd.headroom.connect_if_local", return_value=None):
+            chosen = run_cmd._resolve_seat(cfg, role="verifier", readonly=True)
+
+        self.assertEqual(chosen["harness"], "claude-sigint")
+        self.assertEqual(seen_cfg["seats"], {"claude-sigint"})
+        self.assertEqual(seen_cfg["model_seats"], [[], ["claude-sigint"]])
+
+        # Explicit --harness bypasses filtering so _build_command raises the clear error.
+        explicit = run_cmd._resolve_seat(cfg, role="verifier", harness="omp-studio", readonly=True)
+        self.assertEqual(explicit["harness"], "omp-studio")
+
 
 if __name__ == "__main__":
     unittest.main()

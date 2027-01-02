@@ -672,6 +672,36 @@ def cmd_verify(r, args):
     return 0
 
 
+def _track_verdict_is_mark_safe(r, room, result, is_readonly) -> bool:
+    """Allow `--track` verdicts to stamp a 40-hex SHA only when backed by a declared panel_state
+    for that exact SHA and no other track/verifier in the room has a non-PASS verdict on it."""
+    track = result.get("track")
+    target = result.get("target") or ""
+    if not track or not target:
+        return False
+    states = store.parse_panel_states(r, room)
+    state = states.get(track)
+    if not isinstance(state, dict) or store._declared_head(state) != target:
+        return False
+    if not (state.get("expected_lenses") or ()):
+        return False
+    for other_track, other_state in states.items():
+        if other_track == track:
+            continue
+        if other_state is None or store._declared_head(other_state) == target:
+            return False
+    all_members = store._verdict_members(r, room, None, None, is_readonly)
+    outside = {m["agent"] for m in all_members if (m.get("track") or "") != track}
+    if not outside:
+        return True
+    newest, _ = store._scan_verdicts(r, store.k_stream(room))
+    canon, _ = store._merge_targets({t for _, t in newest})
+    for (sender, raw_t), verdict in newest.items():
+        if sender in outside and canon.get(raw_t) == target and verdict.get("status") != "PASS":
+            return False
+    return True
+
+
 def cmd_verdicts(r, args):
     thebees_config = _lazy("thebees_config")
     archive = getattr(args, "archive", None)
@@ -680,17 +710,19 @@ def cmd_verdicts(r, args):
         return 1
     room = getattr(args, "room", None) or (archive.split(":", 1)[0] if archive else store.env_room())
     cfg = thebees_config.load()
+    is_readonly = lambda role: thebees_config.is_readonly_role(cfg, role)
     result = store.collect_verdicts(
         r,
         room,
         sha=getattr(args, "sha", None),
         track=getattr(args, "track", None),
         archive=archive,
-        is_readonly=lambda role: thebees_config.is_readonly_role(cfg, role),
+        is_readonly=is_readonly,
     )
     if result["exit_code"] == 0 and not archive:
         from thebees import review_gate
-        review_gate.mark_from_verdicts(result)
+        allow_track = bool(result.get("track")) and _track_verdict_is_mark_safe(r, room, result, is_readonly)
+        review_gate.mark_from_verdicts(result, allow_track=allow_track)
     if args.json:
         print(json.dumps(result))
         return result["exit_code"]
