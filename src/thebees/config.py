@@ -218,8 +218,8 @@ def parse_headroom(raw):
 
 
 DEFAULT_VENDOR_PENALTY = 5.0
-DEFAULT_VERIFIER_VENDOR_PENALTY = 40.0
-DEFAULT_PANEL_VENDOR_PENALTY = 40.0
+DEFAULT_VERIFIER_VENDOR_PENALTY = 15.0
+DEFAULT_PANEL_VENDOR_PENALTY = 15.0
 KIND_VENDORS = {"claude": "anthropic", "codex": "openai", "agy": "google"}
 MODEL_VENDORS = (
     ("claude-", "anthropic"),
@@ -758,7 +758,8 @@ def is_readonly_role(cfg, role):
     return band is None and role in ("verifier", "verifier-lite")
 
 
-METERED, FAILED, OVERDUE, OVERDUE_THROTTLED = range(4)
+METERED, OVERPACE, FAILED, OVERDUE, OVERDUE_THROTTLED = range(5)
+LIVE_TIERS = (METERED, OVERPACE)
 RESERVED = object()  # the rank of a seat at its reserve: never a candidate, not even as the last one left
 
 
@@ -784,8 +785,11 @@ def clean_scores(scores, warn):
 
 
 def seat_rank(cfg, scores, name):
-    """(tier, score) of a seat, None when it is throttled or RESERVED at its reserve. A seat with no score competes at unknown_score, as a seat the
-    picker cannot score counts as neutral. A failed meter, "failed" in the scores, is the one lower tier and never a number."""
+    """(tier, score) of a seat, None when it is throttled or RESERVED at its reserve.
+
+    Seats with non-negative headroom (`score >= 0`, on/ahead of pace) rank in METERED; seats burning over pace
+    (`score < 0`) rank in OVERPACE so vendor-diversity or cost docks never pull an over-pace seat ahead of a
+    healthy one. A seat with no score competes at unknown_score. A failed meter is FAILED, behind OVERPACE."""
     value = scores.get(name)
     if not valid_score(value):
         return FAILED, cfg["unknown_score"]
@@ -795,7 +799,8 @@ def seat_rank(cfg, scores, name):
         return RESERVED
     if value == "failed":
         return FAILED, cfg["unknown_score"]
-    return METERED, cfg["unknown_score"] if value is None else float(value)
+    score = cfg["unknown_score"] if value is None else float(value)
+    return (OVERPACE if score < 0 else METERED), score
 
 
 def pool(cfg, name):
@@ -849,7 +854,8 @@ def model_rank(cfg, scores, name, limit=None):
         return rank
     if limit_tier == FAILED:
         return FAILED, base
-    return METERED, min(base, limit_score)
+    score = min(base, limit_score)
+    return (OVERPACE if score < 0 else METERED), score
 
 
 def limit_for_model(cfg, name, entry, override):
@@ -1124,11 +1130,11 @@ def prefer_pareto(cfg, found):
     element, its tie-breaker: the cheaper per task is greater."""
     known = ratings.load_or_warn() if len(found) > 1 else ratings.Ratings()
     by_candidate = [rating_of(cfg, known, c[2], c[3]) for c in found]
-    rated = [rating for c, rating in zip(found, by_candidate) if rating and c[4] == METERED]
+    rated = [rating for c, rating in zip(found, by_candidate) if rating and c[4] in LIVE_TIERS]
     if not rated:
         return [(*c, float("-inf")) for c in found]
     docks = [cost_dock(cfg, rating, rated) if rating else None for rating in by_candidate]
-    worst = max((dock for dock, c in zip(docks, found) if dock is not None and c[4] == METERED), default=0.0)
+    worst = max((dock for dock, c in zip(docks, found) if dock is not None and c[4] in LIVE_TIERS), default=0.0)
     return [
         (score - (worst if dock is None else dock), index, name, model, tier, -rating.task_usd if rating else float("-inf"))
         for (score, index, name, model, tier), dock, rating in zip(found, docks, by_candidate)
@@ -1181,7 +1187,7 @@ def choose(cfg, role, scores, load=None, local_scores=None, local_below=None, lo
         viable = found
     docked = prefer_pareto(cfg, viable)
     if local_scores:
-        below_ok = local_below is None or max((c[0] for c in viable if c[4] == METERED), default=local_below) <= local_below
+        below_ok = local_below is None or max((c[0] for c in viable if c[4] in LIVE_TIERS), default=local_below) <= local_below
         if below_ok:
             admitted_local = local_scores
             only_seats = prefer_only_seats

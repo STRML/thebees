@@ -125,12 +125,12 @@ unknown_score: 0
 # parallel spawns spread across seats instead of piling onto one cached winner.
 spread_penalty: 10
 
-# Vendor diversity docks (set to 0 to turn off; never moves candidates across tiers):
+# Vendor diversity docks (set to 0 to turn off; never moves candidates across tiers, including METERED >= 0 vs OVERPACE < 0):
 # - verifier_vendor_penalty: read-only roles (--track T) dock any vendor that wrote on track T (live or retired)
 # - panel_vendor_penalty: read-only roles dock each peer read-only verifier of the same vendor on the same track (anti-double-dock pool math)
 # - vendor_penalty: writing roles dock each vendor per live working member (same-pool seats are not docked twice)
-verifier_vendor_penalty: 40
-panel_vendor_penalty: 40
+verifier_vendor_penalty: 15
+panel_vendor_penalty: 15
 vendor_penalty: 5
 
 # Token-saving worker defaults (0 disables any setting):

@@ -72,20 +72,22 @@ When `thebees spawn` runs without `--harness`:
    member does not count its own previous seat against itself.
 4. **Vendor diversity:** Each candidate's vendor comes from its model name (`claude-*` is `anthropic`, `gpt-*` is `openai`,
    `gemini-*` is `google`), else the seat's `kind`; local seats (`local: true`) are their own vendor (`local`).
-   - **Cross-vendor verification (`verifier_vendor_penalty`, default `40`):** when a read-only role (`writes: false`) is
+   - **Cross-vendor verification (`verifier_vendor_penalty`, default `15`):** when a read-only role (`writes: false`) is
      spawned with `--track T`, each candidate whose vendor wrote on track `T` in this room (any worker member on that track,
-     live or retired) loses `verifier_vendor_penalty` points. It is a dock, not an exclusion: when only that vendor has room,
-     it still wins.
-   - **Cross-verifier panel spread (`panel_vendor_penalty`, default `40`):** when a read-only role is spawned, each candidate
+     live or retired) loses `verifier_vendor_penalty` points. It is a dock, not an exclusion: headroom remains the primary
+     signal, so a much healthier seat still wins when the headroom gap exceeds the dock.
+   - **Cross-verifier panel spread (`panel_vendor_penalty`, default `15`):** when a read-only role is spawned, each candidate
      whose vendor already has live non-retired read-only verifiers on the same track (`(member.track or "") == (track or "")`)
      loses `panel_vendor_penalty` points per peer verifier using the same anti-double-dock pool math as `spread_penalty`
      (`penalty * other_pool + max(0.0, penalty - spread) * same_pool`, with `same_pool = 0` for local seats).
    - **Mixed workers (`vendor_penalty`, default `5`):** when a writing role is spawned, each candidate loses `vendor_penalty`
      points per live working member of its vendor in the room. Applied after `spread_penalty`, same-vendor seats sharing one
      pool are not docked twice for the same member.
-   - **Tier order & turning it off:** vendor docks never move a candidate across tiers (local, metered, failed, overdue) and
-     never push cloud headroom below `local.below`. Member vendors are read in the existing room load scan, never as an extra
-     read under a lock. Set `verifier_vendor_penalty: 0`, `panel_vendor_penalty: 0`, and `vendor_penalty: 0` to turn vendor diversity off.
+   - **Tier order & turning it off:** seats with non-negative headroom (`METERED`, `score >= 0`) always outrank over-pace
+     seats (`OVERPACE`, `score < 0`), which outrank `FAILED` and `OVERDUE`. Vendor docks never move a candidate across tiers
+     (so diversity never pulls an over-pace seat ahead of a seat with positive headroom) and never push cloud headroom below
+     `local.below`. Member vendors are read in the existing room load scan, never as an extra read under a lock. Set
+     `verifier_vendor_penalty: 0`, `panel_vendor_penalty: 0`, and `vendor_penalty: 0` to turn vendor diversity off.
 
 ## Built-in headroom
 

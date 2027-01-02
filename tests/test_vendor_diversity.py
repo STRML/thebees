@@ -152,10 +152,11 @@ class PenaltySettingsTest(ScratchEnvMixin, unittest.TestCase):
 
     def test_defaults_and_zero_disable(self):
         cfg = self.load()
-        self.assertEqual(cfg["verifier_vendor_penalty"], 40.0)
+        self.assertEqual(cfg["verifier_vendor_penalty"], 15.0)
+        self.assertEqual(cfg["panel_vendor_penalty"], 15.0)
         self.assertEqual(cfg["vendor_penalty"], 5.0)
-        off = self.load("verifier_vendor_penalty: 0\nvendor_penalty: 0\n")
-        self.assertEqual((off["verifier_vendor_penalty"], off["vendor_penalty"]), (0.0, 0.0))
+        off = self.load("verifier_vendor_penalty: 0\npanel_vendor_penalty: 0\nvendor_penalty: 0\n")
+        self.assertEqual((off["verifier_vendor_penalty"], off["panel_vendor_penalty"], off["vendor_penalty"]), (0.0, 0.0, 0.0))
 
     def test_invalid_penalty_values_are_config_errors(self):
         for key in ("verifier_vendor_penalty", "vendor_penalty"):
@@ -533,8 +534,9 @@ class VendorDiversityE2E(ScratchEnvMixin, ThebeesE2E):
         return out
 
     def test_verifier_picks_different_vendor_from_retired_track_writer_and_headroom_pick_matches(self):
-        # Anthropic has higher headroom (30 vs 15), but wrote track 'auth' and retired!
-        self.use_config({"claude-a": 30, "claude-b": 30, "codex": 15, "agy": 5})
+        # Anthropic has moderately higher headroom (25 vs 15), but wrote track 'auth' and retired
+        # (verifier_vendor_penalty=15 -> 25 - 15 = 10 < 15, so codex wins).
+        self.use_config({"claude-a": 25, "claude-b": 25, "codex": 15, "agy": 5})
         w1 = self.spawn_member("--as", "w1", "--role", "worker", "--track", "auth")
         self.assertEqual(w1["harness"], "claude-a")
         self.wait_for(lambda: self.member("w1").get("state") == "waiting")
@@ -583,11 +585,11 @@ class VendorDiversityE2E(ScratchEnvMixin, ThebeesE2E):
 
     def test_verifier_on_track_does_not_count_as_writer_for_next_verifier(self):
         # A retired previous verifier and live coordinator on codex for track 'auth' must not trigger
-        # verifier_vendor_penalty (40) or panel_vendor_penalty (40): only coord is live on codex
-        # (spread_penalty=10 -> 35 - 10 = 25 > 10), so codex still wins.
-        # By contrast, a live peer verifier on the same track triggers panel_vendor_penalty (40),
-        # spreading the next verifier onto claude-a.
-        self.use_config({"claude-a": 10, "claude-b": 10, "codex": 35, "agy": 5})
+        # verifier_vendor_penalty (15) or panel_vendor_penalty (15): only coord is live on codex
+        # (spread_penalty=10 -> 25 - 10 = 15 > 10), so codex still wins.
+        # By contrast, a live peer verifier on the same track triggers spread (10) + panel_vendor_penalty (15,
+        # anti-double-docked to +5 on same pool -> 25 - 10 - 15 = 0 < 10), spreading the next verifier onto claude-a.
+        self.use_config({"claude-a": 10, "claude-b": 10, "codex": 25, "agy": 5})
         store.join_member(
             self.r, self.room, "v-old", role="verifier", track="auth",
             harness="codex", model="gpt-6-astra",

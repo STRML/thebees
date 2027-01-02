@@ -163,7 +163,7 @@ class PanelVendorSpreadTest(unittest.TestCase):
     def test_panel_vendor_dock_never_moves_across_tiers(self):
         cfg = _panel_cfg()
         scores = {"claude": "throttled", "codex": "failed", "codex-b": "throttled", "agy": -20}
-        # agy is METERED (-20 - 40 = -60), codex is FAILED (0). METERED still beats FAILED.
+        # agy is OVERPACE (-20 - 40 = -60), codex is FAILED (0). OVERPACE still beats FAILED.
         chosen = thebees_config.choose(
             cfg,
             "verifier",
@@ -172,6 +172,39 @@ class PanelVendorSpreadTest(unittest.TestCase):
             panel_vendors={"google": {"agy": 1}},
         )
         self.assertEqual(chosen["harness"], "agy")
+
+    def test_vendor_dock_never_picks_overpace_seat_over_positive_headroom(self):
+        # Even with extreme vendor penalties (e.g. 260), a seat burning over pace (score < 0, OVERPACE)
+        # must never beat a seat with positive headroom (score >= 0, METERED).
+        cfg = {**_panel_cfg(), "verifier_vendor_penalty": 260.0, "panel_vendor_penalty": 260.0}
+        scores = {"claude": 69, "codex": -25, "codex-b": "throttled", "agy": 14}
+        chosen = thebees_config.choose(
+            cfg,
+            "verifier",
+            scores,
+            track_vendors={"anthropic"},
+            panel_vendors={"anthropic": {"claude": 1}, "google": {"agy": 1}},
+        )
+        self.assertNotEqual(chosen["harness"], "codex")
+        self.assertEqual(chosen["harness"], "agy")
+
+    def test_headroom_dominates_modest_default_vendor_penalties(self):
+        cfg = {
+            **_panel_cfg(),
+            "verifier_vendor_penalty": thebees_config.DEFAULT_VERIFIER_VENDOR_PENALTY,
+            "panel_vendor_penalty": thebees_config.DEFAULT_PANEL_VENDOR_PENALTY,
+        }
+        # Claude has +69 (expiring soon) vs agy +14; even as track writer (-15) + 1 panel peer (-10),
+        # claude (69 - 25 = 44) still beats agy (14) because headroom dominates.
+        scores = {"claude": 69, "codex": -25, "codex-b": "throttled", "agy": 14}
+        chosen = thebees_config.choose(
+            cfg,
+            "verifier",
+            scores,
+            track_vendors={"anthropic"},
+            panel_vendors={"anthropic": {"claude": 1}},
+        )
+        self.assertEqual(chosen["harness"], "claude")
 
 
 class NeedsToolsTest(unittest.TestCase):
