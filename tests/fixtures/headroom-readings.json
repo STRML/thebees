@@ -220,7 +220,7 @@
       "seat_scores": [
         {
           "seat": "claude-blocked",
-          "score": 84.0,
+          "score": 75.0,
           "state": "ok",
           "reason": null,
           "weight": 1,
@@ -251,7 +251,7 @@
       "limits": {},
       "state": "ok",
       "reason": null,
-      "score": 84.0,
+      "score": 75.0,
       "reserve_pct": null,
       "blocked": true,
       "busy": false,
@@ -549,7 +549,7 @@
     "claude-blocked": {
       "kind": "claude",
       "meter": "claude",
-      "score": 84.0,
+      "score": 75.0,
       "failed": false,
       "rolled": false,
       "age_s": 120.0,

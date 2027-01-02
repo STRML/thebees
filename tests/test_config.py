@@ -1698,6 +1698,7 @@ class LegacyMigrationTest(unittest.TestCase):
                     ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
                     self.assertFalse(ok)
                     self.assertIn("key prefix 'swarm'", err)
+
                 with mock.patch.dict(os.environ, {"THEBEES_KEY_PREFIX": "swarm"}, clear=False):
                     ok, _, err = spawn._verify_worker_pid(fake_r, 4242, "r", "w")
                     self.assertTrue(ok, err)
@@ -1931,6 +1932,25 @@ class LegacyMigrationTest(unittest.TestCase):
                     self.assertEqual(rc, 1)
                     self.assertIn("already exists", err.getvalue())
                     self.assertFalse(os.path.exists(primary_cfg))
+
+
+class BandModelTieBreakTest(unittest.TestCase):
+    def test_band_model_breaks_index_ties_by_cheapest_task_usd(self):
+        cfg = {
+            "roles": {"verifier": {"min": 54, "max": 62, "writes": False}},
+            "seats": {"agy-worker": {"kind": "agy"}},
+            "models": [
+                {"model": "gemini-4-carbon-high", "index": 55, "seats": ["agy-worker"]},
+                {"model": "gemini-helium-xhigh", "index": 55, "seats": ["agy-worker"]},
+            ],
+        }
+        known = thebees_config.ratings.Ratings(models={
+            "gemini-4-carbon": {"high": thebees_config.ratings.Rating(55, 8.80)},
+            "gemini-helium": {"xhigh": thebees_config.ratings.Rating(55, 3.80)},
+        })
+        with mock.patch.object(thebees_config.ratings, "load", return_value=known):
+            picked = thebees_config.band_model(cfg, "verifier", "agy-worker")
+        self.assertEqual(picked["model"], "gemini-helium-xhigh")
 
 
 if __name__ == "__main__":

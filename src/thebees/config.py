@@ -1280,16 +1280,28 @@ def resolve_model(cfg, seat_name, model):
 
 
 def band_model(cfg, role, seat_name):
-    """The lowest-scored model in the role's band that a named seat serves, or {} to leave it to the harness.
+    """The lowest-scored (cheapest on index ties) model in the role's band that a named seat serves, or {}.
 
-    Prefers models whose `roles:` allow `role`, falling back to any in-band model on that seat when none match."""
+    Prefers models whose `roles:` allow `role`, falling back to any in-band model on that seat when none match.
+    Breaks index ties by lowest known `task_usd` from ratings.json so expensive models never beat cheaper peers
+    just by appearing earlier in config."""
     if role not in cfg["roles"] or cfg["roles"][role] is None:
         return {}
     band = role_band(cfg, role)
     low, high = band["min"], band["max"]
     served = [m for m in cfg["models"] if seat_name in m["seats"] and low <= m["index"] <= high]
     allowed = [m for m in served if role_allowed(m, role)]
-    return min(allowed or served, key=lambda m: m["index"], default={})
+    pool = allowed or served
+    if not pool:
+        return {}
+    known = ratings.load()
+
+    def _key(m):
+        rating = rating_of(cfg, known, seat_name, m)
+        cost = rating.task_usd if rating is not None else float("inf")
+        return (m["index"], cost)
+
+    return min(pool, key=_key)
 
 
 AGY_DEFAULT_POOL = "Gemini Models"

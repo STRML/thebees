@@ -85,9 +85,21 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(self.score([window(96, 24, 168)]), "throttled")
         self.assertEqual(self.score([window(97, 2, 5), window(10, 100, 168)]), "throttled")
 
-    def test_short_windows_only_gate(self):
+    def test_short_windows_cap_score_when_running_hot_and_leave_cool_seats_alone(self):
+        # Cool 5h window (50% used, 2h left => expected_free=40%, short_free=50%, overshoot=0, cap=45)
         self.assertEqual(self.score([window(50, 2, 5)]), 0.0)
         self.assertAlmostEqual(self.score([window(50, 2, 5), window(40, 72, 168)]), 18)
+        # Hot 5h window caps a high 7d score even before hitting the 5% floor:
+        # 57% used, 2h left => short_free=43, expected_free=40, overshoot=0, cap=43-5=38 < 7d(74.3)
+        self.assertAlmostEqual(self.score([window(57, 2, 5), window(14, 20, 168)]), 38.0)
+        # Burning ahead of 5h pace adds overshoot penalty:
+        # 48% used, 3h left => short_free=52, expected_free=60, overshoot=8, cap=(52-5)-8=39
+        self.assertAlmostEqual(self.score([window(48, 3, 5), window(18, 22, 168)]), 39.0)
+        # Near 5h wall with hours left goes deeply negative so work routes away before throttling:
+        # 85% used, 3h left => short_free=15, expected_free=60, overshoot=45, cap=(15-5)-45=-35
+        self.assertAlmostEqual(self.score([window(85, 3, 5), window(10, 24, 168)]), -35.0)
+        # 5h-only reading running ahead of pace also goes negative:
+        self.assertAlmostEqual(self.score([window(85, 4, 5)]), -55.0)
 
     def test_a_reached_limit_throttles(self):
         self.assertEqual(self.score([window(10, 24, 168)], limit_reached="primary"), "throttled")

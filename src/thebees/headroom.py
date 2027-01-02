@@ -1,9 +1,11 @@
 """Built-in headroom: how much of each seat's quota will go unused, live cached readings, and `thebees headroom tee`.
 
-A seat's score is the share of its long window left unused at reset at a usual pace:
-free% - daily_pct * days left. Short windows only gate: any window with under floor_pct free makes the seat
-"throttled", and a long window at or under the account's `reserve_pct` makes it "reserved", which no pick can
-override. A seat with no data scores null. Each seat reads a meter, chosen by `meter:` or by its kind:
+A seat's score starts from the share of its long window left unused at reset at a usual pace:
+free% - daily_pct * days left, then capped by every short window's remaining headroom above `floor_pct`
+minus any pace overshoot (`short_free - floor - max(0, expected_free - short_free)`). Any window with under
+`floor_pct` free makes the seat "throttled", and a long window at or under the account's `reserve_pct` makes
+it "reserved", which no pick can override. A seat with no data scores null. Each seat reads a meter, chosen
+by `meter:` or by its kind:
 
   claude   the status line JSON that `thebees headroom tee` cached for the seat's config directory,
            refreshed live with `claude -p /usage` when older than refresh_minutes
@@ -163,11 +165,22 @@ def judge(entry, daily, floor, reserve_pct=0.0):
         return "limit", "throttled"
     if min(100.0 - w["used"] for w in windows) < floor:
         return "floor", "throttled"
-    if not longest:
-        return None, 0.0
-    left = longest["length_h"] if longest["rolled"] else longest["left_h"]
-    pace = daily * ((100.0 - reserve) / 100.0)
-    return None, (100.0 - longest["used"] - reserve) - pace / 24.0 * left
+    if longest:
+        left = longest["length_h"] if longest["rolled"] else longest["left_h"]
+        pace = daily * ((100.0 - reserve) / 100.0)
+        result = (100.0 - longest["used"] - reserve) - pace / 24.0 * left
+    else:
+        result = 0.0
+    for w in windows:
+        if w["length_h"] >= LONG_HOURS:
+            continue
+        short_free = 100.0 - w["used"]
+        w_left = w["length_h"] if w["rolled"] else w["left_h"]
+        expected_free = 100.0 * (w_left / w["length_h"])
+        overshoot = max(0.0, expected_free - short_free)
+        short_cap = (short_free - floor) - overshoot
+        result = min(result, short_cap)
+    return None, result
 
 
 def score(entry, daily, floor, reserve_pct=0.0):
